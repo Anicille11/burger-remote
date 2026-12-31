@@ -330,14 +330,6 @@ jobs:
               ndk-script: ./flutter/ndk_arm64.sh,
               libcpp-arch: aarch64-linux-android,
             }
-          - {
-              arch: armv7,
-              abi: armeabi-v7a,
-              target: armv7-linux-androideabi,
-              flutter-target: android-arm,
-              ndk-script: ./flutter/ndk_arm.sh,
-              libcpp-arch: arm-linux-androideabi,
-            }
     steps:
       - name: Free Disk Space (Ubuntu)
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
