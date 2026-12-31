@@ -5039,7 +5039,7 @@ String get appName => _appName;""",
         "desktop_home_update_banner_burger_remote",
     )
 
-    # 3. Portable self-extractor Cargo.toml (Windows File Explorer Properties -> ProductName & Version)
+    # 3. Portable self-extractor Cargo.toml + Cargo.lock (Windows File Explorer Properties -> ProductName & Version)
     portable_toml = pathlib.Path("libs/portable/Cargo.toml")
     replace_exact(
         portable_toml,
@@ -5054,6 +5054,12 @@ version = "{version}"
 edition = "2021"
 description = "Burger Remote Desktop\"""",
         "portable_cargo_toml_version_and_desc",
+    )
+    replace_exact(
+        pathlib.Path("Cargo.lock"),
+        '[[package]]\nname = "rustdesk-portable-packer"\nversion = "1.5.5"',
+        f'[[package]]\nname = "rustdesk-portable-packer"\nversion = "{version}"',
+        "portable_cargo_lock_version",
     )
     replace_exact(
         portable_toml,
