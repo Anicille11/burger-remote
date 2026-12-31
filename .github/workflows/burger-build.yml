@@ -110,7 +110,7 @@ jobs:
 
   build-windows-x64:
     if: ${{ (inputs.targets || 'all') == 'all' || inputs.targets == 'windows' }}
-    name: Build Windows x64 (Burger Remote ${{ env.VERSION }})
+    name: Build Windows x64 (Burger Remote 1.5.6)
     needs: [build-RustDeskTempTopMostWindow, generate-bridge]
     runs-on: windows-2022
     steps:
@@ -315,7 +315,7 @@ jobs:
 
   build-android:
     if: ${{ (inputs.targets || 'all') == 'all' || inputs.targets == 'android' }}
-    name: Build Android ${{ matrix.job.abi }} (Burger Remote ${{ env.VERSION }})
+    name: Build Android ${{ matrix.job.abi }} (Burger Remote 1.5.6)
     needs: [generate-bridge]
     runs-on: ubuntu-24.04
     strategy:
