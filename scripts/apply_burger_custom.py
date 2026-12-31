@@ -15,6 +15,9 @@
 7. Complete Burger Remote rebranding across all UI translations, Windows Control Panel,
    Start Menu / Desktop shortcuts, Windows Service display name, portable EXE metadata,
    and MSI installer ("Burger Remote Setup") while preserving ID/password/auto-update compatibility.
+8. Fix Windows fullscreen (handle maximized-before-fullscreen WS_MAXIMIZE quirk + 1-click topbar &
+   display menu buttons) and add native Win32 WM_INPUT 250Hz 3D FPS mouse + 1x1 ClipCursor lock +
+   Parsec-style automatic 3D game relative mouse mode + simultaneous multi-button chords.
 """
 
 import math
@@ -4972,9 +4975,11 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     )
 
     # =========================================================================
-    # 8. Fix FPS game cursor hiding (CS2 / SDL / DirectX) & 125 Hz relative mouse
+    # 8. Fix FPS game cursor hiding (CS2 / SDL / DirectX) & 3D game raw mouse + fullscreen
     # =========================================================================
     apply_fps_cursor_hiding_fix()
+    apply_windows_fullscreen_fix()
+    apply_3d_game_raw_mouse_engine()
 
     # =========================================================================
     # 9. Complete Burger Remote rebranding (UI i18n, Windows shortcuts/ARP/service, EXE & MSI)
@@ -5647,6 +5652,1442 @@ def apply_fps_cursor_hiding_fix() -> None:
         "  static const Duration _throttleInterval = Duration(milliseconds: 16);",
         "  static const Duration _throttleInterval = Duration(milliseconds: 8);",
         "relative_mouse_125hz_throttle",
+    )
+
+
+def apply_windows_fullscreen_fix() -> None:
+    """Fix Windows maximized-before-fullscreen WS_MAXIMIZE quirk and expose 1-click Fullscreen
+    and 3D Game Mouse controls directly on the remote window top bar and display menu.
+    """
+    # 1. Fix desktop_multi_window Windows fullscreen when window is currently maximized:
+    #    unmaximize cleanly first so g_style_before_fullscreen does not retain WS_MAXIMIZE,
+    #    then setFullscreen(true) + focus() so Windows DWM covers the taskbar reliably,
+    #    and restore maximized state on exit if it was maximized beforehand.
+    state_model = pathlib.Path("flutter/lib/models/state_model.dart")
+    replace_exact(
+        state_model,
+        """  int _windowId = -1;
+  final RxBool _fullscreen = false.obs;""",
+        """  int _windowId = -1;
+  final RxBool _fullscreen = false.obs;
+  bool _wasMaximizedBeforeFullscreen = false;
+  int _fullscreenSerial = 0;""",
+        "state_model_add_fullscreen_tracking",
+    )
+    replace_exact(
+        state_model,
+        """  procFullscreenNative(bool procWnd) {
+    refreshResizeEdgeSize();
+    print("fullscreen: $fullscreen, resizeEdgeSize: ${_resizeEdgeSize.value}");
+    _windowBorderWidth.value = fullscreen.isTrue ? 0 : kWindowBorderWidth;
+    if (procWnd) {
+      final wc = WindowController.fromWindowId(windowId);
+      wc.setFullscreen(_fullscreen.isTrue).then((_) {
+        // We remove the redraw (width + 1, height + 1), because this issue cannot be reproduced.
+        // https://github.com/rustdesk/rustdesk/issues/9675
+      });
+    }
+  }""",
+        """  procFullscreenNative(bool procWnd) {
+    refreshResizeEdgeSize();
+    print("fullscreen: $fullscreen, resizeEdgeSize: ${_resizeEdgeSize.value}");
+    _windowBorderWidth.value = fullscreen.isTrue ? 0 : kWindowBorderWidth;
+    if (procWnd) {
+      if (windowId < 0) return;
+      final wc = WindowController.fromWindowId(windowId);
+      if (isWindows) {
+        final serial = ++_fullscreenSerial;
+        final targetFullscreen = _fullscreen.isTrue;
+        () async {
+          try {
+            if (targetFullscreen) {
+              final wasMax = await wc.isMaximized();
+              if (serial != _fullscreenSerial) return;
+              _wasMaximizedBeforeFullscreen = wasMax;
+              if (wasMax) {
+                await wc.unmaximize();
+                isMaximized.value = false;
+                await Future.delayed(const Duration(milliseconds: 60));
+                if (serial != _fullscreenSerial) return;
+              }
+              await wc.setFullscreen(true);
+              if (serial != _fullscreenSerial) return;
+              await wc.focus();
+            } else {
+              await wc.setFullscreen(false);
+              if (serial != _fullscreenSerial) return;
+              if (_wasMaximizedBeforeFullscreen) {
+                _wasMaximizedBeforeFullscreen = false;
+                await Future.delayed(const Duration(milliseconds: 60));
+                if (serial != _fullscreenSerial) return;
+                await wc.maximize();
+                setMaximized(true);
+              }
+            }
+          } catch (e) {
+            print('procFullscreenNative windows error: $e');
+          }
+        }();
+      } else {
+        wc.setFullscreen(_fullscreen.isTrue).then((_) {
+          // We remove the redraw (width + 1, height + 1), because this issue cannot be reproduced.
+          // https://github.com/rustdesk/rustdesk/issues/9675
+        });
+      }
+    }
+  }""",
+        "state_model_fix_windows_maximized_fullscreen",
+    )
+
+    # 2. Add 1-click Fullscreen & 3D Game Relative Mouse buttons right in remote window title bar.
+    remote_tab_page = pathlib.Path("flutter/lib/desktop/pages/remote_tab_page.dart")
+    replace_exact(
+        remote_tab_page,
+        """        tail: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _RelativeMouseModeHint(tabController: tabController),
+            const AddButton(),
+          ],
+        ),""",
+        """        tail: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _RelativeMouseModeHint(tabController: tabController),
+            _RelativeMouseToggleButton(tabController: tabController),
+            ActionIcon(
+              message: 'Fullscreen',
+              icon: Icons.fullscreen,
+              iconSize: 16,
+              onTap: () => stateGlobal.setFullscreen(true),
+              isClose: false,
+            ),
+            const AddButton(),
+          ],
+        ),""",
+        "remote_tab_page_add_topbar_fullscreen_and_3d_mouse",
+    )
+    replace_exact(
+        remote_tab_page,
+        """            Text(
+              translate(
+                  'rel-mouse-exit-{${isMacOS ? "Cmd+G" : "Ctrl+Alt"}}-tip'),
+              style: TextStyle(
+                fontSize: 11,
+                color: Colors.orange[700],
+              ),
+            ),
+          ],
+        ),
+      );
+    });
+  }
+}""",
+        """            Text(
+              translate(
+                  'rel-mouse-exit-{${isMacOS ? "Cmd+G" : "Ctrl+Alt"}}-tip'),
+              style: TextStyle(
+                fontSize: 11,
+                color: Colors.orange[700],
+              ),
+            ),
+          ],
+        ),
+      );
+    });
+  }
+}
+
+class _RelativeMouseToggleButton extends StatelessWidget {
+  final DesktopTabController tabController;
+
+  const _RelativeMouseToggleButton({Key? key, required this.tabController})
+      : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    if (!isDesktop || isWeb) return const SizedBox.shrink();
+    return Obx(() {
+      if (tabController.state.value.tabs.isEmpty) {
+        return const SizedBox.shrink();
+      }
+      final selectedTabInfo = tabController.state.value.selectedTabInfo;
+      if (selectedTabInfo.page is! RemotePage) {
+        return const SizedBox.shrink();
+      }
+      final remotePage = selectedTabInfo.page as RemotePage;
+      final peerId = remotePage.id;
+      final active = stateGlobal.relativeMouseModeState[peerId] ?? false;
+      return Tooltip(
+        message: translate('Relative mouse mode'),
+        waitDuration: const Duration(milliseconds: 500),
+        child: InkWell(
+          hoverColor: MyTheme.tabbar(context).hoverColor,
+          onTap: () {
+            try {
+              remotePage.ffi.inputModel.toggleRelativeMouseMode();
+            } catch (_) {}
+          },
+          child: SizedBox(
+            height: kDesktopRemoteTabBarHeight - 1,
+            width: kDesktopRemoteTabBarHeight - 1,
+            child: Icon(
+              active ? Icons.sports_esports : Icons.sports_esports_outlined,
+              size: 16,
+              color: active
+                  ? MyTheme.accent
+                  : MyTheme.tabbar(context).unSelectedIconColor,
+            ),
+          ),
+        ),
+      );
+    });
+  }
+}""",
+        "remote_tab_page_add_relative_mouse_toggle_widget",
+    )
+
+    # 3. Also expose Fullscreen / Exit Fullscreen directly inside Display Settings menu
+    #    and ensure the floating toolbar handle's fullscreen icon stays high-contrast.
+    remote_toolbar = pathlib.Path("flutter/lib/desktop/widgets/remote_toolbar.dart")
+    replace_exact(
+        remote_toolbar,
+        """      final menuChildren = <Widget>[
+        _screenAdjustor.adjustWindow(context),
+        viewStyle(customPercent: _customPercent),""",
+        """      final menuChildren = <Widget>[
+        MenuButton(
+          child: Obx(() => Text(translate(stateGlobal.fullscreen.isTrue
+              ? 'Exit Fullscreen'
+              : 'Fullscreen'))),
+          onPressed: () =>
+              widget.setFullscreen(!stateGlobal.fullscreen.value),
+          ffi: widget.ffi,
+        ),
+        Divider(),
+        _screenAdjustor.adjustWindow(context),
+        viewStyle(customPercent: _customPercent),""",
+        "remote_toolbar_add_display_menu_fullscreen",
+    )
+    replace_exact(
+        remote_toolbar,
+        """                child: Icon(
+                  isFullscreen.isTrue
+                      ? Icons.fullscreen_exit
+                      : Icons.fullscreen,
+                  size: iconSize,
+                ),""",
+        """                child: Icon(
+                  isFullscreen.isTrue
+                      ? Icons.fullscreen_exit
+                      : Icons.fullscreen,
+                  size: iconSize,
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),""",
+        "remote_toolbar_handle_fullscreen_icon_contrast",
+    )
+
+
+def apply_3d_game_raw_mouse_engine() -> None:
+    """Implement Parsec/Moonlight-grade 3D FPS mouse control on Windows:
+    1. Native Win32 WM_INPUT raw hardware delta capture (250Hz / 4ms direct Rust send)
+       + exact 1x1 client-center ClipCursor lock (zero SetCursorPos warp races, zero
+       180-degree snap-backs, zero OS pointer acceleration, works across DPI/fullscreen).
+    2. Fix simultaneous multi-button chords in relative mode (e.g. CS2 Left+Right nade
+       throw, ADS+shoot, side mouse buttons while firing).
+    3. Automatic 3D game relative mouse mode: auto-lock when host hides OS cursor
+       (CS2/Source/UE/Unity gameplay) and auto-release when host shows OS cursor again
+       (Buy Menu 'B' / Pause 'ESC' / Alt+Tab), with Ctrl+Alt manual escape override.
+    """
+    # 1. Windows native Win32 Raw Mouse Input (WM_INPUT) + 1x1 center ClipCursor engine.
+    win_rs = pathlib.Path("src/platform/windows.rs")
+    replace_exact(
+        win_rs,
+        "pub fn reset_input_cache() {}",
+        r"""pub fn reset_input_cache() {}
+
+#[cfg(feature = "flutter")]
+mod native_raw_mouse {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        Condvar, Mutex, Once,
+    };
+    use winapi::um::libloaderapi::GetModuleHandleW;
+
+    static INIT_ONCE: Once = Once::new();
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static PENDING_DX: AtomicI32 = AtomicI32::new(0);
+    static PENDING_DY: AtomicI32 = AtomicI32::new(0);
+
+    lazy_static::lazy_static! {
+        static ref TARGET_SESSION: Mutex<Option<crate::flutter_ffi::SessionID>> = Mutex::new(None);
+        static ref WAKE_LOCK: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+    }
+
+    #[inline]
+    fn is_our_process_foreground() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            let mut fg_pid: DWORD = 0;
+            GetWindowThreadProcessId(fg, &mut fg_pid);
+            fg_pid != 0 && fg_pid == GetCurrentProcessId()
+        }
+    }
+
+    unsafe extern "system" fn raw_mouse_wnd_proc(
+        hwnd: HWND,
+        msg: UINT,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_INPUT && ACTIVE.load(Ordering::Acquire) {
+            if is_our_process_foreground() {
+                let mut raw: RAWINPUT = mem::zeroed();
+                let mut size = mem::size_of::<RAWINPUT>() as UINT;
+                let res = GetRawInputData(
+                    lparam as HRAWINPUT,
+                    RID_INPUT,
+                    &mut raw as *mut RAWINPUT as LPVOID,
+                    &mut size,
+                    mem::size_of::<RAWINPUTHEADER>() as UINT,
+                );
+                if res != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
+                    let mouse = raw.data.mouse();
+                    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
+                        let dx = mouse.lLastX as i32;
+                        let dy = mouse.lLastY as i32;
+                        if dx != 0 || dy != 0 {
+                            PENDING_DX.fetch_add(dx, Ordering::Relaxed);
+                            PENDING_DY.fetch_add(dy, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    fn ensure_threads_started() {
+        INIT_ONCE.call_once(|| {
+            std::thread::Builder::new()
+                .name("burger-raw-mouse-win32".into())
+                .spawn(|| unsafe {
+                    let hinstance = GetModuleHandleW(null_mut());
+                    let class_name: Vec<u16> = "BurgerRemoteRawMouseClass\0"
+                        .encode_utf16()
+                        .collect();
+                    let mut wc: WNDCLASSW = mem::zeroed();
+                    wc.lpfnWndProc = Some(raw_mouse_wnd_proc);
+                    wc.hInstance = hinstance;
+                    wc.lpszClassName = class_name.as_ptr();
+                    RegisterClassW(&wc);
+
+                    let hwnd = CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        class_name.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        null_mut(),
+                        hinstance,
+                        null_mut(),
+                    );
+                    if hwnd.is_null() {
+                        log::error!(
+                            "[BurgerRawMouse] CreateWindowExW failed: {}",
+                            GetLastError()
+                        );
+                        return;
+                    }
+
+                    let rid = RAWINPUTDEVICE {
+                        usUsagePage: 0x01,
+                        usUsage: 0x02,
+                        dwFlags: RIDEV_INPUTSINK,
+                        hwndTarget: hwnd,
+                    };
+                    if RegisterRawInputDevices(
+                        &rid,
+                        1,
+                        mem::size_of::<RAWINPUTDEVICE>() as UINT,
+                    ) == FALSE
+                    {
+                        log::error!(
+                            "[BurgerRawMouse] RegisterRawInputDevices failed: {}",
+                            GetLastError()
+                        );
+                        DestroyWindow(hwnd);
+                        return;
+                    }
+
+                    log::info!("[BurgerRawMouse] Native Win32 WM_INPUT capture ready");
+                    let mut msg: MSG = mem::zeroed();
+                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                })
+                .ok();
+
+            std::thread::Builder::new()
+                .name("burger-raw-mouse-flush".into())
+                .spawn(|| {
+                    let (lock, cvar) = &*WAKE_LOCK;
+                    loop {
+                        {
+                            let mut active = lock.lock().unwrap();
+                            while !*active {
+                                active = cvar.wait(active).unwrap();
+                            }
+                        }
+                        while ACTIVE.load(Ordering::Acquire) {
+                            let dx = PENDING_DX.swap(0, Ordering::AcqRel);
+                            let dy = PENDING_DY.swap(0, Ordering::AcqRel);
+                            if (dx != 0 || dy != 0) && is_our_process_foreground() {
+                                let sid_opt = *TARGET_SESSION.lock().unwrap();
+                                if let Some(sid) = sid_opt {
+                                    if let Some(session) =
+                                        crate::flutter::sessions::get_session_by_session_id(&sid)
+                                    {
+                                        let cx = dx.clamp(-10000, 10000);
+                                        let cy = dy.clamp(-10000, 10000);
+                                        session.send_mouse(
+                                            crate::input::MOUSE_TYPE_MOVE_RELATIVE,
+                                            cx,
+                                            cy,
+                                            false,
+                                            false,
+                                            false,
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(4));
+                        }
+                        PENDING_DX.store(0, Ordering::Release);
+                        PENDING_DY.store(0, Ordering::Release);
+                    }
+                })
+                .ok();
+        });
+    }
+
+    pub fn pin_cursor_to_foreground_center() -> bool {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return false;
+            }
+            let mut fg_pid: DWORD = 0;
+            GetWindowThreadProcessId(hwnd, &mut fg_pid);
+            if fg_pid == 0 || fg_pid != GetCurrentProcessId() {
+                return false;
+            }
+            let mut client: RECT = mem::zeroed();
+            if GetClientRect(hwnd, &mut client) == FALSE {
+                return false;
+            }
+            let width = client.right - client.left;
+            let height = client.bottom - client.top;
+            if width <= 4 || height <= 4 {
+                return false;
+            }
+            let mut pt = POINT {
+                x: client.left + width / 2,
+                y: client.top + height / 2,
+            };
+            if ClientToScreen(hwnd, &mut pt) == FALSE {
+                return false;
+            }
+            let _ = SetCursorPos(pt.x, pt.y);
+            let lock_rect = RECT {
+                left: pt.x,
+                top: pt.y,
+                right: pt.x + 1,
+                bottom: pt.y + 1,
+            };
+            ClipCursor(&lock_rect) != FALSE
+        }
+    }
+
+    pub fn set_enabled(session_id: crate::flutter_ffi::SessionID, enable: bool) {
+        if enable {
+            ensure_threads_started();
+            *TARGET_SESSION.lock().unwrap() = Some(session_id);
+            PENDING_DX.store(0, Ordering::Release);
+            PENDING_DY.store(0, Ordering::Release);
+            ACTIVE.store(true, Ordering::Release);
+            let _ = pin_cursor_to_foreground_center();
+            let (lock, cvar) = &*WAKE_LOCK;
+            let mut active = lock.lock().unwrap();
+            *active = true;
+            cvar.notify_all();
+        } else {
+            let mut target = TARGET_SESSION.lock().unwrap();
+            if target.as_ref() == Some(&session_id) || target.is_none() {
+                ACTIVE.store(false, Ordering::Release);
+                *target = None;
+                drop(target);
+                PENDING_DX.store(0, Ordering::Release);
+                PENDING_DY.store(0, Ordering::Release);
+                unsafe {
+                    ClipCursor(null_mut());
+                }
+                let (lock, cvar) = &*WAKE_LOCK;
+                let mut active = lock.lock().unwrap();
+                *active = false;
+                cvar.notify_all();
+            }
+        }
+    }
+
+    pub fn recenter_clip(session_id: crate::flutter_ffi::SessionID) {
+        if ACTIVE.load(Ordering::Acquire) {
+            let target = TARGET_SESSION.lock().unwrap();
+            if target.as_ref() == Some(&session_id) {
+                drop(target);
+                let _ = pin_cursor_to_foreground_center();
+            }
+        }
+    }
+
+    pub fn stop_for_session(session_id: &crate::flutter_ffi::SessionID) {
+        set_enabled(*session_id, false);
+    }
+}
+
+#[cfg(feature = "flutter")]
+pub fn set_native_raw_mouse(session_id: crate::flutter_ffi::SessionID, enable: bool) {
+    native_raw_mouse::set_enabled(session_id, enable);
+}
+
+#[cfg(feature = "flutter")]
+pub fn recenter_native_raw_mouse(session_id: crate::flutter_ffi::SessionID) {
+    native_raw_mouse::recenter_clip(session_id);
+}
+
+#[cfg(feature = "flutter")]
+pub fn stop_native_raw_mouse(session_id: &crate::flutter_ffi::SessionID) {
+    native_raw_mouse::stop_for_session(session_id);
+}""",
+        "win_rs_native_raw_mouse_engine",
+    )
+
+    # 2. Wire native-raw-mouse through existing session_set_common / session_close / session_send_mouse
+    #    in src/flutter_ffi.rs (zero flutter_rust_bridge ABI changes required).
+    ffi_rs = pathlib.Path("src/flutter_ffi.rs")
+    replace_exact(
+        ffi_rs,
+        """pub fn session_close(session_id: SessionID) {
+    if let Some(session) = sessions::remove_session_by_session_id(&session_id) {""",
+        """pub fn session_close(session_id: SessionID) {
+    #[cfg(target_os = "windows")]
+    crate::platform::windows::stop_native_raw_mouse(&session_id);
+    if let Some(session) = sessions::remove_session_by_session_id(&session_id) {""",
+        "flutter_ffi_stop_raw_mouse_on_session_close",
+    )
+    replace_exact(
+        ffi_rs,
+        """            if !active {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                crate::keyboard::set_relative_mouse_mode_state(false);
+                return;
+            }""",
+        """            if !active {
+                #[cfg(target_os = "windows")]
+                crate::platform::windows::stop_native_raw_mouse(&session_id);
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                crate::keyboard::set_relative_mouse_mode_state(false);
+                return;
+            }""",
+        "flutter_ffi_stop_raw_mouse_on_deactivate_marker",
+    )
+    replace_exact(
+        ffi_rs,
+        """pub fn session_set_common(session_id: SessionID, key: String, value: String) {
+    if let Some(s) = sessions::get_session_by_session_id(&session_id) {""",
+        """pub fn session_set_common(session_id: SessionID, key: String, value: String) {
+    #[cfg(target_os = "windows")]
+    if key == "native-raw-mouse" {
+        if value == "recenter" {
+            crate::platform::windows::recenter_native_raw_mouse(session_id);
+        } else {
+            crate::platform::windows::set_native_raw_mouse(session_id, value == "1");
+        }
+        return;
+    }
+    if let Some(s) = sessions::get_session_by_session_id(&session_id) {""",
+        "flutter_ffi_session_set_common_native_raw_mouse",
+    )
+
+    # 3. RelativeMouseModel: drive Windows native WM_INPUT engine + 1x1 ClipCursor
+    #    instead of racy Flutter logical SetCursorPos recentering.
+    rel_mouse = pathlib.Path("flutter/lib/models/relative_mouse_model.dart")
+    replace_exact(
+        rel_mouse,
+        """  // Whether native relative mouse mode is currently active for this model
+  bool get _isNativeRelativeMouseModeActive =>
+      isMacOS && _activeNativeModel == this;""",
+        """  // Native Windows Win32 WM_INPUT relative mouse state
+  bool _windowsNativeRawMouseActive = false;
+
+  void _enableWindowsNativeRawMouse() {
+    if (!isWindows) return;
+    _windowsNativeRawMouseActive = true;
+    bind.sessionSetCommon(
+      sessionId: sessionId,
+      key: 'native-raw-mouse',
+      value: '1',
+    );
+  }
+
+  void _disableWindowsNativeRawMouse() {
+    if (!isWindows) return;
+    if (!_windowsNativeRawMouseActive) return;
+    _windowsNativeRawMouseActive = false;
+    bind.sessionSetCommon(
+      sessionId: sessionId,
+      key: 'native-raw-mouse',
+      value: '0',
+    );
+  }
+
+  void _recenterWindowsNativeRawMouse() {
+    if (!isWindows || !_windowsNativeRawMouseActive) return;
+    bind.sessionSetCommon(
+      sessionId: sessionId,
+      key: 'native-raw-mouse',
+      value: 'recenter',
+    );
+  }
+
+  // Whether native relative mouse mode is currently active for this model
+  bool get _isNativeRelativeMouseModeActive =>
+      (isMacOS && _activeNativeModel == this) ||
+      (isWindows && _windowsNativeRawMouseActive);""",
+        "relative_mouse_windows_native_helpers",
+    )
+    replace_exact(
+        rel_mouse,
+        """  // Callback to cancel external throttle timer when relative mouse mode is disabled.
+  VoidCallback? onDisabled;""",
+        """  // Callback to cancel external throttle timer when relative mouse mode is disabled.
+  VoidCallback? onDisabled;
+  // Callback fired when user explicitly presses Ctrl+Alt / Cmd+G exit shortcut.
+  VoidCallback? onExitShortcutTriggered;""",
+        "relative_mouse_exit_shortcut_callback",
+    )
+    replace_exact(
+        rel_mouse,
+        """    // macOS: Cmd+G to exit
+    if (isMacOS) {
+      final isGKey = logicalKey == LogicalKeyboardKey.keyG;
+      if (isGKey && commandPressed) {
+        _exitShortcutKeyDown = true;
+        setRelativeMouseMode(false);
+        return true;
+      }
+      return false;
+    }
+
+    // Windows/Linux: Ctrl+Alt to exit
+    // Triggered when both modifiers are pressed (check on either Ctrl or Alt key down)
+    final isCtrlKey = logicalKey == LogicalKeyboardKey.controlLeft ||
+        logicalKey == LogicalKeyboardKey.controlRight;
+    final isAltKey = logicalKey == LogicalKeyboardKey.altLeft ||
+        logicalKey == LogicalKeyboardKey.altRight;
+
+    // When Ctrl is pressed and Alt is already down, or vice versa
+    if ((isCtrlKey && altPressed) || (isAltKey && ctrlPressed)) {
+      _exitShortcutKeyDown = true;
+      setRelativeMouseMode(false);
+      return true;
+    }""",
+        """    // macOS: Cmd+G to exit
+    if (isMacOS) {
+      final isGKey = logicalKey == LogicalKeyboardKey.keyG;
+      if (isGKey && commandPressed) {
+        _exitShortcutKeyDown = true;
+        onExitShortcutTriggered?.call();
+        setRelativeMouseMode(false);
+        return true;
+      }
+      return false;
+    }
+
+    // Windows/Linux: Ctrl+Alt to exit
+    // Triggered when both modifiers are pressed (check on either Ctrl or Alt key down)
+    final isCtrlKey = logicalKey == LogicalKeyboardKey.controlLeft ||
+        logicalKey == LogicalKeyboardKey.controlRight;
+    final isAltKey = logicalKey == LogicalKeyboardKey.altLeft ||
+        logicalKey == LogicalKeyboardKey.altRight;
+
+    // When Ctrl is pressed and Alt is already down, or vice versa
+    if ((isCtrlKey && altPressed) || (isAltKey && ctrlPressed)) {
+      _exitShortcutKeyDown = true;
+      onExitShortcutTriggered?.call();
+      setRelativeMouseMode(false);
+      return true;
+    }""",
+        "relative_mouse_notify_exit_shortcut",
+    )
+    replace_exact(
+        rel_mouse,
+        """  void onEnterOrLeaveImage(bool enter) {
+    if (!enabled.value) return;
+
+    // Keep the shared pointer-in-image flag in sync.
+    setPointerInsideImage(enter);
+
+    // macOS native mode: cursor is locked by CGAssociateMouseAndMouseCursorPosition,
+    // no need for recenter logic.
+    if (_isNativeRelativeMouseModeActive) {
+      return;
+    }
+
+    if (!enter) {
+      _releaseCursorClip();
+      return;
+    }
+
+    // Windows: clip cursor to window rect
+    // Linux: use recenter method
+    updatePointerLockCenter().then((_) {
+      _recenterMouse();
+    });
+  }
+
+  void onWindowBlur() {
+    if (!enabled.value) return;
+
+    // Focus can change while the pointer is outside the window (e.g. taskbar activation).
+    // Do not rely on the previous "pointer inside" state across focus boundaries.
+    setPointerInsideImage(false);
+    // macOS native mode: don't call _releaseCursorClip as it would break CGAssociateMouseAndMouseCursorPosition
+    if (!_isNativeRelativeMouseModeActive) {
+      _releaseCursorClip();
+    }
+  }
+
+  void onWindowFocus() {
+    if (!enabled.value) return;
+
+    // macOS native mode: cursor is already locked
+    if (_isNativeRelativeMouseModeActive) {
+      setPointerInsideImage(false);
+      return;
+    }
+
+    // Guard: image widget size must be available for proper center calculation.
+    if (_imageWidgetSize == null) {
+      _disableWithCleanup();
+      return;
+    }
+
+    // Fail-safe: keep cursor usable on focus gain. Pointer lock will be re-engaged
+    // on the next pointer enter/move/hover inside the remote image.
+    setPointerInsideImage(false);
+    _releaseCursorClip();
+
+    // Best-effort: refresh center so the next engage is immediate.
+    updatePointerLockCenter();
+  }""",
+        """  void onEnterOrLeaveImage(bool enter) {
+    if (!enabled.value) return;
+
+    // Keep the shared pointer-in-image flag in sync.
+    setPointerInsideImage(enter);
+
+    if (isWindows) {
+      if (enter && !_windowsNativeRawMouseActive) {
+        _enableWindowsNativeRawMouse();
+      }
+      return;
+    }
+
+    // macOS native mode: cursor is locked by CGAssociateMouseAndMouseCursorPosition,
+    // no need for recenter logic.
+    if (_isNativeRelativeMouseModeActive) {
+      return;
+    }
+
+    if (!enter) {
+      _releaseCursorClip();
+      return;
+    }
+
+    // Linux: use recenter method
+    updatePointerLockCenter().then((_) {
+      _recenterMouse();
+    });
+  }
+
+  void onWindowBlur() {
+    if (!enabled.value) return;
+
+    // Focus can change while the pointer is outside the window (e.g. taskbar activation).
+    // Do not rely on the previous "pointer inside" state across focus boundaries.
+    setPointerInsideImage(false);
+    if (isWindows) {
+      _disableWindowsNativeRawMouse();
+      _releaseCursorClip();
+      return;
+    }
+    // macOS native mode: don't call _releaseCursorClip as it would break CGAssociateMouseAndMouseCursorPosition
+    if (!_isNativeRelativeMouseModeActive) {
+      _releaseCursorClip();
+    }
+  }
+
+  void onWindowFocus() {
+    if (!enabled.value) return;
+
+    if (isWindows) {
+      // Keep cursor unlocked until pointer interacts with the remote image again.
+      setPointerInsideImage(false);
+      return;
+    }
+
+    // macOS native mode: cursor is already locked
+    if (_isNativeRelativeMouseModeActive) {
+      setPointerInsideImage(false);
+      return;
+    }
+
+    // Guard: image widget size must be available for proper center calculation.
+    if (_imageWidgetSize == null) {
+      _disableWithCleanup();
+      return;
+    }
+
+    // Fail-safe: keep cursor usable on focus gain. Pointer lock will be re-engaged
+    // on the next pointer enter/move/hover inside the remote image.
+    setPointerInsideImage(false);
+    _releaseCursorClip();
+
+    // Best-effort: refresh center so the next engage is immediate.
+    updatePointerLockCenter();
+  }""",
+        "relative_mouse_windows_focus_and_enter_lifecycle",
+    )
+    replace_exact(
+        rel_mouse,
+        """  bool setRelativeMouseMode(bool value) {
+    // Web is not supported due to Pointer Lock API integration complexity with Flutter's input system
+    if (isWeb) {
+      return false;
+    }
+
+    if (value) {
+      if (!keyboardPerm() || isViewCamera()) {
+        return false;
+      }
+
+      if (isDesktop && _imageWidgetSize == null) {
+        // Desktop only: Ensure image widget size is available for proper center calculation.
+        showToast(translate('rel-mouse-not-ready-tip'));
+        return false;
+      }
+
+      if (!isSupported) {
+        // Check server version support before enabling.
+        showToast(translate('rel-mouse-not-supported-peer-tip'));
+        return false;
+      }
+    }
+
+    if (value) {
+      try {
+        if (isDesktop) {
+          final requestId = ++_enableRequestId;
+          if (isMacOS) {
+            // macOS: Use native relative mouse mode with CGAssociateMouseAndMouseCursorPosition
+            // This locks the cursor in place and provides raw delta via NSEvent monitor.
+            _enableNativeRelativeMouseMode().then((success) {
+              // Guard against stale callback: user may have toggled off relative mode
+              // while the async enable was in progress.
+              if (_enableRequestId != requestId) {
+                return;
+              }
+              if (success) {
+                _completeEnableRelativeMouseMode();
+              }
+              // Note: _enableNativeRelativeMouseMode already handles its own cleanup on failure
+            });
+          } else {
+            // Windows/Linux: Use Flutter-based cursor recenter approach
+            if (!getPointerInsideImage()) {
+              _releaseCursorClip();
+            }
+
+            updatePointerLockCenter().then((_) => _recenterMouse()).then((_) {
+              if (_enableRequestId != requestId) {
+                return;
+              }
+              _completeEnableRelativeMouseMode();
+            }).catchError((e) {
+              if (_enableRequestId != requestId) {
+                return;
+              }
+              debugPrint('[RelMouse] Platform setup failed: $e');
+              _resetState();
+            });
+          }
+        } else {
+          // Mobile: enable immediately (no platform-specific setup needed)
+          _completeEnableRelativeMouseMode();
+        }
+      } catch (e) {
+        _disableWithCleanup();
+        return false;
+      }
+    } else {
+      // Best-effort marker for Rust rdev grab loop (ESC behavior).
+      // Bypass keyboardPerm check to ensure Rust state is always synced,
+      // even if permission was revoked while relative mode was active.
+      _sendMouseMessageToSession(
+        {
+          'relative_mouse_mode': '0',
+        },
+        disableRelativeOnError: false,
+        bypassKeyboardPerm: true,
+      );
+
+      // Desktop only: cursor manipulation
+      if (isDesktop) {
+        if (isMacOS) {
+          // macOS: Disable native relative mouse mode
+          // This already calls CGAssociateMouseAndMouseCursorPosition(1) to re-associate mouse
+          _disableNativeRelativeMouseMode();
+        } else {
+          _releaseCursorClip();
+        }
+      }
+      enabled.value = false;
+      _resetState();
+      onDisabled?.call();
+    }
+
+    return true;
+  }
+
+  /// Called when platform setup completes successfully to finalize enabling relative mouse mode.
+  void _completeEnableRelativeMouseMode() {
+    enabled.value = true;
+
+    // Show toast notification so user knows how to exit relative mouse mode (desktop only).
+    if (isDesktop) {
+      showToast(
+          translate('rel-mouse-exit-{${isMacOS ? "Cmd+G" : "Ctrl+Alt"}}-tip'),
+          alignment: Alignment.center);
+    }""",
+        """  bool setRelativeMouseMode(bool value, {bool showExitToast = true}) {
+    // Web is not supported due to Pointer Lock API integration complexity with Flutter's input system
+    if (isWeb) {
+      return false;
+    }
+
+    if (value) {
+      if (!keyboardPerm() || isViewCamera()) {
+        return false;
+      }
+
+      if (isDesktop && _imageWidgetSize == null) {
+        // Desktop only: Ensure image widget size is available for proper center calculation.
+        showToast(translate('rel-mouse-not-ready-tip'));
+        return false;
+      }
+
+      if (!isSupported) {
+        // Check server version support before enabling.
+        showToast(translate('rel-mouse-not-supported-peer-tip'));
+        return false;
+      }
+    }
+
+    if (value) {
+      try {
+        if (isDesktop) {
+          final requestId = ++_enableRequestId;
+          if (isMacOS) {
+            // macOS: Use native relative mouse mode with CGAssociateMouseAndMouseCursorPosition
+            // This locks the cursor in place and provides raw delta via NSEvent monitor.
+            _enableNativeRelativeMouseMode().then((success) {
+              // Guard against stale callback: user may have toggled off relative mode
+              // while the async enable was in progress.
+              if (_enableRequestId != requestId) {
+                return;
+              }
+              if (success) {
+                _completeEnableRelativeMouseMode(showExitToast: showExitToast);
+              }
+              // Note: _enableNativeRelativeMouseMode already handles its own cleanup on failure
+            });
+          } else if (isWindows) {
+            // Windows: Native Win32 WM_INPUT raw deltas + 1x1 client-center ClipCursor lock.
+            _enableWindowsNativeRawMouse();
+            _completeEnableRelativeMouseMode(showExitToast: showExitToast);
+          } else {
+            // Linux: Use Flutter-based cursor recenter approach
+            if (!getPointerInsideImage()) {
+              _releaseCursorClip();
+            }
+
+            updatePointerLockCenter().then((_) => _recenterMouse()).then((_) {
+              if (_enableRequestId != requestId) {
+                return;
+              }
+              _completeEnableRelativeMouseMode(showExitToast: showExitToast);
+            }).catchError((e) {
+              if (_enableRequestId != requestId) {
+                return;
+              }
+              debugPrint('[RelMouse] Platform setup failed: $e');
+              _resetState();
+            });
+          }
+        } else {
+          // Mobile: enable immediately (no platform-specific setup needed)
+          _completeEnableRelativeMouseMode(showExitToast: showExitToast);
+        }
+      } catch (e) {
+        _disableWithCleanup();
+        return false;
+      }
+    } else {
+      // Best-effort marker for Rust rdev grab loop (ESC behavior).
+      // Bypass keyboardPerm check to ensure Rust state is always synced,
+      // even if permission was revoked while relative mode was active.
+      _sendMouseMessageToSession(
+        {
+          'relative_mouse_mode': '0',
+        },
+        disableRelativeOnError: false,
+        bypassKeyboardPerm: true,
+      );
+
+      // Desktop only: cursor manipulation
+      if (isDesktop) {
+        if (isMacOS) {
+          // macOS: Disable native relative mouse mode
+          // This already calls CGAssociateMouseAndMouseCursorPosition(1) to re-associate mouse
+          _disableNativeRelativeMouseMode();
+        } else if (isWindows) {
+          _disableWindowsNativeRawMouse();
+          _releaseCursorClip();
+        } else {
+          _releaseCursorClip();
+        }
+      }
+      enabled.value = false;
+      _resetState();
+      onDisabled?.call();
+    }
+
+    return true;
+  }
+
+  /// Called when platform setup completes successfully to finalize enabling relative mouse mode.
+  void _completeEnableRelativeMouseMode({bool showExitToast = true}) {
+    enabled.value = true;
+
+    // Show toast notification at topCenter so it never blocks a 3D game's crosshair.
+    if (isDesktop && showExitToast) {
+      showToast(
+          translate('rel-mouse-exit-{${isMacOS ? "Cmd+G" : "Ctrl+Alt"}}-tip'),
+          alignment: Alignment.topCenter);
+    }""",
+        "relative_mouse_windows_native_enable_disable",
+    )
+    replace_exact(
+        rel_mouse,
+        """  Future<void> updatePointerLockCenter({Offset? localCenter}) async {
+    if (!isDesktop) return;""",
+        """  Future<void> updatePointerLockCenter({Offset? localCenter}) async {
+    if (!isDesktop) return;
+    if (isWindows && _windowsNativeRawMouseActive) {
+      _recenterWindowsNativeRawMouse();
+      return;
+    }""",
+        "relative_mouse_windows_recenter_via_native",
+    )
+    replace_exact(
+        rel_mouse,
+        """  void _ensurePointerLockEngaged() {
+    if (!enabled.value) return;
+    if (!isDesktop) return;
+
+    setPointerInsideImage(true);
+
+    final needsCenter =
+        _pointerLockCenterLocal == null || _pointerLockCenterScreen == null;
+    // Windows only: cursor clip
+    final needsClip = isWindows && !_cursorClipApplied;""",
+        """  void _ensurePointerLockEngaged() {
+    if (!enabled.value) return;
+    if (!isDesktop) return;
+
+    setPointerInsideImage(true);
+
+    if (isWindows) {
+      if (!_windowsNativeRawMouseActive) {
+        _enableWindowsNativeRawMouse();
+      }
+      return;
+    }
+
+    final needsCenter =
+        _pointerLockCenterLocal == null || _pointerLockCenterScreen == null;
+    // Windows only: cursor clip
+    final needsClip = isWindows && !_cursorClipApplied;""",
+        "relative_mouse_windows_ensure_lock_native",
+    )
+    replace_exact(
+        rel_mouse,
+        """    // macOS: Disable native relative mouse mode
+    // This already calls CGAssociateMouseAndMouseCursorPosition(1) to re-associate mouse
+    if (isMacOS) {
+      _disableNativeRelativeMouseMode();
+    } else {
+      _releaseCursorClip();
+    }""",
+        """    // macOS/Windows: Disable native relative mouse mode
+    if (isMacOS) {
+      _disableNativeRelativeMouseMode();
+    } else if (isWindows) {
+      _disableWindowsNativeRawMouse();
+      _releaseCursorClip();
+    } else {
+      _releaseCursorClip();
+    }""",
+        "relative_mouse_windows_cleanup_native",
+    )
+
+    # 4. InputModel: forward showExitToast & exit shortcut callback, and fix simultaneous
+    #    multi-button chords (e.g. CS2 Left+Right nade throw, ADS+shoot) in relative mode.
+    input_model = pathlib.Path("flutter/lib/models/input_model.dart")
+    replace_exact(
+        input_model,
+        """  // Callback to cancel external throttle timer when relative mouse mode is disabled.
+  VoidCallback? onRelativeMouseModeDisabled;""",
+        """  // Callback to cancel external throttle timer when relative mouse mode is disabled.
+  VoidCallback? onRelativeMouseModeDisabled;
+  // Callback when user explicitly presses Ctrl+Alt / Cmd+G to exit relative mouse mode.
+  VoidCallback? onUserExitedRelativeMouseMode;""",
+        "input_model_add_user_exit_callback",
+    )
+    replace_exact(
+        input_model,
+        """    _relativeMouse.onDisabled = () => onRelativeMouseModeDisabled?.call();""",
+        """    _relativeMouse.onDisabled = () => onRelativeMouseModeDisabled?.call();
+    _relativeMouse.onExitShortcutTriggered =
+        () => onUserExitedRelativeMouseMode?.call();""",
+        "input_model_wire_exit_shortcut_callback",
+    )
+    replace_exact(
+        input_model,
+        """  bool setRelativeMouseMode(bool enabled) {
+    return _relativeMouse.setRelativeMouseMode(enabled);
+  }""",
+        """  bool setRelativeMouseMode(bool enabled, {bool showExitToast = true}) {
+    return _relativeMouse.setRelativeMouseMode(enabled,
+        showExitToast: showExitToast);
+  }""",
+        "input_model_forward_show_exit_toast",
+    )
+    replace_exact(
+        input_model,
+        """    // Reset local modifier state
+    resetModifiers();
+
+    // Now exit relative mouse mode
+    _relativeMouse.setRelativeMouseMode(false);""",
+        """    // Reset local modifier state
+    resetModifiers();
+
+    // Notify page so auto 3D game relative mode respects manual Ctrl+Alt escape.
+    onUserExitedRelativeMouseMode?.call();
+
+    // Now exit relative mouse mode
+    _relativeMouse.setRelativeMouseMode(false);""",
+        "input_model_notify_manual_exit_rdev",
+    )
+    replace_exact(
+        input_model,
+        """    if (_queryOtherWindowCoords) {
+      Future.delayed(Duration.zero, () async {
+        _windowRect = await fillRemoteCoordsAndGetCurFrame(_remoteWindowCoords);
+      });
+      _queryOtherWindowCoords = false;
+    }
+    if (isPhysicalMouse.value) {
+      if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
+        final canvasPosition = _pointerPositionForRemoteCanvas(e);
+        handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
+            edgeScroll: useEdgeScroll);
+      }
+    }""",
+        """    if (_queryOtherWindowCoords) {
+      Future.delayed(Duration.zero, () async {
+        _windowRect = await fillRemoteCoordsAndGetCurFrame(_remoteWindowCoords);
+      });
+      _queryOtherWindowCoords = false;
+    }
+    if (isPhysicalMouse.value) {
+      if (_relativeMouse.enabled.value && e.buttons != _lastButtons) {
+        final prev = _lastButtons;
+        final curr = e.buttons;
+        _lastButtons = curr;
+        const buttonBits = [
+          kPrimaryMouseButton,
+          kSecondaryMouseButton,
+          kMiddleMouseButton,
+          kBackMouseButton,
+          kForwardMouseButton,
+        ];
+        for (final bit in buttonBits) {
+          final wasDown = (prev & bit) != 0;
+          final isDown = (curr & bit) != 0;
+          if (!wasDown && isDown) {
+            _relativeMouse.sendRelativeMouseButton(
+                {'type': _kMouseEventDown, 'buttons': bit});
+          } else if (wasDown && !isDown) {
+            _pressedMouseButtons &= ~bit;
+            _relativeMouse.sendRelativeMouseButton(
+                {'type': _kMouseEventUp, 'buttons': bit});
+          }
+        }
+      }
+      if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
+        final canvasPosition = _pointerPositionForRemoteCanvas(e);
+        handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
+            edgeScroll: useEdgeScroll);
+      }
+    }""",
+        "input_model_fix_relative_multibutton_chords",
+    )
+
+    # 5. Desktop RemotePage: Parsec-style automatic 3D game relative mouse mode
+    #    (auto-engage when host hides OS cursor, auto-release on Buy Menu/ESC/blur,
+    #    manual Ctrl+Alt escape respected until clicking back into the remote game).
+    desktop_remote = pathlib.Path("flutter/lib/desktop/pages/remote_page.dart")
+    replace_exact(
+        desktop_remote,
+        """  // Debounce timer for pointer lock center updates during window events.
+  // Uses kDefaultPointerLockCenterThrottleMs from consts.dart for the duration.
+  Timer? _pointerLockCenterDebounceTimer;""",
+        """  // Debounce timer for pointer lock center updates during window events.
+  // Uses kDefaultPointerLockCenterThrottleMs from consts.dart for the duration.
+  Timer? _pointerLockCenterDebounceTimer;
+  // Parsec-style automatic 3D game relative mouse state.
+  bool _autoRelativeEngaged = false;
+  bool _userEscapedAutoRelative = false;
+  bool _shownAutoRelativeHint = false;""",
+        "desktop_remote_add_auto_3d_mouse_state",
+    )
+    replace_exact(
+        desktop_remote,
+        """    // Register callback to cancel debounce timer when relative mouse mode is disabled
+    _ffi.inputModel.onRelativeMouseModeDisabled =
+        _cancelPointerLockCenterDebounceTimer;""",
+        """    // Register callback to cancel debounce timer when relative mouse mode is disabled
+    _ffi.inputModel.onRelativeMouseModeDisabled = () {
+      _autoRelativeEngaged = false;
+      _cancelPointerLockCenterDebounceTimer();
+    };
+    _ffi.inputModel.onUserExitedRelativeMouseMode =
+        _onUserExitedRelativeMouseMode;
+    _ffi.cursorModel.addListener(_onCursorModelChanged);""",
+        "desktop_remote_attach_cursor_listener",
+    )
+    replace_exact(
+        desktop_remote,
+        """  /// Cancel the pointer lock center debounce timer
+  void _cancelPointerLockCenterDebounceTimer() {
+    _pointerLockCenterDebounceTimer?.cancel();
+    _pointerLockCenterDebounceTimer = null;
+  }""",
+        """  /// Cancel the pointer lock center debounce timer
+  void _cancelPointerLockCenterDebounceTimer() {
+    _pointerLockCenterDebounceTimer?.cancel();
+    _pointerLockCenterDebounceTimer = null;
+  }
+
+  void _onUserExitedRelativeMouseMode() {
+    _userEscapedAutoRelative = true;
+    _autoRelativeEngaged = false;
+  }
+
+  void _onCursorModelChanged() {
+    if (!mounted) return;
+    _syncAutoRelativeMouseMode();
+  }
+
+  void _syncAutoRelativeMouseMode({bool fromPointerClick = false}) {
+    if (!(isWindows || isMacOS)) return;
+    if (!mounted) return;
+
+    final hidden = _ffi.cursorModel.isHidden;
+    if (!hidden) {
+      // Host OS cursor became visible again (e.g. CS2 Buy Menu 'B' / Pause 'ESC').
+      _userEscapedAutoRelative = false;
+      if (_autoRelativeEngaged && _ffi.inputModel.relativeMouseMode.value) {
+        _autoRelativeEngaged = false;
+        _ffi.inputModel.setRelativeMouseMode(false);
+      }
+      return;
+    }
+
+    if (fromPointerClick) {
+      _userEscapedAutoRelative = false;
+    }
+    if (_userEscapedAutoRelative) return;
+    if (_isWindowBlur) return;
+    if (!_cursorOverImage.value && !fromPointerClick) return;
+    if (!_isSelectedTab) return;
+    if (_blockableOverlayState.middleBlocked.isTrue) return;
+    if (!_keyboardEnabled.value || _ffi.ffiModel.viewOnly) return;
+    if (!_ffi.inputModel.isRelativeMouseModeSupported) return;
+    if (_ffi.inputModel.relativeMouseMode.value) return;
+
+    _autoRelativeEngaged = true;
+    final showHint = !_shownAutoRelativeHint;
+    _shownAutoRelativeHint = true;
+    final ok = _ffi.inputModel
+        .setRelativeMouseMode(true, showExitToast: showHint);
+    if (!ok) {
+      _autoRelativeEngaged = false;
+    }
+  }""",
+        "desktop_remote_auto_3d_mouse_logic",
+    )
+    replace_exact(
+        desktop_remote,
+        """    // When window loses focus, temporarily release relative mouse mode constraints
+    // to allow user to interact with other applications normally.
+    // The cursor will be re-hidden and re-centered when window regains focus.
+    if (_ffi.inputModel.relativeMouseMode.value) {
+      _ffi.inputModel.onWindowBlur();
+    }""",
+        """    // When window loses focus, release relative mouse constraints immediately.
+    // If engaged automatically by a 3D game, turn off cleanly so returning to
+    // the titlebar/toolbar never traps the cursor until entering/clicking the game.
+    if (_autoRelativeEngaged && _ffi.inputModel.relativeMouseMode.value) {
+      _autoRelativeEngaged = false;
+      _ffi.inputModel.setRelativeMouseMode(false);
+    } else if (_ffi.inputModel.relativeMouseMode.value) {
+      _ffi.inputModel.onWindowBlur();
+    }""",
+        "desktop_remote_blur_release_auto_3d_mouse",
+    )
+    replace_exact(
+        desktop_remote,
+        """      _ffi.inputModel.onWindowFocus();
+    }
+    _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
+  }""",
+        """      _ffi.inputModel.onWindowFocus();
+    }
+    _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
+    if (isWindows && _cursorOverImage.value) {
+      _syncAutoRelativeMouseMode();
+    }
+  }""",
+        "desktop_remote_focus_resume_auto_3d_mouse",
+    )
+    replace_exact(
+        desktop_remote,
+        """  @override
+  void onWindowEnterFullScreen() {
+    super.onWindowEnterFullScreen();
+    if (isMacOS) {
+      stateGlobal.setFullscreen(true);
+      _queueMacOSKeyboardAfterFullScreen();
+    }
+  }
+
+  @override
+  void onWindowLeaveFullScreen() {
+    super.onWindowLeaveFullScreen();
+    if (isMacOS) {
+      stateGlobal.setFullscreen(false);
+      _queueMacOSKeyboardAfterFullScreen();
+    }
+  }""",
+        """  @override
+  void onWindowEnterFullScreen() {
+    super.onWindowEnterFullScreen();
+    if (isMacOS) {
+      stateGlobal.setFullscreen(true);
+      _queueMacOSKeyboardAfterFullScreen();
+    }
+    _updatePointerLockCenterIfNeeded();
+  }
+
+  @override
+  void onWindowLeaveFullScreen() {
+    super.onWindowLeaveFullScreen();
+    if (isMacOS) {
+      stateGlobal.setFullscreen(false);
+      _queueMacOSKeyboardAfterFullScreen();
+    }
+    _updatePointerLockCenterIfNeeded();
+  }""",
+        "desktop_remote_recenter_clip_on_fullscreen_change",
+    )
+    replace_exact(
+        desktop_remote,
+        """    // Clear callback reference to prevent memory leaks and stale references
+    _ffi.inputModel.onRelativeMouseModeDisabled = null;""",
+        """    // Clear callback references to prevent memory leaks and stale references
+    _ffi.cursorModel.removeListener(_onCursorModelChanged);
+    _ffi.inputModel.onRelativeMouseModeDisabled = null;
+    _ffi.inputModel.onUserExitedRelativeMouseMode = null;""",
+        "desktop_remote_dispose_cursor_listener",
+    )
+    replace_exact(
+        desktop_remote,
+        """      if (!_isWindowBlur &&
+          _windowsCanFocusRemoteInput &&
+          !_rawKeyFocusNode.hasFocus) {
+        _rawKeyFocusNode.requestFocus();
+      }
+    } else {""",
+        """      if (!_isWindowBlur &&
+          _windowsCanFocusRemoteInput &&
+          !_rawKeyFocusNode.hasFocus) {
+        _rawKeyFocusNode.requestFocus();
+      }
+      _syncAutoRelativeMouseMode();
+    } else {""",
+        "desktop_remote_enter_view_sync_auto_3d_mouse",
+    )
+    replace_exact(
+        desktop_remote,
+        """        } else if (!_rawKeyFocusNode.hasFocus) {
+          _rawKeyFocusNode.requestFocus();
+        }
+      },
+      inputModel: _ffi.inputModel,""",
+        """        } else if (!_rawKeyFocusNode.hasFocus) {
+          _rawKeyFocusNode.requestFocus();
+        }
+        if (onEnter != null && onExit != null) {
+          _cursorOverImage.value = true;
+          _syncAutoRelativeMouseMode(fromPointerClick: true);
+        }
+      },
+      inputModel: _ffi.inputModel,""",
+        "desktop_remote_pointer_down_reengage_auto_3d_mouse",
     )
 
 
