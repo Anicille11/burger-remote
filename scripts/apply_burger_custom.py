@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Apply Burger Remote v1.5.6 customizations to RustDesk 1.5.5 before building:
-1. Bump version to 1.5.6 (Cargo.toml, Cargo.lock, pubspec.yaml) for clean semver auto-updates.
+"""Apply Burger Remote v1.5.7 customizations to RustDesk 1.5.5 before building:
+1. Bump version to 1.5.7 (Cargo.toml, Cargo.lock, pubspec.yaml) for clean semver auto-updates.
 2. Hardcode self-hosted Rendezvous server and public key in hbb_common.
-3. Raise FPS cap to 144 Hz, out-of-the-box default 60 Hz, 30/60/120/144 selectors on Windows & Android,
-   preserve last user FPS across all image quality presets and sessions, keep full settings compatibility.
-4. Wire RustDesk's native Ed25519+SHA-256 signed auto-updater to self-hosted Aliyun update endpoint
-   for both Windows (in-app download + verified self-upgrade) and Android (in-app download + native APK installer).
+3. Raise FPS cap to 144 Hz, out-of-the-box default 60 Hz, 30/60/120/144 segmented selector
+   on Windows & Android, preserve last user FPS across all image quality presets and sessions,
+   keep full settings compatibility.
+4. Wire RustDesk's native Ed25519+SHA-256 signed auto-updater to self-hosted Aliyun update
+   endpoint for both Windows (in-app download + verified self-upgrade) and Android (in-app
+   download + native APK installer), plus deterministic on-demand update checks.
+5. Apply gui-craft restraint-first Burger Remote GUI redesign & pixel-art Burger icon suite
+   (aligned with BURGER P2P obsidian/amber palette) across Windows x64 and Android arm64-v8a.
 """
 
+import math
 import os
 import pathlib
+import struct
 import sys
+import zlib
 from urllib.parse import urlparse
 
 
@@ -25,13 +32,3525 @@ def replace_exact(path: pathlib.Path, old: str, new: str, label: str) -> None:
     print(f"[OK] Patched {label} in {path}")
 
 
+# =============================================================================
+# Pixel-Art Burger Icon Suite (derived directly from BURGER P2P burger.svg)
+# Pure-Python PNG & Windows ICO generator (zero external dependencies)
+# =============================================================================
+
+BURGER_SVG_BADGE = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44">'
+    '<rect x="1" y="1" width="42" height="42" rx="10" fill="#1b1b23" '
+    'stroke="#353440" stroke-width="1.5"/>'
+    '<g transform="translate(6 6)">'
+    '<path fill="#ff843d" d="M2 13V9h3V6h4V3h14v3h4v3h3v4zM2 23h28v4h-4v2H6v-2H2z"/>'
+    '<path fill="#ffcc65" d="M1 16h30v4h-9v2h-4v-2H1z"/>'
+    '<path stroke="#fff5cd" stroke-width="2" d="M10 9h3m2-2h2m3 3h3"/>'
+    "</g></svg>\n"
+)
+
+
+def _burger_grid_32() -> list[list[tuple[int, int, int, int]]]:
+    """Build exact 32x32 RGBA pixel matrix matching BURGER P2P/public/burger.svg."""
+    empty = (0, 0, 0, 0)
+    bun = (255, 132, 61, 255)      # #ff843d
+    cheese = (255, 204, 101, 255)  # #ffcc65
+    sesame = (255, 245, 205, 255)  # #fff5cd
+    grid = [[empty for _ in range(32)] for _ in range(32)]
+
+    def fill(x0: int, y0: int, x1: int, y1: int, col: tuple[int, int, int, int]) -> None:
+        for y in range(y0, y1):
+            row = grid[y]
+            for x in range(x0, x1):
+                row[x] = col
+
+    # Top bun: M2 13 V9 h3 V6 h4 V3 h14 v3 h4 v3 h3 v4 z
+    fill(9, 3, 23, 6, bun)
+    fill(5, 6, 27, 9, bun)
+    fill(2, 9, 30, 13, bun)
+    # Bottom bun: M2 23 h28 v4 h-4 v2 H6 v-2 H2 z
+    fill(2, 23, 30, 27, bun)
+    fill(6, 27, 26, 29, bun)
+    # Cheese/patty: M1 16 h30 v4 h-9 v2 h-4 v-2 H1 z
+    fill(1, 16, 31, 20, cheese)
+    fill(18, 20, 22, 22, cheese)
+    # Sesame seeds: stroke-width=2 on M10 9h3 m2-2h2 m3 3h3
+    fill(10, 8, 13, 10, sesame)
+    fill(15, 6, 17, 8, sesame)
+    fill(20, 9, 23, 11, sesame)
+    return grid
+
+
+def _blend(dst: tuple[int, int, int, int], src: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    sa = src[3] / 255.0
+    if sa <= 0.0:
+        return dst
+    if sa >= 1.0:
+        return src
+    da = dst[3] / 255.0
+    oa = sa + da * (1.0 - sa)
+    if oa <= 0.0:
+        return (0, 0, 0, 0)
+    r = int(round((src[0] * sa + dst[0] * da * (1.0 - sa)) / oa))
+    g = int(round((src[1] * sa + dst[1] * da * (1.0 - sa)) / oa))
+    b = int(round((src[2] * sa + dst[2] * da * (1.0 - sa)) / oa))
+    return (max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)), max(0, min(255, int(round(oa * 255)))))
+
+
+def _render_burger_rgba(size: int, mode: str = "squircle") -> bytes:
+    """Render crisp RGBA buffer of size x size.
+    Modes:
+      - 'squircle': rounded dark #1B1B23 badge with #353440 hairline rim + centered pixel burger
+      - 'circle': circular dark #1B1B23 badge with #353440 hairline rim + centered pixel burger
+      - 'adaptive_fg': transparent background, burger scaled to 56% safe zone for Android adaptive icons
+      - 'mono': transparent background, pure white burger silhouette for Android status bar
+    """
+    grid = _burger_grid_32()
+    bg_col = (27, 27, 35, 255)      # #1b1b23
+    rim_col = (58, 57, 70, 255)     # #3a3946
+    out = bytearray(size * size * 4)
+
+    # Compute centered pixel-art burger bounds
+    if mode == "adaptive_fg":
+        burger_px = size * 0.56
+    elif mode == "mono":
+        burger_px = size * 0.84
+    else:
+        burger_px = size * 0.72
+    offset = (size - burger_px) / 2.0
+
+    # Geometry parameters for badge background
+    half = size / 2.0
+    pad = max(0.5, size * 0.03)
+    border_w = max(1.0, size * 0.032)
+    corner_r = size * 0.22
+    inner_half = half - pad - corner_r
+    circle_r = half - pad
+
+    for y in range(size):
+        cy = y + 0.5
+        row_off = y * size * 4
+        for x in range(size):
+            cx = x + 0.5
+            px = (0, 0, 0, 0)
+
+            if mode == "squircle":
+                dx = max(abs(cx - half) - inner_half, 0.0)
+                dy = max(abs(cy - half) - inner_half, 0.0)
+                dist = math.hypot(dx, dy) - corner_r
+                if dist < 0.75:
+                    cov = max(0.0, min(1.0, 0.75 - dist))
+                    if dist > -border_w:
+                        px = (rim_col[0], rim_col[1], rim_col[2], int(round(255 * cov)))
+                    else:
+                        px = (bg_col[0], bg_col[1], bg_col[2], int(round(255 * cov)))
+            elif mode == "circle":
+                dist = math.hypot(cx - half, cy - half) - circle_r
+                if dist < 0.75:
+                    cov = max(0.0, min(1.0, 0.75 - dist))
+                    if dist > -border_w:
+                        px = (rim_col[0], rim_col[1], rim_col[2], int(round(255 * cov)))
+                    else:
+                        px = (bg_col[0], bg_col[1], bg_col[2], int(round(255 * cov)))
+
+            # Nearest-neighbor sample of 32x32 pixel-art burger for razor-sharp edges
+            gx = int(math.floor((cx - offset) * 32.0 / burger_px))
+            gy = int(math.floor((cy - offset) * 32.0 / burger_px))
+            if 0 <= gx < 32 and 0 <= gy < 32:
+                bcol = grid[gy][gx]
+                if bcol[3] > 0:
+                    if mode == "mono":
+                        bcol = (255, 255, 255, 255)
+                    px = _blend(px, bcol)
+
+            i = row_off + x * 4
+            out[i] = px[0]
+            out[i + 1] = px[1]
+            out[i + 2] = px[2]
+            out[i + 3] = px[3]
+
+    return bytes(out)
+
+
+def _encode_png(width: int, height: int, rgba: bytes) -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    raw = bytearray()
+    stride = width * 4
+    for y in range(height):
+        raw.append(0)  # Filter type 0 (None)
+        raw.extend(rgba[y * stride : (y + 1) * stride])
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _encode_ico_bmp_frame(size: int, rgba: bytes) -> bytes:
+    """Encode 32-bit BGRA DIB + 1-bit AND mask for maximum Windows & Rust image-crate compatibility."""
+    header = struct.pack(
+        "<IIIHHIIIIII",
+        40,              # biSize
+        size,            # biWidth
+        size * 2,        # biHeight (XOR + AND)
+        1,               # biPlanes
+        32,              # biBitCount
+        0,               # biCompression (BI_RGB)
+        size * size * 4, # biSizeImage
+        0, 0, 0, 0,
+    )
+    xor_buf = bytearray(size * size * 4)
+    stride = size * 4
+    # DIB rows are bottom-up, BGRA byte order
+    for y in range(size):
+        src_row = (size - 1 - y) * stride
+        dst_row = y * stride
+        for x in range(size):
+            si = src_row + x * 4
+            di = dst_row + x * 4
+            xor_buf[di] = rgba[si + 2]      # B
+            xor_buf[di + 1] = rgba[si + 1]  # G
+            xor_buf[di + 2] = rgba[si]      # R
+            xor_buf[di + 3] = rgba[si + 3]  # A
+
+    and_row_bytes = ((size + 31) // 32) * 4
+    and_buf = bytearray(and_row_bytes * size)
+    for y in range(size):
+        src_row = (size - 1 - y) * stride
+        dst_row = y * and_row_bytes
+        for x in range(size):
+            if rgba[src_row + x * 4 + 3] == 0:
+                and_buf[dst_row + (x >> 3)] |= 0x80 >> (x & 7)
+
+    return header + bytes(xor_buf) + bytes(and_buf)
+
+
+def _encode_ico(sizes: list[int], png_threshold: int = 128) -> bytes:
+    frames: list[tuple[int, bytes]] = []
+    for sz in sizes:
+        rgba = _render_burger_rgba(sz, "squircle")
+        if sz >= png_threshold:
+            data = _encode_png(sz, sz, rgba)
+        else:
+            data = _encode_ico_bmp_frame(sz, rgba)
+        frames.append((sz, data))
+
+    out = bytearray(struct.pack("<HHH", 0, 1, len(frames)))
+    offset = 6 + 16 * len(frames)
+    for sz, data in frames:
+        dim = 0 if sz >= 256 else sz
+        out.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset))
+        offset += len(data)
+    for _, data in frames:
+        out.extend(data)
+    return bytes(out)
+
+
+def generate_burger_icons() -> None:
+    """Replace RustDesk icons across Flutter, Windows, MSI, tray, and Android with Burger Remote icons."""
+    def write_bytes(rel: str, data: bytes) -> None:
+        p = pathlib.Path(rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        print(f"[OK] Generated icon {rel} ({len(data)} bytes)")
+
+    # 1. Flutter inline SVG icon (used by Desktop titlebar, Home brand header, Mobile AppBar, About)
+    svg_path = pathlib.Path("flutter/assets/icon.svg")
+    svg_path.parent.mkdir(parents=True, exist_ok=True)
+    svg_path.write_text(BURGER_SVG_BADGE, encoding="utf-8")
+    print(f"[OK] Generated {svg_path}")
+
+    # 2. Desktop / MSI / Portable / Tray PNG & ICO assets
+    for rel, sz in [
+        ("res/icon.png", 512),
+        ("res/32x32.png", 32),
+        ("res/64x64.png", 64),
+        ("res/128x128.png", 128),
+        ("res/128x128@2x.png", 256),
+    ]:
+        write_bytes(rel, _encode_png(sz, sz, _render_burger_rgba(sz, "squircle")))
+
+    app_ico = _encode_ico([16, 24, 32, 48, 64, 128, 256], png_threshold=128)
+    write_bytes("res/icon.ico", app_ico)
+    write_bytes("flutter/windows/runner/resources/app_icon.ico", app_ico)
+
+    # Tray icon: pure 32-bit BMP-in-ICO frames for universal Rust image::load_from_memory decoding
+    tray_ico = _encode_ico([32, 48], png_threshold=999)
+    write_bytes("res/tray-icon.ico", tray_ico)
+
+    # 3. Android launcher, adaptive foreground, round, and monochrome status icons
+    android_res = pathlib.Path("flutter/android/app/src/main/res")
+    mipmaps = [
+        ("mipmap-mdpi", 48, 108, 24),
+        ("mipmap-hdpi", 72, 162, 36),
+        ("mipmap-xhdpi", 96, 216, 48),
+        ("mipmap-xxhdpi", 144, 324, 72),
+        ("mipmap-xxxhdpi", 192, 432, 96),
+    ]
+    for folder, legacy_sz, fg_sz, stat_sz in mipmaps:
+        base = f"{android_res}/{folder}"
+        write_bytes(f"{base}/ic_launcher.png", _encode_png(legacy_sz, legacy_sz, _render_burger_rgba(legacy_sz, "squircle")))
+        write_bytes(f"{base}/ic_launcher_round.png", _encode_png(legacy_sz, legacy_sz, _render_burger_rgba(legacy_sz, "circle")))
+        write_bytes(f"{base}/ic_launcher_foreground.png", _encode_png(fg_sz, fg_sz, _render_burger_rgba(fg_sz, "adaptive_fg")))
+        write_bytes(f"{base}/ic_stat_logo.png", _encode_png(stat_sz, stat_sz, _render_burger_rgba(stat_sz, "mono")))
+
+    # Adaptive icon background (#1b1b23 obsidian slate)
+    ic_bg = android_res / "values/ic_launcher_background.xml"
+    ic_bg.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<resources>\n"
+        '    <color name="ic_launcher_background">#1b1b23</color>\n'
+        "</resources>\n",
+        encoding="utf-8",
+    )
+    print(f"[OK] Updated {ic_bg}")
+
+    # Splash screen backgrounds (avoid blinding white flash in dark mode)
+    launch_bg = android_res / "drawable/launch_background.xml"
+    launch_bg.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        "    <item>\n"
+        '        <color android:color="#FAF8F5" />\n'
+        "    </item>\n"
+        "</layer-list>\n",
+        encoding="utf-8",
+    )
+    launch_bg_v21 = android_res / "drawable-v21/launch_background.xml"
+    launch_bg_v21.parent.mkdir(parents=True, exist_ok=True)
+    launch_bg_v21.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        "    <item>\n"
+        '        <color android:color="#101015" />\n'
+        "    </item>\n"
+        "</layer-list>\n",
+        encoding="utf-8",
+    )
+    print(f"[OK] Updated Android launch backgrounds")
+
+
+def apply_gui_craft_overhaul(version: str) -> None:
+    """Apply gui-craft restraint-first Burger Remote GUI redesign across Desktop & Mobile."""
+
+    # -------------------------------------------------------------------------
+    # A. Windows native window title, metadata, and tray tooltip
+    # -------------------------------------------------------------------------
+    replace_exact(
+        pathlib.Path("src/tray.rs"),
+        """    let tooltip = |count: usize| {
+        if count == 0 {
+            format!(
+                "{} {}",
+                crate::get_app_name(),
+                translate("Service is running".to_owned()),
+            )
+        } else {
+            format!(
+                "{} - {}\\n{}",
+                crate::get_app_name(),
+                translate("Ready".to_owned()),
+                translate("{".to_string() + &format!("{count}") + "} sessions"),
+            )
+        }
+    };""",
+        """    let tooltip = |count: usize| {
+        if count == 0 {
+            format!(
+                "Burger Remote {}",
+                translate("Service is running".to_owned()),
+            )
+        } else {
+            format!(
+                "Burger Remote - {}\\n{}",
+                translate("Ready".to_owned()),
+                translate("{".to_string() + &format!("{count}") + "} sessions"),
+            )
+        }
+    };""",
+        "tray_tooltip_burger_branding",
+    )
+
+    replace_exact(
+        pathlib.Path("flutter/windows/runner/main.cpp"),
+        """  std::wstring app_name = L"RustDesk";
+  FUNC_RUSTDESK_GET_APP_NAME get_rustdesk_app_name = (FUNC_RUSTDESK_GET_APP_NAME)GetProcAddress(hInstance, "get_rustdesk_app_name");
+  if (get_rustdesk_app_name) {
+    wchar_t app_name_buffer[512] = {0};
+    if (get_rustdesk_app_name(app_name_buffer, 512) == 0) {
+      app_name = std::wstring(app_name_buffer);
+    }
+  }""",
+        """  std::wstring app_name = L"Burger Remote";""",
+        "win_main_cpp_window_title",
+    )
+
+    replace_exact(
+        pathlib.Path("flutter/windows/runner/Runner.rc"),
+        """            VALUE "CompanyName", "Purslane Tech Pte. Ltd." "\\0"
+            VALUE "FileDescription", "RustDesk Remote Desktop" "\\0"
+            VALUE "FileVersion", VERSION_AS_STRING "\\0"
+            VALUE "InternalName", "rustdesk" "\\0"
+            VALUE "LegalCopyright", "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved." "\\0"
+            VALUE "OriginalFilename", "rustdesk.exe" "\\0"
+            VALUE "ProductName", "RustDesk" "\\0\"""",
+        """            VALUE "CompanyName", "Burger Remote" "\\0"
+            VALUE "FileDescription", "Burger Remote Desktop" "\\0"
+            VALUE "FileVersion", VERSION_AS_STRING "\\0"
+            VALUE "InternalName", "rustdesk" "\\0"
+            VALUE "LegalCopyright", "Copyright © 2026 Burger Remote." "\\0"
+            VALUE "OriginalFilename", "rustdesk.exe" "\\0"
+            VALUE "ProductName", "Burger Remote" "\\0\"""",
+        "win_runner_rc_metadata",
+    )
+
+    # -------------------------------------------------------------------------
+    # B. Core Theme Engine, Palette, Window Name & Manual Update Helper
+    # -------------------------------------------------------------------------
+    common_dart = pathlib.Path("flutter/lib/common.dart")
+    replace_exact(
+        common_dart,
+        """  static final light = ColorThemeExtension(
+    border: Color(0xFFCCCCCC),
+    border2: Color(0xFFBBBBBB),
+    border3: Colors.black26,
+    highlight: Color(0xFFE5E5E5),
+    drag_indicator: Colors.grey[800],
+    shadow: Colors.black,
+    errorBannerBg: Color(0xFFFDEEEB),
+    me: Colors.green,
+    toastBg: Colors.black.withOpacity(0.6),
+    toastText: Colors.white,
+    divider: Colors.black38,
+  );
+
+  static final dark = ColorThemeExtension(
+    border: Color(0xFF555555),
+    border2: Color(0xFFE5E5E5),
+    border3: Colors.white24,
+    highlight: Color(0xFF3F3F3F),
+    drag_indicator: Colors.grey,
+    shadow: Colors.grey,
+    errorBannerBg: Color(0xFF470F2D),
+    me: Colors.greenAccent,
+    toastBg: Colors.white.withOpacity(0.6),
+    toastText: Colors.black,
+    divider: Colors.white38,
+  );""",
+        """  static final light = ColorThemeExtension(
+    border: Color(0xFFE2DAD0),
+    border2: Color(0xFFD0C6B9),
+    border3: Colors.black12,
+    highlight: Color(0xFFEDE6DC),
+    drag_indicator: Color(0xFF6B6878),
+    shadow: Colors.black26,
+    errorBannerBg: Color(0xFFFDF0ED),
+    me: Color(0xFF1F9D78),
+    toastBg: Color(0xE61B1B23),
+    toastText: Color(0xFFF5F4FB),
+    divider: Color(0xFFE5DED4),
+  );
+
+  static final dark = ColorThemeExtension(
+    border: Color(0xFF2E2E3B),
+    border2: Color(0xFF444456),
+    border3: Colors.white12,
+    highlight: Color(0xFF252532),
+    drag_indicator: Color(0xFF8B8A9C),
+    shadow: Colors.black54,
+    errorBannerBg: Color(0xFF331B20),
+    me: Color(0xFF38C99D),
+    toastBg: Color(0xF0252532),
+    toastText: Color(0xFFF5F4FB),
+    divider: Color(0xFF2B2B37),
+  );""",
+        "common_color_theme_extension",
+    )
+
+    replace_exact(
+        common_dart,
+        """  static const Color grayBg = Color(0xFFEFEFF2);
+  static const Color accent = Color(0xFF0071FF);
+  static const Color accent50 = Color(0x770071FF);
+  static const Color accent80 = Color(0xAA0071FF);
+  static const Color canvasColor = Color(0xFF212121);
+  static const Color border = Color(0xFFCCCCCC);
+  static const Color idColor = Color(0xFF00B6F0);
+  static const Color darkGray = Color.fromARGB(255, 148, 148, 148);
+  static const Color cmIdColor = Color(0xFF21790B);
+  static const Color dark = Colors.black87;
+  static const Color button = Color(0xFF2C8CFF);
+  static const Color hoverBorder = Color(0xFF999999);""",
+        """  static const Color grayBg = Color(0xFFF2EDE6);
+  static const Color accent = Color(0xFFFF8A4C);
+  static const Color accentLight = Color(0xFFDF6322);
+  static const Color accent50 = Color(0x80FF8A4C);
+  static const Color accent80 = Color(0xCCFF8A4C);
+  static const Color canvasColor = Color(0xFF101015);
+  static const Color border = Color(0xFFE2DAD0);
+  static const Color idColor = Color(0xFFFF9256);
+  static const Color darkGray = Color(0xFF8F8E9F);
+  static const Color cmIdColor = Color(0xFF21790B);
+  static const Color dark = Color(0xFF1C1A22);
+  static const Color button = Color(0xFFFF804A);
+  static const Color hoverBorder = Color(0xFF525165);""",
+        "common_mytheme_colors",
+    )
+
+    replace_exact(
+        common_dart,
+        """  static SwitchThemeData switchTheme() {
+    return SwitchThemeData(
+        splashRadius: (isDesktop || isWebDesktop) ? 0 : kRadialReactionRadius);
+  }
+
+  static RadioThemeData radioTheme() {
+    return RadioThemeData(
+        splashRadius: (isDesktop || isWebDesktop) ? 0 : kRadialReactionRadius);
+  }
+
+  // Checkbox
+  static const CheckboxThemeData checkboxTheme = CheckboxThemeData(
+    splashRadius: 0,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.all(
+        Radius.circular(5),
+      ),
+    ),
+  );""",
+        """  static SwitchThemeData switchTheme() {
+    return SwitchThemeData(
+      splashRadius: (isDesktop || isWebDesktop) ? 0 : kRadialReactionRadius,
+      thumbColor: MaterialStateProperty.resolveWith((states) {
+        if (states.contains(MaterialState.selected)) return MyTheme.accent;
+        return null;
+      }),
+      trackColor: MaterialStateProperty.resolveWith((states) {
+        if (states.contains(MaterialState.selected)) {
+          return MyTheme.accent.withOpacity(0.38);
+        }
+        return null;
+      }),
+    );
+  }
+
+  static RadioThemeData radioTheme() {
+    return RadioThemeData(
+      splashRadius: (isDesktop || isWebDesktop) ? 0 : kRadialReactionRadius,
+      fillColor: MaterialStateProperty.resolveWith((states) {
+        if (states.contains(MaterialState.selected)) return MyTheme.accent;
+        return null;
+      }),
+    );
+  }
+
+  // Checkbox
+  static final CheckboxThemeData checkboxTheme = CheckboxThemeData(
+    splashRadius: 0,
+    fillColor: MaterialStateProperty.resolveWith((states) {
+      if (states.contains(MaterialState.selected)) return MyTheme.accent;
+      return null;
+    }),
+    checkColor: MaterialStateProperty.all(const Color(0xFF1F1107)),
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.all(
+        Radius.circular(5),
+      ),
+    ),
+  );""",
+        "common_control_themes",
+    )
+
+    replace_exact(
+        common_dart,
+        """  static ThemeData lightTheme = ThemeData(
+    // https://stackoverflow.com/questions/77537315/after-upgrading-to-flutter-3-16-the-app-bar-background-color-button-size-and
+    useMaterial3: false,
+    brightness: Brightness.light,
+    hoverColor: Color.fromARGB(255, 224, 224, 224),
+    scaffoldBackgroundColor: Colors.white,
+    dialogBackgroundColor: Colors.white,
+    appBarTheme: AppBarTheme(
+      shadowColor: Colors.transparent,
+    ),
+    dialogTheme: DialogTheme(
+      elevation: 15,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18.0),
+        side: BorderSide(
+          width: 1,
+          color: grayBg,
+        ),
+      ),
+    ),
+    scrollbarTheme: scrollbarTheme,
+    inputDecorationTheme: isDesktop
+        ? InputDecorationTheme(
+            fillColor: grayBg,
+            filled: true,
+            isDense: true,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
+          )
+        : null,
+    textTheme: const TextTheme(
+        titleLarge: TextStyle(fontSize: 19, color: Colors.black87),
+        titleSmall: TextStyle(fontSize: 14, color: Colors.black87),
+        bodySmall: TextStyle(fontSize: 12, color: Colors.black87, height: 1.25),
+        bodyMedium:
+            TextStyle(fontSize: 14, color: Colors.black87, height: 1.25),
+        labelLarge: TextStyle(fontSize: 16.0, color: MyTheme.accent80)),
+    cardColor: grayBg,
+    hintColor: Color(0xFFAAAAAA),
+    visualDensity: VisualDensity.adaptivePlatformDensity,
+    tabBarTheme: const TabBarTheme(
+      labelColor: Colors.black87,
+    ),
+    tooltipTheme: tooltipTheme(),
+    splashColor: (isDesktop || isWebDesktop) ? Colors.transparent : null,
+    highlightColor: (isDesktop || isWebDesktop) ? Colors.transparent : null,
+    splashFactory: (isDesktop || isWebDesktop) ? NoSplash.splashFactory : null,
+    textButtonTheme: (isDesktop || isWebDesktop)
+        ? TextButtonThemeData(
+            style: TextButton.styleFrom(
+              splashFactory: NoSplash.splashFactory,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18.0),
+              ),
+            ),
+          )
+        : mobileTextButtonTheme,
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        backgroundColor: MyTheme.accent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8.0),
+        ),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        backgroundColor: grayBg,
+        foregroundColor: Colors.black87,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8.0),
+        ),
+      ),
+    ),
+    switchTheme: switchTheme(),
+    radioTheme: radioTheme(),
+    checkboxTheme: checkboxTheme,
+    listTileTheme: listTileTheme,
+    menuBarTheme: MenuBarThemeData(
+        style:
+            MenuStyle(backgroundColor: MaterialStatePropertyAll(Colors.white))),
+    colorScheme: ColorScheme.light(
+        primary: Colors.blue, secondary: accent, background: grayBg),
+    popupMenuTheme: PopupMenuThemeData(
+        color: Colors.white,
+        shape: RoundedRectangleBorder(
+          side: BorderSide(
+              color: (isDesktop || isWebDesktop)
+                  ? Color(0xFFECECEC)
+                  : Colors.transparent),
+          borderRadius: BorderRadius.all(Radius.circular(8.0)),
+        )),
+  ).copyWith(
+    extensions: <ThemeExtension<dynamic>>[
+      ColorThemeExtension.light,
+      TabbarTheme.light,
+    ],
+  );
+  static ThemeData darkTheme = ThemeData(
+    useMaterial3: false,
+    brightness: Brightness.dark,
+    hoverColor: Color.fromARGB(255, 45, 46, 53),
+    scaffoldBackgroundColor: Color(0xFF18191E),
+    dialogBackgroundColor: Color(0xFF18191E),
+    appBarTheme: AppBarTheme(
+      shadowColor: Colors.transparent,
+    ),
+    dialogTheme: DialogTheme(
+      elevation: 15,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18.0),
+        side: BorderSide(
+          width: 1,
+          color: Color(0xFF24252B),
+        ),
+      ),
+    ),
+    scrollbarTheme: scrollbarThemeDark,
+    inputDecorationTheme: (isDesktop || isWebDesktop)
+        ? InputDecorationTheme(
+            fillColor: Color(0xFF24252B),
+            filled: true,
+            isDense: true,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
+          )
+        : null,
+    textTheme: const TextTheme(
+      titleLarge: TextStyle(fontSize: 19),
+      titleSmall: TextStyle(fontSize: 14),
+      bodySmall: TextStyle(fontSize: 12, height: 1.25),
+      bodyMedium: TextStyle(fontSize: 14, height: 1.25),
+      labelLarge: TextStyle(
+        fontSize: 16.0,
+        fontWeight: FontWeight.bold,
+        color: accent80,
+      ),
+    ),
+    cardColor: Color(0xFF24252B),
+    visualDensity: VisualDensity.adaptivePlatformDensity,
+    tabBarTheme: const TabBarTheme(
+      labelColor: Colors.white70,
+    ),
+    tooltipTheme: tooltipTheme(),
+    splashColor: (isDesktop || isWebDesktop) ? Colors.transparent : null,
+    highlightColor: (isDesktop || isWebDesktop) ? Colors.transparent : null,
+    splashFactory: (isDesktop || isWebDesktop) ? NoSplash.splashFactory : null,
+    textButtonTheme: (isDesktop || isWebDesktop)
+        ? TextButtonThemeData(
+            style: TextButton.styleFrom(
+              splashFactory: NoSplash.splashFactory,
+              disabledForegroundColor: Colors.white70,
+              foregroundColor: Colors.white70,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18.0),
+              ),
+            ),
+          )
+        : mobileTextButtonTheme,
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        backgroundColor: MyTheme.accent,
+        foregroundColor: Colors.white,
+        disabledForegroundColor: Colors.white70,
+        disabledBackgroundColor: Colors.white10,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8.0),
+        ),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        backgroundColor: Color(0xFF24252B),
+        side: BorderSide(color: Colors.white12, width: 0.5),
+        disabledForegroundColor: Colors.white70,
+        foregroundColor: Colors.white70,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8.0),
+        ),
+      ),
+    ),
+    switchTheme: switchTheme(),
+    radioTheme: radioTheme(),
+    checkboxTheme: checkboxTheme,
+    listTileTheme: listTileTheme,
+    menuBarTheme: MenuBarThemeData(
+        style: MenuStyle(
+            backgroundColor: MaterialStatePropertyAll(Color(0xFF121212)))),
+    colorScheme: ColorScheme.dark(
+      primary: Colors.blue,
+      secondary: accent,
+      background: Color(0xFF24252B),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+        shape: RoundedRectangleBorder(
+      side: BorderSide(color: Colors.white24),
+      borderRadius: BorderRadius.all(Radius.circular(8.0)),
+    )),
+  ).copyWith(
+    extensions: <ThemeExtension<dynamic>>[
+      ColorThemeExtension.dark,
+      TabbarTheme.dark,
+    ],
+  );""",
+        """  static ThemeData lightTheme = ThemeData(
+    useMaterial3: false,
+    brightness: Brightness.light,
+    hoverColor: const Color(0xFFEBE4DB),
+    scaffoldBackgroundColor: const Color(0xFFFAF8F5),
+    dialogBackgroundColor: Colors.white,
+    dividerColor: const Color(0xFFE5DED4),
+    appBarTheme: AppBarTheme(
+      backgroundColor: Colors.white,
+      foregroundColor: Color(0xFF1C1A22),
+      elevation: 0,
+      shadowColor: Colors.transparent,
+      iconTheme: IconThemeData(color: Color(0xFF1C1A22)),
+    ),
+    cardTheme: CardTheme(
+      elevation: 0,
+      color: Colors.white,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12.0),
+        side: BorderSide(color: Color(0xFFE5DED4), width: 1),
+      ),
+    ),
+    dialogTheme: DialogTheme(
+      elevation: 10,
+      backgroundColor: Colors.white,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14.0),
+        side: BorderSide(
+          width: 1,
+          color: Color(0xFFE2DAD0),
+        ),
+      ),
+    ),
+    scrollbarTheme: scrollbarTheme,
+    inputDecorationTheme: isDesktop
+        ? InputDecorationTheme(
+            fillColor: const Color(0xFFEFEAE2),
+            filled: true,
+            isDense: true,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: const BorderSide(color: Color(0xFFDDD4C8), width: 1),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: const BorderSide(color: Color(0xFFDDD4C8), width: 1),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide:
+                  const BorderSide(color: Color(0xFFDF6322), width: 1.5),
+            ),
+          )
+        : null,
+    textTheme: const TextTheme(
+        titleLarge: TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+            color: Color(0xFF1C1A22)),
+        titleSmall: TextStyle(fontSize: 14, color: Color(0xFF1C1A22)),
+        bodySmall: TextStyle(fontSize: 12, color: Color(0xFF666373), height: 1.3),
+        bodyMedium:
+            TextStyle(fontSize: 14, color: Color(0xFF1C1A22), height: 1.35),
+        labelLarge: TextStyle(fontSize: 15.0, color: Color(0xFFDF6322))),
+    cardColor: Colors.white,
+    hintColor: const Color(0xFF9490A0),
+    visualDensity: VisualDensity.adaptivePlatformDensity,
+    tabBarTheme: const TabBarTheme(
+      labelColor: Color(0xFF1C1A22),
+    ),
+    tooltipTheme: tooltipTheme(),
+    splashColor: (isDesktop || isWebDesktop) ? Colors.transparent : null,
+    highlightColor: (isDesktop || isWebDesktop) ? Colors.transparent : null,
+    splashFactory: (isDesktop || isWebDesktop) ? NoSplash.splashFactory : null,
+    textButtonTheme: (isDesktop || isWebDesktop)
+        ? TextButtonThemeData(
+            style: TextButton.styleFrom(
+              foregroundColor: const Color(0xFFDF6322),
+              splashFactory: NoSplash.splashFactory,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10.0),
+              ),
+            ),
+          )
+        : mobileTextButtonTheme,
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        elevation: 0,
+        backgroundColor: const Color(0xFFDF6322),
+        foregroundColor: Colors.white,
+        textStyle: const TextStyle(fontWeight: FontWeight.w600),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10.0),
+        ),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        backgroundColor: Colors.white,
+        foregroundColor: const Color(0xFF1C1A22),
+        side: const BorderSide(color: Color(0xFFD3C9BC), width: 1),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10.0),
+        ),
+      ),
+    ),
+    sliderTheme: SliderThemeData(
+      activeTrackColor: const Color(0xFFDF6322),
+      inactiveTrackColor: const Color(0xFFDDD4C8),
+      thumbColor: const Color(0xFFDF6322),
+      overlayColor: const Color(0xFFDF6322).withOpacity(0.16),
+    ),
+    progressIndicatorTheme: ProgressIndicatorThemeData(
+      color: Color(0xFFDF6322),
+      linearTrackColor: Color(0xFFE5DED4),
+    ),
+    bottomNavigationBarTheme: BottomNavigationBarThemeData(
+      backgroundColor: Colors.white,
+      selectedItemColor: Color(0xFFDF6322),
+      unselectedItemColor: Color(0xFF7D798A),
+      elevation: 0,
+    ),
+    switchTheme: switchTheme(),
+    radioTheme: radioTheme(),
+    checkboxTheme: checkboxTheme,
+    listTileTheme: listTileTheme,
+    menuBarTheme: MenuBarThemeData(
+        style:
+            MenuStyle(backgroundColor: MaterialStatePropertyAll(Colors.white))),
+    colorScheme: ColorScheme.light(
+        primary: Color(0xFFDF6322),
+        secondary: accent,
+        background: Color(0xFFF2EDE6),
+        surface: Colors.white),
+    popupMenuTheme: PopupMenuThemeData(
+        color: Colors.white,
+        shape: RoundedRectangleBorder(
+          side: BorderSide(
+              color: (isDesktop || isWebDesktop)
+                  ? const Color(0xFFE2DAD0)
+                  : Colors.transparent),
+          borderRadius: const BorderRadius.all(Radius.circular(10.0)),
+        )),
+  ).copyWith(
+    extensions: <ThemeExtension<dynamic>>[
+      ColorThemeExtension.light,
+      TabbarTheme.light,
+    ],
+  );
+  static ThemeData darkTheme = ThemeData(
+    useMaterial3: false,
+    brightness: Brightness.dark,
+    hoverColor: const Color(0xFF242430),
+    scaffoldBackgroundColor: const Color(0xFF101015),
+    dialogBackgroundColor: const Color(0xFF1B1B23),
+    dividerColor: const Color(0xFF2B2B37),
+    appBarTheme: AppBarTheme(
+      backgroundColor: Color(0xFF16161D),
+      foregroundColor: Color(0xFFF5F4FB),
+      elevation: 0,
+      shadowColor: Colors.transparent,
+      iconTheme: IconThemeData(color: Color(0xFFF5F4FB)),
+    ),
+    cardTheme: CardTheme(
+      elevation: 0,
+      color: Color(0xFF1B1B23),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12.0),
+        side: BorderSide(color: Color(0xFF2E2E3B), width: 1),
+      ),
+    ),
+    dialogTheme: DialogTheme(
+      elevation: 14,
+      backgroundColor: Color(0xFF1B1B23),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14.0),
+        side: BorderSide(
+          width: 1,
+          color: Color(0xFF343442),
+        ),
+      ),
+    ),
+    scrollbarTheme: scrollbarThemeDark,
+    inputDecorationTheme: (isDesktop || isWebDesktop)
+        ? InputDecorationTheme(
+            fillColor: const Color(0xFF121218),
+            filled: true,
+            isDense: true,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: const BorderSide(color: Color(0xFF2F2F3D), width: 1),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: const BorderSide(color: Color(0xFF2F2F3D), width: 1),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide:
+                  const BorderSide(color: Color(0xFFFF8A4C), width: 1.5),
+            ),
+          )
+        : null,
+    textTheme: const TextTheme(
+      titleLarge: TextStyle(
+          fontSize: 18,
+          fontWeight: FontWeight.w600,
+          color: Color(0xFFF5F4FB)),
+      titleSmall: TextStyle(fontSize: 14, color: Color(0xFFF5F4FB)),
+      bodySmall: TextStyle(fontSize: 12, color: Color(0xFFA5A4B4), height: 1.3),
+      bodyMedium:
+          TextStyle(fontSize: 14, color: Color(0xFFEBEAF4), height: 1.35),
+      labelLarge: TextStyle(
+        fontSize: 15.0,
+        fontWeight: FontWeight.w600,
+        color: accent,
+      ),
+    ),
+    cardColor: const Color(0xFF1B1B23),
+    hintColor: const Color(0xFF747386),
+    visualDensity: VisualDensity.adaptivePlatformDensity,
+    tabBarTheme: const TabBarTheme(
+      labelColor: Color(0xFFF5F4FB),
+    ),
+    tooltipTheme: tooltipTheme(),
+    splashColor: (isDesktop || isWebDesktop) ? Colors.transparent : null,
+    highlightColor: (isDesktop || isWebDesktop) ? Colors.transparent : null,
+    splashFactory: (isDesktop || isWebDesktop) ? NoSplash.splashFactory : null,
+    textButtonTheme: (isDesktop || isWebDesktop)
+        ? TextButtonThemeData(
+            style: TextButton.styleFrom(
+              splashFactory: NoSplash.splashFactory,
+              disabledForegroundColor: Colors.white54,
+              foregroundColor: const Color(0xFFFF9256),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10.0),
+              ),
+            ),
+          )
+        : mobileTextButtonTheme,
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        elevation: 0,
+        backgroundColor: MyTheme.accent,
+        foregroundColor: const Color(0xFF1E1108),
+        disabledForegroundColor: Colors.white54,
+        disabledBackgroundColor: Colors.white10,
+        textStyle: const TextStyle(fontWeight: FontWeight.w700),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10.0),
+        ),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        backgroundColor: const Color(0xFF23232E),
+        side: const BorderSide(color: Color(0xFF3B3B4B), width: 1),
+        disabledForegroundColor: Colors.white38,
+        foregroundColor: const Color(0xFFECEBF4),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10.0),
+        ),
+      ),
+    ),
+    sliderTheme: SliderThemeData(
+      activeTrackColor: MyTheme.accent,
+      inactiveTrackColor: const Color(0xFF323240),
+      thumbColor: const Color(0xFFFF9A62),
+      overlayColor: MyTheme.accent.withOpacity(0.18),
+    ),
+    progressIndicatorTheme: ProgressIndicatorThemeData(
+      color: MyTheme.accent,
+      linearTrackColor: Color(0xFF2B2B37),
+    ),
+    bottomNavigationBarTheme: BottomNavigationBarThemeData(
+      backgroundColor: Color(0xFF16161D),
+      selectedItemColor: MyTheme.accent,
+      unselectedItemColor: Color(0xFF8B8A9C),
+      elevation: 0,
+    ),
+    switchTheme: switchTheme(),
+    radioTheme: radioTheme(),
+    checkboxTheme: checkboxTheme,
+    listTileTheme: listTileTheme,
+    menuBarTheme: MenuBarThemeData(
+        style: MenuStyle(
+            backgroundColor: MaterialStatePropertyAll(Color(0xFF16161D)))),
+    colorScheme: ColorScheme.dark(
+      primary: MyTheme.accent,
+      secondary: Color(0xFFFF9256),
+      background: Color(0xFF16161D),
+      surface: Color(0xFF1B1B23),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+        color: Color(0xFF1B1B23),
+        shape: RoundedRectangleBorder(
+      side: BorderSide(color: Color(0xFF343442)),
+      borderRadius: BorderRadius.all(Radius.circular(10.0)),
+    )),
+  ).copyWith(
+    extensions: <ThemeExtension<dynamic>>[
+      ColorThemeExtension.dark,
+      TabbarTheme.dark,
+    ],
+  );""",
+        "common_light_and_dark_themes",
+    )
+
+    replace_exact(
+        common_dart,
+        """      style: const TextStyle(
+        color: Colors.blue,
+        decoration: TextDecoration.underline,
+      ),""",
+        """      style: const TextStyle(
+        color: MyTheme.accent,
+        decoration: TextDecoration.underline,
+      ),""",
+        "common_link_accent_color",
+    )
+    replace_exact(
+        common_dart,
+        "  return Color(0xFF2C8CFF);",
+        "  return MyTheme.accent;",
+        "common_msgbox_default_accent",
+    )
+    replace_exact(
+        common_dart,
+        """String getWindowName({WindowType? overrideType}) {
+  final name = bind.mainGetAppNameSync();""",
+        """String getWindowName({WindowType? overrideType}) {
+  const name = 'Burger Remote';""",
+        "common_get_window_name_burger",
+    )
+    replace_exact(
+        common_dart,
+        """void checkUpdate() {
+  if (!isWeb) {
+    if (!bind.isCustomClient()) {
+      platformFFI.registerEventHandler(
+          kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,
+          (Map<String, dynamic> evt) async {
+        if (evt['url'] is String) {
+          stateGlobal.updateUrl.value = evt['url'];
+        }
+      });
+      Timer(const Duration(seconds: 1), () async {
+        bind.mainGetSoftwareUpdateUrl();
+      });
+    }
+  }
+}""",
+        """void checkUpdate() {
+  if (!isWeb) {
+    if (!bind.isCustomClient()) {
+      platformFFI.registerEventHandler(
+          kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,
+          (Map<String, dynamic> evt) async {
+        if (evt['url'] is String) {
+          stateGlobal.updateUrl.value = evt['url'];
+        }
+      });
+      Timer(const Duration(seconds: 1), () async {
+        bind.mainGetSoftwareUpdateUrl();
+      });
+    }
+  }
+}
+
+Future<String?> triggerManualUpdateCheck() async {
+  if (isWeb) return null;
+  final completer = Completer<String>();
+  platformFFI.registerEventHandler(
+      kCheckSoftwareUpdateFinish, 'burger-manual-update',
+      (Map<String, dynamic> evt) async {
+    final u = (evt['url'] is String) ? evt['url'] as String : '';
+    stateGlobal.updateUrl.value = u;
+    if (!completer.isCompleted) {
+      completer.complete(u);
+    }
+  }, replace: true);
+  try {
+    await bind.mainSetCommon(key: 'check-update-now', value: '');
+    final url = await completer.future.timeout(const Duration(seconds: 8));
+    if (url.isNotEmpty) {
+      final newVer = bind.mainGetNewVersion();
+      showToast(newVer.isNotEmpty
+          ? '${translate('Download new version')} ($newVer)'
+          : translate('Download new version'));
+    } else {
+      final cur = await bind.mainGetVersion();
+      showToast('已是最新版本 (v$cur)');
+    }
+    return url;
+  } catch (_) {
+    showToast('检查更新超时，请稍后重试');
+    return null;
+  } finally {
+    platformFFI.unregisterEventHandler(
+        kCheckSoftwareUpdateFinish, 'burger-manual-update');
+  }
+}""",
+        "common_manual_update_check_helper",
+    )
+
+    # -------------------------------------------------------------------------
+    # C. Desktop Titlebar & Tabbar (obsidian chrome + Burger brand)
+    # -------------------------------------------------------------------------
+    replace_exact(
+        pathlib.Path("flutter/lib/desktop/widgets/titlebar_widget.dart"),
+        """const sidebarColor = Color(0xFF0C6AF6);
+const backgroundStartColor = Color(0xFF0583EA);
+const backgroundEndColor = Color(0xFF0697EA);""",
+        """const sidebarColor = Color(0xFF16161D);
+const backgroundStartColor = Color(0xFF16161D);
+const backgroundEndColor = Color(0xFF1B1B23);""",
+        "titlebar_widget_obsidian_palette",
+    )
+
+    tabbar_widget = pathlib.Path("flutter/lib/desktop/widgets/tabbar_widget.dart")
+    replace_exact(
+        tabbar_widget,
+        """                        Offstage(
+                            offstage: !showTitle,
+                            child: const Text(
+                              "RustDesk",
+                              style: TextStyle(fontSize: 13),
+                            ).marginOnly(left: 2))""",
+        """                        Offstage(
+                            offstage: !showTitle,
+                            child: const Text(
+                              "Burger Remote",
+                              style: TextStyle(
+                                  fontSize: 13, fontWeight: FontWeight.w600),
+                            ).marginOnly(left: 4))""",
+        "tabbar_widget_burger_title",
+    )
+    replace_exact(
+        tabbar_widget,
+        """  static const light = TabbarTheme(
+      selectedTabIconColor: MyTheme.accent,
+      unSelectedTabIconColor: Color.fromARGB(255, 162, 203, 241),
+      selectedTextColor: Colors.black,
+      unSelectedTextColor: Color.fromARGB(255, 112, 112, 112),
+      selectedIconColor: Color.fromARGB(255, 26, 26, 26),
+      unSelectedIconColor: Color.fromARGB(255, 96, 96, 96),
+      dividerColor: Color.fromARGB(255, 238, 238, 238),
+      hoverColor: Colors.white54,
+      closeHoverColor: Colors.white,
+      selectedTabBackgroundColor: Colors.white54);
+
+  static const dark = TabbarTheme(
+      selectedTabIconColor: MyTheme.accent,
+      unSelectedTabIconColor: Color.fromARGB(255, 30, 65, 98),
+      selectedTextColor: Colors.white,
+      unSelectedTextColor: Color.fromARGB(255, 192, 192, 192),
+      selectedIconColor: Color.fromARGB(255, 192, 192, 192),
+      unSelectedIconColor: Color.fromARGB(255, 255, 255, 255),
+      dividerColor: Color.fromARGB(255, 64, 64, 64),
+      hoverColor: Colors.black26,
+      closeHoverColor: Colors.black,
+      selectedTabBackgroundColor: Colors.black26);""",
+        """  static const light = TabbarTheme(
+      selectedTabIconColor: Color(0xFFDF6322),
+      unSelectedTabIconColor: Color(0xFF9C96A5),
+      selectedTextColor: Color(0xFF1C1A22),
+      unSelectedTextColor: Color(0xFF777382),
+      selectedIconColor: Color(0xFF1C1A22),
+      unSelectedIconColor: Color(0xFF777382),
+      dividerColor: Color(0xFFE2DAD0),
+      hoverColor: Color(0xFFEAE2D8),
+      closeHoverColor: Color(0xFFDDD4C8),
+      selectedTabBackgroundColor: Color(0xFFFAF8F5));
+
+  static const dark = TabbarTheme(
+      selectedTabIconColor: MyTheme.accent,
+      unSelectedTabIconColor: Color(0xFF7B7A8C),
+      selectedTextColor: Color(0xFFF5F4FB),
+      unSelectedTextColor: Color(0xFF9E9DAE),
+      selectedIconColor: Color(0xFFF5F4FB),
+      unSelectedIconColor: Color(0xFFB5B4C4),
+      dividerColor: Color(0xFF282834),
+      hoverColor: Color(0xFF22222D),
+      closeHoverColor: Color(0xFF2F2F3D),
+      selectedTabBackgroundColor: Color(0xFF101015));""",
+        "tabbar_theme_burger",
+    )
+
+    # -------------------------------------------------------------------------
+    # D. Desktop Home Left Rail (gui-craft: zero left stripes, cut prose walls,
+    #    1:1 skeleton placeholders, full-row click-to-copy, soft dismissible alert)
+    # -------------------------------------------------------------------------
+    desktop_home = pathlib.Path("flutter/lib/desktop/pages/desktop_home_page.dart")
+    replace_exact(
+        desktop_home,
+        "import 'dart:async';",
+        "import 'dart:async';\nimport 'dart:ui' show FontFeature;",
+        "desktop_home_import_font_feature",
+    )
+    replace_exact(
+        desktop_home,
+        "const borderColor = Color(0xFF2F65BA);",
+        "const borderColor = MyTheme.accent;",
+        "desktop_home_border_color",
+    )
+    replace_exact(
+        desktop_home,
+        """      Align(
+        alignment: Alignment.center,
+        child: loadLogo(),
+      ),
+      buildTip(context),""",
+        """      buildBrandHeader(context),
+      Align(
+        alignment: Alignment.center,
+        child: loadLogo(),
+      ),
+      buildTip(context),""",
+        "desktop_home_insert_brand_header",
+    )
+    replace_exact(
+        desktop_home,
+        """      child: Container(
+        width: isIncomingOnly ? 280.0 : 200.0,
+        color: Theme.of(context).colorScheme.background,
+        child: Stack(
+          children: [
+            Column(
+              children: [
+                SingleChildScrollView(
+                  controller: _leftPaneScrollController,
+                  child: Column(
+                    key: _childKey,
+                    children: children,
+                  ),
+                ),
+                Expanded(child: Container())
+              ],
+            ),""",
+        """      child: Container(
+        width: isIncomingOnly ? 280.0 : 240.0,
+        color: Theme.of(context).colorScheme.background,
+        child: Stack(
+          children: [
+            Column(
+              children: [
+                Expanded(
+                  child: SingleChildScrollView(
+                    controller: _leftPaneScrollController,
+                    child: Column(
+                      key: _childKey,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: children,
+                    ),
+                  ),
+                ),
+                if (!isIncomingOnly) buildLeftFooter(context),
+              ],
+            ),""",
+        "desktop_home_left_rail_structure",
+    )
+
+    replace_exact(
+        desktop_home,
+        """  buildIDBoard(BuildContext context) {
+    final model = gFFI.serverModel;
+    return Container(
+      margin: const EdgeInsets.only(left: 20, right: 11),
+      height: 57,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.baseline,
+        textBaseline: TextBaseline.alphabetic,
+        children: [
+          Container(
+            width: 2,
+            decoration: const BoxDecoration(color: MyTheme.accent),
+          ).marginOnly(top: 5),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.only(left: 7),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    height: 25,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          translate("ID"),
+                          style: TextStyle(
+                              fontSize: 14,
+                              color: Theme.of(context)
+                                  .textTheme
+                                  .titleLarge
+                                  ?.color
+                                  ?.withOpacity(0.5)),
+                        ).marginOnly(top: 5),
+                        buildPopupMenu(context)
+                      ],
+                    ),
+                  ),
+                  Flexible(
+                    child: GestureDetector(
+                      onDoubleTap: () {
+                        Clipboard.setData(
+                            ClipboardData(text: model.serverId.text));
+                        showToast(translate("Copied"));
+                      },
+                      child: TextFormField(
+                        controller: model.serverId,
+                        readOnly: true,
+                        decoration: InputDecoration(
+                          border: InputBorder.none,
+                          contentPadding: EdgeInsets.only(top: 10, bottom: 10),
+                        ),
+                        style: TextStyle(
+                          fontSize: 22,
+                        ),
+                      ).workaroundFreezeLinuxMint(),
+                    ),
+                  )
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }""",
+        """  Widget buildBrandHeader(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final hairline = isDark ? const Color(0xFF282834) : const Color(0xFFE2DAD0);
+    final accentColor = isDark ? MyTheme.accent : MyTheme.accentLight;
+    final fgColor = isDark ? const Color(0xFFF5F4FB) : const Color(0xFF1C1A22);
+    return Container(
+      height: 54,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: hairline, width: 1)),
+      ),
+      child: Row(
+        children: [
+          loadIcon(24),
+          const SizedBox(width: 9),
+          Expanded(
+            child: RichText(
+              overflow: TextOverflow.ellipsis,
+              text: TextSpan(
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.6,
+                  color: fgColor,
+                ),
+                children: [
+                  const TextSpan(text: 'BURGER '),
+                  TextSpan(
+                    text: 'REMOTE',
+                    style: TextStyle(color: accentColor),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (!bind.isDisableSettings()) buildPopupMenu(context),
+        ],
+      ),
+    );
+  }
+
+  Widget buildLeftFooter(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final hairline = isDark ? const Color(0xFF282834) : const Color(0xFFE2DAD0);
+    final muted = isDark ? const Color(0xFF7B7A8C) : const Color(0xFF8A8596);
+    final accentColor = isDark ? MyTheme.accent : MyTheme.accentLight;
+    return Container(
+      height: 36,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: hairline, width: 1)),
+      ),
+      child: Row(
+        children: [
+          Text(
+            'v""" + version + """',
+            style: TextStyle(
+              fontSize: 12,
+              color: muted,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+          const Spacer(),
+          InkWell(
+            borderRadius: BorderRadius.circular(6),
+            onTap: () async {
+              final url = await triggerManualUpdateCheck();
+              if (url != null && url.isNotEmpty && mounted) {
+                setState(() {
+                  isCardClosed = false;
+                });
+              }
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              child: Text(
+                '检查更新',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: accentColor,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  buildIDBoard(BuildContext context) {
+    final model = gFFI.serverModel;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final wellBg = isDark ? const Color(0xFF121218) : const Color(0xFFFAF8F5);
+    final wellBorder =
+        isDark ? const Color(0xFF2C2C38) : const Color(0xFFE2DAD0);
+    final labelColor =
+        isDark ? const Color(0xFF8F8E9F) : const Color(0xFF736F80);
+    final valueColor =
+        isDark ? const Color(0xFFF5F4FB) : const Color(0xFF1C1A22);
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 0),
+      child: ValueListenableBuilder<TextEditingValue>(
+        valueListenable: model.serverId,
+        builder: (context, val, _) {
+          final idText = val.text.trim();
+          final hasId = idText.isNotEmpty;
+          return Material(
+            color: wellBg,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: wellBorder, width: 1),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: hasId
+                  ? () {
+                      Clipboard.setData(ClipboardData(text: idText));
+                      showToast(translate("Copied"));
+                    }
+                  : null,
+              child: Container(
+                height: 76,
+                padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      children: [
+                        Tooltip(
+                          message: translate("desk_tip"),
+                          child: Text(
+                            translate("ID"),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: labelColor,
+                            ),
+                          ),
+                        ),
+                        const Spacer(),
+                        Icon(
+                          Icons.copy_rounded,
+                          size: 14,
+                          color: hasId ? labelColor : labelColor.withOpacity(0.35),
+                        ),
+                      ],
+                    ),
+                    Text(
+                      hasId ? idText : '—',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.0,
+                        color: hasId ? valueColor : labelColor,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }""",
+        "desktop_home_id_board_gui_craft",
+    )
+
+    replace_exact(
+        desktop_home,
+        """  Widget buildPopupMenu(BuildContext context) {
+    final textColor = Theme.of(context).textTheme.titleLarge?.color;
+    RxBool hover = false.obs;
+    return InkWell(
+      onTap: DesktopTabPage.onAddSetting,
+      child: Tooltip(
+        message: translate('Settings'),
+        child: Obx(
+          () => CircleAvatar(
+            radius: 15,
+            backgroundColor: hover.value
+                ? Theme.of(context).scaffoldBackgroundColor
+                : Theme.of(context).colorScheme.background,
+            child: Icon(
+              Icons.more_vert_outlined,
+              size: 20,
+              color: hover.value ? textColor : textColor?.withOpacity(0.5),
+            ),
+          ),
+        ),
+      ),
+      onHover: (value) => hover.value = value,
+    );
+  }""",
+        """  Widget buildPopupMenu(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final muted = isDark ? const Color(0xFF9C9BAE) : const Color(0xFF6B6778);
+    final active = isDark ? const Color(0xFFF5F4FB) : const Color(0xFF1C1A22);
+    RxBool hover = false.obs;
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: DesktopTabPage.onAddSetting,
+      onHover: (value) => hover.value = value,
+      child: Tooltip(
+        message: translate('Settings'),
+        child: Obx(
+          () => Container(
+            width: 30,
+            height: 30,
+            decoration: BoxDecoration(
+              color: hover.value
+                  ? Theme.of(context).hoverColor
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Icon(
+              Icons.settings_outlined,
+              size: 18,
+              color: hover.value ? active : muted,
+            ),
+          ),
+        ),
+      ),
+    );
+  }""",
+        "desktop_home_settings_button",
+    )
+
+    replace_exact(
+        desktop_home,
+        """  buildPasswordBoard2(BuildContext context, ServerModel model) {
+    RxBool refreshHover = false.obs;
+    RxBool editHover = false.obs;
+    final textColor = Theme.of(context).textTheme.titleLarge?.color;
+    final showOneTime = model.approveMode != 'click' &&
+        model.verificationMethod != kUsePermanentPassword;
+    return Container(
+      margin: EdgeInsets.only(left: 20.0, right: 16, top: 13, bottom: 13),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.baseline,
+        textBaseline: TextBaseline.alphabetic,
+        children: [
+          Container(
+            width: 2,
+            height: 52,
+            decoration: BoxDecoration(color: MyTheme.accent),
+          ),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.only(left: 7),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  AutoSizeText(
+                    translate("One-time Password"),
+                    style: TextStyle(
+                        fontSize: 14, color: textColor?.withOpacity(0.5)),
+                    maxLines: 1,
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: GestureDetector(
+                          onDoubleTap: () {
+                            if (showOneTime) {
+                              Clipboard.setData(
+                                  ClipboardData(text: model.serverPasswd.text));
+                              showToast(translate("Copied"));
+                            }
+                          },
+                          child: TextFormField(
+                            controller: model.serverPasswd,
+                            readOnly: true,
+                            decoration: InputDecoration(
+                              border: InputBorder.none,
+                              contentPadding:
+                                  EdgeInsets.only(top: 14, bottom: 10),
+                            ),
+                            style: TextStyle(fontSize: 15),
+                          ).workaroundFreezeLinuxMint(),
+                        ),
+                      ),
+                      if (showOneTime)
+                        AnimatedRotationWidget(
+                          onPressed: () => bind.mainUpdateTemporaryPassword(),
+                          child: Tooltip(
+                            message: translate('Refresh Password'),
+                            child: Obx(() => RotatedBox(
+                                quarterTurns: 2,
+                                child: Icon(
+                                  Icons.refresh,
+                                  color: refreshHover.value
+                                      ? textColor
+                                      : Color(0xFFDDDDDD),
+                                  size: 22,
+                                ))),
+                          ),
+                          onHover: (value) => refreshHover.value = value,
+                        ).marginOnly(right: 8, top: 4),
+                      if (!bind.isDisableSettings())
+                        InkWell(
+                          child: Tooltip(
+                            message: translate('Change Password'),
+                            child: Obx(
+                              () => Icon(
+                                Icons.edit,
+                                color: editHover.value
+                                    ? textColor
+                                    : Color(0xFFDDDDDD),
+                                size: 22,
+                              ).marginOnly(right: 8, top: 4),
+                            ),
+                          ),
+                          onTap: () => DesktopSettingPage.switch2page(
+                              SettingsTabKey.safety),
+                          onHover: (value) => editHover.value = value,
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }""",
+        """  buildPasswordBoard2(BuildContext context, ServerModel model) {
+    RxBool refreshHover = false.obs;
+    RxBool editHover = false.obs;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final wellBg = isDark ? const Color(0xFF121218) : const Color(0xFFFAF8F5);
+    final wellBorder =
+        isDark ? const Color(0xFF2C2C38) : const Color(0xFFE2DAD0);
+    final labelColor =
+        isDark ? const Color(0xFF8F8E9F) : const Color(0xFF736F80);
+    final valueColor =
+        isDark ? const Color(0xFFF5F4FB) : const Color(0xFF1C1A22);
+    final showOneTime = model.approveMode != 'click' &&
+        model.verificationMethod != kUsePermanentPassword;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+      child: ValueListenableBuilder<TextEditingValue>(
+        valueListenable: model.serverPasswd,
+        builder: (context, val, _) {
+          final pwText = val.text.trim();
+          final canCopy = showOneTime && pwText.isNotEmpty;
+          return Material(
+            color: wellBg,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: wellBorder, width: 1),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: canCopy
+                  ? () {
+                      Clipboard.setData(ClipboardData(text: pwText));
+                      showToast(translate("Copied"));
+                    }
+                  : null,
+              child: Container(
+                height: 76,
+                padding: const EdgeInsets.fromLTRB(12, 8, 8, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: AutoSizeText(
+                            translate("One-time Password"),
+                            maxLines: 1,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: labelColor,
+                            ),
+                          ),
+                        ),
+                        if (showOneTime)
+                          AnimatedRotationWidget(
+                            onPressed: () =>
+                                bind.mainUpdateTemporaryPassword(),
+                            child: Tooltip(
+                              message: translate('Refresh Password'),
+                              child: Obx(() => Padding(
+                                    padding: const EdgeInsets.all(4),
+                                    child: RotatedBox(
+                                      quarterTurns: 2,
+                                      child: Icon(
+                                        Icons.refresh_rounded,
+                                        color: refreshHover.value
+                                            ? valueColor
+                                            : labelColor,
+                                        size: 16,
+                                      ),
+                                    ),
+                                  )),
+                            ),
+                            onHover: (value) => refreshHover.value = value,
+                          ),
+                        if (!bind.isDisableSettings())
+                          InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () => DesktopSettingPage.switch2page(
+                                SettingsTabKey.safety),
+                            onHover: (value) => editHover.value = value,
+                            child: Tooltip(
+                              message: translate('Change Password'),
+                              child: Obx(
+                                () => Padding(
+                                  padding: const EdgeInsets.all(4),
+                                  child: Icon(
+                                    Icons.edit_outlined,
+                                    color: editHover.value
+                                        ? valueColor
+                                        : labelColor,
+                                    size: 16,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    Text(
+                      pwText.isEmpty ? '—' : pwText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.8,
+                        color: canCopy ? valueColor : labelColor,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }""",
+        "desktop_home_password_board_gui_craft",
+    )
+
+    # Cut redundant explanatory prose wall (Rule 2)
+    replace_exact(
+        desktop_home,
+        """  buildTip(BuildContext context) {
+    final isOutgoingOnly = bind.isOutgoingOnly();
+    return Padding(
+      padding:
+          const EdgeInsets.only(left: 20.0, right: 16, top: 16.0, bottom: 5),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Column(
+            children: [
+              if (!isOutgoingOnly)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    translate("Your Desktop"),
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                ),
+            ],
+          ),
+          SizedBox(
+            height: 10.0,
+          ),
+          if (!isOutgoingOnly)
+            Text(
+              translate("desk_tip"),
+              overflow: TextOverflow.clip,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          if (isOutgoingOnly)
+            Text(
+              translate("outgoing_only_desk_tip"),
+              overflow: TextOverflow.clip,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+        ],
+      ),
+    );
+  }""",
+        """  buildTip(BuildContext context) {
+    if (bind.isOutgoingOnly()) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(14, 14, 14, 4),
+        child: Text(
+          translate("outgoing_only_desk_tip"),
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      );
+    }
+    return const SizedBox.shrink();
+  }""",
+        "desktop_home_cut_redundant_prose",
+    )
+
+    # Replace screaming pink/magenta billboard card with soft-tinted dismissible banner
+    replace_exact(
+        desktop_home,
+        """    return Stack(
+      children: [
+        Container(
+          margin: EdgeInsets.fromLTRB(
+              0, marginTop, 0, bind.isIncomingOnly() ? marginTop : 0),
+          child: Container(
+              decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                begin: Alignment.centerLeft,
+                end: Alignment.centerRight,
+                colors: [
+                  Color.fromARGB(255, 226, 66, 188),
+                  Color.fromARGB(255, 244, 114, 124),
+                ],
+              )),
+              padding: EdgeInsets.all(20),
+              child: Column(
+                  mainAxisAlignment: MainAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: (title.isNotEmpty
+                          ? <Widget>[
+                              Center(
+                                  child: Text(
+                                translate(title),
+                                style: TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 15),
+                              ).marginOnly(bottom: 6)),
+                            ]
+                          : <Widget>[]) +
+                      <Widget>[
+                        if (content.isNotEmpty)
+                          Text(
+                            translate(content),
+                            style: TextStyle(
+                                height: 1.5,
+                                color: Colors.white,
+                                fontWeight: FontWeight.normal,
+                                fontSize: 13),
+                          ).marginOnly(bottom: 20)
+                      ] +
+                      (btnText.isNotEmpty
+                          ? <Widget>[
+                              Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    FixedWidthButton(
+                                      width: 150,
+                                      padding: 8,
+                                      isOutline: true,
+                                      text: translate(btnText),
+                                      textColor: Colors.white,
+                                      borderColor: Colors.white,
+                                      textSize: 20,
+                                      radius: 10,
+                                      onTap: onPressed,
+                                    )
+                                  ])
+                            ]
+                          : <Widget>[]) +
+                      (help != null
+                          ? <Widget>[
+                              Center(
+                                  child: InkWell(
+                                      onTap: () async =>
+                                          await launchUrl(Uri.parse(link!)),
+                                      child: Text(
+                                        translate(help),
+                                        style: TextStyle(
+                                            decoration:
+                                                TextDecoration.underline,
+                                            color: Colors.white,
+                                            fontSize: 12),
+                                      )).marginOnly(top: 6)),
+                            ]
+                          : <Widget>[]))),
+        ),
+        if (closeButton != null && closeButton == true)
+          Positioned(
+            top: 18,
+            right: 0,
+            child: IconButton(
+              icon: Icon(
+                Icons.close,
+                color: Colors.white,
+                size: 20,
+              ),
+              onPressed: closeCard,
+            ),
+          ),
+      ],
+    );""",
+        """    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final tintBg = isDark ? const Color(0xFF281E18) : const Color(0xFFFFF4EC);
+    final tintBorder = isDark
+        ? MyTheme.accent.withOpacity(0.45)
+        : MyTheme.accentLight.withOpacity(0.35);
+    final titleColor = isDark ? MyTheme.accent : MyTheme.accentLight;
+    final bodyColor =
+        isDark ? const Color(0xFFE7E4EE) : const Color(0xFF332F3B);
+
+    return Container(
+      margin: EdgeInsets.fromLTRB(
+          14, marginTop > 14 ? 14 : marginTop, 14, bind.isIncomingOnly() ? 14 : 0),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: tintBg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: tintBorder, width: 1),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (title.isNotEmpty || (closeButton ?? false))
+            Row(
+              children: [
+                Icon(Icons.info_outline_rounded, size: 15, color: titleColor),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    title.isNotEmpty ? translate(title) : '提示',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: titleColor,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 12.5,
+                    ),
+                  ),
+                ),
+                if (closeButton == true)
+                  InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: closeCard,
+                    child: Padding(
+                      padding: const EdgeInsets.all(2),
+                      child: Icon(Icons.close_rounded,
+                          size: 16, color: bodyColor.withOpacity(0.7)),
+                    ),
+                  ),
+              ],
+            ).marginOnly(bottom: 6),
+          if (content.isNotEmpty)
+            Text(
+              translate(content),
+              style: TextStyle(
+                height: 1.4,
+                color: bodyColor,
+                fontSize: 12.5,
+              ),
+            ).marginOnly(bottom: btnText.isNotEmpty ? 10 : 0),
+          if (btnText.isNotEmpty)
+            SizedBox(
+              width: double.infinity,
+              height: 34,
+              child: ElevatedButton(
+                onPressed: onPressed,
+                style: ElevatedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                ),
+                child: Text(translate(btnText),
+                    style: const TextStyle(fontSize: 13)),
+              ),
+            ),
+          if (help != null && link != null)
+            Center(
+              child: InkWell(
+                onTap: () async => await launchUrl(Uri.parse(link)),
+                child: Text(
+                  translate(help),
+                  style: TextStyle(
+                    decoration: TextDecoration.underline,
+                    color: titleColor,
+                    fontSize: 12,
+                  ),
+                ),
+              ).marginOnly(top: 6),
+            ),
+        ],
+      ),
+    );""",
+        "desktop_home_soft_dismissible_banner",
+    )
+
+    # -------------------------------------------------------------------------
+    # E. Desktop Right Pane: Unified Single-Row Command Bar & Quiet Status Strip
+    # -------------------------------------------------------------------------
+    desktop_conn = pathlib.Path("flutter/lib/desktop/pages/connection_page.dart")
+    replace_exact(
+        desktop_conn,
+        "import 'dart:async';",
+        "import 'dart:async';\nimport 'dart:ui' show FontFeature;",
+        "desktop_conn_import_font_feature",
+    )
+    replace_exact(
+        desktop_conn,
+        """  double get em => 14.0;
+  double? get height => bind.isIncomingOnly() ? null : em * 3;""",
+        """  double get em => 12.5;
+  double? get height => bind.isIncomingOnly() ? null : 36.0;""",
+        "desktop_conn_status_height",
+    )
+    replace_exact(
+        desktop_conn,
+        """    setupServerWidget() => Flexible(
+          child: Offstage(
+            offstage: !(!_svcStopped.value &&
+                stateGlobal.svcStatus.value == SvcStatus.ready &&
+                _svcIsUsingPublicServer.value),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Text(', ', style: TextStyle(fontSize: em)),
+                Flexible(
+                  child: InkWell(
+                    onTap: onUsePublicServerGuide,
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            translate('setup_server_tip'),
+                            style: TextStyle(
+                                decoration: TextDecoration.underline,
+                                fontSize: em),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              ],
+            ),
+          ),
+        );
+
+    basicWidget() => Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Container(
+              height: 8,
+              width: 8,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(4),
+                color: _svcStopped.value ||
+                        stateGlobal.svcStatus.value == SvcStatus.connecting
+                    ? kColorWarn
+                    : (stateGlobal.svcStatus.value == SvcStatus.ready
+                        ? Color.fromARGB(255, 50, 190, 166)
+                        : Color.fromARGB(255, 224, 79, 95)),
+              ),
+            ).marginSymmetric(horizontal: em),
+            Container(
+              width: isIncomingOnly ? 226 : null,
+              child: _buildConnStatusMsg(),
+            ),
+            // stop
+            if (!isIncomingOnly) startServiceWidget(),
+            // ready && public
+            // No need to show the guide if is custom client.
+            if (!isIncomingOnly) setupServerWidget(),
+          ],
+        );""",
+        """    basicWidget() {
+      final isReady =
+          !_svcStopped.value && stateGlobal.svcStatus.value == SvcStatus.ready;
+      final isWarn = _svcStopped.value ||
+          stateGlobal.svcStatus.value == SvcStatus.connecting;
+      final isDark = Theme.of(context).brightness == Brightness.dark;
+      final dotColor = isReady
+          ? const Color(0xFF32BEA6)
+          : (isWarn ? kColorWarn : const Color(0xFFE04F5F));
+      final abnormalBg = isWarn
+          ? (isDark ? const Color(0xFF2E2318) : const Color(0xFFFFF4E6))
+          : (isDark ? const Color(0xFF331B20) : const Color(0xFFFDEEEF));
+      final abnormalFg = isWarn
+          ? (isDark ? const Color(0xFFFFB057) : const Color(0xFFB5600A))
+          : (isDark ? const Color(0xFFFF7B89) : const Color(0xFFB92B3B));
+
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          const SizedBox(width: 14),
+          if (isReady) ...[
+            Container(
+              height: 6,
+              width: 6,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: dotColor,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              translate('Ready'),
+              style: TextStyle(
+                fontSize: em,
+                color: isDark
+                    ? const Color(0xFF8B8A9C)
+                    : const Color(0xFF777382),
+              ),
+            ),
+          ] else ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: abnormalBg,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: abnormalFg.withOpacity(0.35), width: 1),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    height: 6,
+                    width: 6,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: dotColor,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  DefaultTextStyle.merge(
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: abnormalFg,
+                    ),
+                    child: _buildConnStatusMsg(),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (!isIncomingOnly) startServiceWidget(),
+        ],
+      );
+    }""",
+        "desktop_conn_quiet_status_strip",
+    )
+
+    replace_exact(
+        desktop_conn,
+        """            Row(
+              children: [
+                Flexible(child: _buildRemoteIDTextField(context)),
+              ],
+            ).marginOnly(top: 22),
+            SizedBox(height: 12),
+            Divider().paddingOnly(right: 12),
+            Expanded(child: PeerTabPage()),
+          ],
+        ).paddingOnly(left: 12.0)),""",
+        """            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 16, 16, 14),
+              child: _buildRemoteIDTextField(context),
+            ),
+            Expanded(child: PeerTabPage()),
+          ],
+        ).paddingOnly(left: 12.0)),""",
+        "desktop_conn_remove_redundant_divider",
+    )
+
+    replace_exact(
+        desktop_conn,
+        """  Widget _buildRemoteIDTextField(BuildContext context) {
+    var w = Container(
+      width: 320 + 20 * 2,
+      padding: const EdgeInsets.fromLTRB(20, 24, 20, 22),
+      decoration: BoxDecoration(
+          borderRadius: const BorderRadius.all(Radius.circular(13)),
+          border: Border.all(color: Theme.of(context).colorScheme.background)),
+      child: Ink(
+        child: Column(
+          children: [
+            getConnectionPageTitle(context, false).marginOnly(bottom: 15),
+            Row(
+              children: [
+                Expanded(
+                    child: RawAutocomplete<Peer>(
+                  optionsBuilder: (TextEditingValue textEditingValue) {
+                    if (textEditingValue.text == '') {
+                      _autocompleteOpts = const Iterable<Peer>.empty();
+                    } else if (_allPeersLoader.peers.isEmpty &&
+                        !_allPeersLoader.isPeersLoaded) {
+                      Peer emptyPeer = Peer(
+                        id: '',
+                        username: '',
+                        hostname: '',
+                        alias: '',
+                        platform: '',
+                        tags: [],
+                        hash: '',
+                        password: '',
+                        forceAlwaysRelay: false,
+                        rdpPort: '',
+                        rdpUsername: '',
+                        loginName: '',
+                        device_group_name: '',
+                        note: '',
+                      );
+                      _autocompleteOpts = [emptyPeer];
+                    } else {
+                      String textWithoutSpaces =
+                          textEditingValue.text.replaceAll(" ", "");
+                      if (int.tryParse(textWithoutSpaces) != null) {
+                        textEditingValue = TextEditingValue(
+                          text: textWithoutSpaces,
+                          selection: textEditingValue.selection,
+                        );
+                      }
+                      String textToFind = textEditingValue.text.toLowerCase();
+                      _autocompleteOpts = _allPeersLoader.peers
+                          .where((peer) =>
+                              peer.id.toLowerCase().contains(textToFind) ||
+                              peer.username
+                                  .toLowerCase()
+                                  .contains(textToFind) ||
+                              peer.hostname
+                                  .toLowerCase()
+                                  .contains(textToFind) ||
+                              peer.alias.toLowerCase().contains(textToFind))
+                          .toList();
+                      _allPeersLoader.queryOnlines(_autocompleteOpts);
+                    }
+                    return _autocompleteOpts;
+                  },
+                  focusNode: _idFocusNode,
+                  textEditingController: _idEditingController,
+                  fieldViewBuilder: (
+                    BuildContext context,
+                    TextEditingController fieldTextEditingController,
+                    FocusNode fieldFocusNode,
+                    VoidCallback onFieldSubmitted,
+                  ) {
+                    updateTextAndPreserveSelection(
+                        fieldTextEditingController, _idController.text);
+                    return Obx(() => TextField(
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          keyboardType: TextInputType.visiblePassword,
+                          focusNode: fieldFocusNode,
+                          style: const TextStyle(
+                            fontFamily: 'WorkSans',
+                            fontSize: 22,
+                            height: 1.4,
+                          ),
+                          maxLines: 1,
+                          cursorColor:
+                              Theme.of(context).textTheme.titleLarge?.color,
+                          decoration: InputDecoration(
+                              filled: false,
+                              counterText: '',
+                              hintText: _idInputFocused.value
+                                  ? null
+                                  : translate('Enter Remote ID'),
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 15, vertical: 13)),
+                          controller: fieldTextEditingController,
+                          inputFormatters: [IDTextInputFormatter()],
+                          onChanged: (v) {
+                            _idController.id = v;
+                          },
+                          onSubmitted: (_) {
+                            onConnect();
+                          },
+                        ).workaroundFreezeLinuxMint());
+                  },
+                  onSelected: (option) {
+                    setState(() {
+                      _idController.id = option.id;
+                      FocusScope.of(context).unfocus();
+                    });
+                  },
+                  optionsViewBuilder: (BuildContext context,
+                      AutocompleteOnSelected<Peer> onSelected,
+                      Iterable<Peer> options) {
+                    options = _autocompleteOpts;
+                    double maxHeight = options.length * 50;
+                    if (options.length == 1) {
+                      maxHeight = 52;
+                    } else if (options.length == 3) {
+                      maxHeight = 146;
+                    } else if (options.length == 4) {
+                      maxHeight = 193;
+                    }
+                    maxHeight = maxHeight.clamp(0, 200);
+
+                    return Align(
+                      alignment: Alignment.topLeft,
+                      child: Container(
+                          decoration: BoxDecoration(
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withOpacity(0.3),
+                                blurRadius: 5,
+                                spreadRadius: 1,
+                              ),
+                            ],
+                          ),
+                          child: ClipRRect(
+                              borderRadius: BorderRadius.circular(5),
+                              child: Material(
+                                elevation: 4,
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxHeight: maxHeight,
+                                    maxWidth: 319,
+                                  ),
+                                  child: _allPeersLoader.peers.isEmpty &&
+                                          !_allPeersLoader.isPeersLoaded
+                                      ? Container(
+                                          height: 80,
+                                          child: Center(
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                            ),
+                                          ))
+                                      : Padding(
+                                          padding:
+                                              const EdgeInsets.only(top: 5),
+                                          child: ListView(
+                                            children: options
+                                                .map((peer) =>
+                                                    AutocompletePeerTile(
+                                                        onSelect: () =>
+                                                            onSelected(peer),
+                                                        peer: peer))
+                                                .toList(),
+                                          ),
+                                        ),
+                                ),
+                              ))),
+                    );
+                  },
+                )),
+              ],
+            ),
+            Padding(
+              padding: const EdgeInsets.only(top: 13.0),
+              child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                SizedBox(
+                  height: 28.0,
+                  child: ElevatedButton(
+                    onPressed: () {
+                      onConnect();
+                    },
+                    child: Text(translate("Connect")),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  height: 28.0,
+                  width: 28.0,
+                  decoration: BoxDecoration(
+                    border: Border.all(color: Theme.of(context).dividerColor),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Center(
+                    child: StatefulBuilder(
+                      builder: (context, setState) {
+                        var offset = Offset(0, 0);
+                        return Obx(() => InkWell(
+                              child: _menuOpen.value
+                                  ? Transform.rotate(
+                                      angle: pi,
+                                      child: Icon(IconFont.more, size: 14),
+                                    )
+                                  : Icon(IconFont.more, size: 14),
+                              onTapDown: (e) {
+                                offset = e.globalPosition;
+                              },
+                              onTap: () async {
+                                _menuOpen.value = true;
+                                final x = offset.dx;
+                                final y = offset.dy;
+                                await mod_menu
+                                    .showMenu(
+                                  context: context,
+                                  position: RelativeRect.fromLTRB(x, y, x, y),
+                                  items: [
+                                    (
+                                      'Transfer file',
+                                      () => onConnect(isFileTransfer: true)
+                                    ),
+                                    if (!isViewCameraMenuHidden())
+                                      (
+                                        'View camera',
+                                        () => onConnect(isViewCamera: true)
+                                      ),
+                                    if (!isTerminalMenuHidden())
+                                      (
+                                        '${translate('Terminal')} (beta)',
+                                        () => onConnect(isTerminal: true)
+                                      ),
+                                    // `connect` routes this through the
+                                    // desktop path only; the peer card gates
+                                    // it the same way.
+                                    if (isDesktop && !isTcpTunnelingMenuHidden())
+                                      (
+                                        'TCP tunneling',
+                                        () => onConnect(isTcpTunneling: true)
+                                      ),
+                                  ]
+                                      .map<MenuEntryBase<String>>(
+                                          (e) => MenuEntryButton<String>(
+                                            childBuilder: (TextStyle? style) =>
+                                                Text(
+                                              translate(e.$1),
+                                              style: style,
+                                            ),
+                                            proc: () => e.$2(),
+                                            padding: EdgeInsets.symmetric(
+                                                horizontal:
+                                                    kDesktopMenuPadding.left),
+                                            dismissOnClicked: true,
+                                          ))
+                                      .followedBy([
+                                        MenuEntryDivider<String>(),
+                                        _requestApprovalMenu(context),
+                                      ])
+                                      .map((e) => e.build(
+                                          context,
+                                          const MenuConfig(
+                                              commonColor: CustomPopupMenuTheme
+                                                  .commonColor,
+                                              height:
+                                                  CustomPopupMenuTheme.height,
+                                              dividerHeight:
+                                                  CustomPopupMenuTheme
+                                                      .dividerHeight)))
+                                      .expand((i) => i)
+                                      .toList(),
+                                  elevation: 8,
+                                )
+                                    .then((_) {
+                                  _menuOpen.value = false;
+                                });
+                              },
+                            ));
+                      },
+                    ),
+                  ),
+                ),
+              ]),
+            ),
+          ],
+        ),
+      ),
+    );
+    return Container(
+        constraints: const BoxConstraints(maxWidth: 600), child: w);
+  }""",
+        """  Widget _buildRemoteIDTextField(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final secondaryBg = isDark ? const Color(0xFF23232E) : Colors.white;
+    final secondaryBorder =
+        isDark ? const Color(0xFF3A3A4A) : const Color(0xFFD3C9BC);
+
+    final w = Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Expanded(
+          child: RawAutocomplete<Peer>(
+            optionsBuilder: (TextEditingValue textEditingValue) {
+              if (textEditingValue.text == '') {
+                _autocompleteOpts = const Iterable<Peer>.empty();
+              } else if (_allPeersLoader.peers.isEmpty &&
+                  !_allPeersLoader.isPeersLoaded) {
+                Peer emptyPeer = Peer(
+                  id: '',
+                  username: '',
+                  hostname: '',
+                  alias: '',
+                  platform: '',
+                  tags: [],
+                  hash: '',
+                  password: '',
+                  forceAlwaysRelay: false,
+                  rdpPort: '',
+                  rdpUsername: '',
+                  loginName: '',
+                  device_group_name: '',
+                  note: '',
+                );
+                _autocompleteOpts = [emptyPeer];
+              } else {
+                String textWithoutSpaces =
+                    textEditingValue.text.replaceAll(" ", "");
+                if (int.tryParse(textWithoutSpaces) != null) {
+                  textEditingValue = TextEditingValue(
+                    text: textWithoutSpaces,
+                    selection: textEditingValue.selection,
+                  );
+                }
+                String textToFind = textEditingValue.text.toLowerCase();
+                _autocompleteOpts = _allPeersLoader.peers
+                    .where((peer) =>
+                        peer.id.toLowerCase().contains(textToFind) ||
+                        peer.username.toLowerCase().contains(textToFind) ||
+                        peer.hostname.toLowerCase().contains(textToFind) ||
+                        peer.alias.toLowerCase().contains(textToFind))
+                    .toList();
+                _allPeersLoader.queryOnlines(_autocompleteOpts);
+              }
+              return _autocompleteOpts;
+            },
+            focusNode: _idFocusNode,
+            textEditingController: _idEditingController,
+            fieldViewBuilder: (
+              BuildContext context,
+              TextEditingController fieldTextEditingController,
+              FocusNode fieldFocusNode,
+              VoidCallback onFieldSubmitted,
+            ) {
+              updateTextAndPreserveSelection(
+                  fieldTextEditingController, _idController.text);
+              return Obx(() => SizedBox(
+                    height: 44,
+                    child: TextField(
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      keyboardType: TextInputType.visiblePassword,
+                      focusNode: fieldFocusNode,
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w500,
+                        letterSpacing: 0.6,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                      maxLines: 1,
+                      cursorColor: isDark ? MyTheme.accent : MyTheme.accentLight,
+                      decoration: InputDecoration(
+                        filled: true,
+                        counterText: '',
+                        prefixIcon: Icon(
+                          Icons.desktop_windows_outlined,
+                          size: 18,
+                          color: Theme.of(context).hintColor,
+                        ),
+                        hintText: _idInputFocused.value
+                            ? null
+                            : translate('Enter Remote ID'),
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 11),
+                      ),
+                      controller: fieldTextEditingController,
+                      inputFormatters: [IDTextInputFormatter()],
+                      onChanged: (v) {
+                        _idController.id = v;
+                      },
+                      onSubmitted: (_) {
+                        onConnect();
+                      },
+                    ).workaroundFreezeLinuxMint(),
+                  ));
+            },
+            onSelected: (option) {
+              setState(() {
+                _idController.id = option.id;
+                FocusScope.of(context).unfocus();
+              });
+            },
+            optionsViewBuilder: (BuildContext context,
+                AutocompleteOnSelected<Peer> onSelected,
+                Iterable<Peer> options) {
+              options = _autocompleteOpts;
+              double maxHeight = options.length * 50;
+              if (options.length == 1) {
+                maxHeight = 52;
+              } else if (options.length == 3) {
+                maxHeight = 146;
+              } else if (options.length == 4) {
+                maxHeight = 193;
+              }
+              maxHeight = maxHeight.clamp(0, 200);
+
+              return Align(
+                alignment: Alignment.topLeft,
+                child: Container(
+                    margin: const EdgeInsets.only(top: 4),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withOpacity(0.28),
+                          blurRadius: 12,
+                          offset: const Offset(0, 4),
+                        ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: Material(
+                          color: Theme.of(context).cardColor,
+                          elevation: 0,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            side: BorderSide(
+                              color: Theme.of(context).dividerColor,
+                              width: 1,
+                            ),
+                          ),
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxHeight: maxHeight,
+                              maxWidth: 380,
+                            ),
+                            child: _allPeersLoader.peers.isEmpty &&
+                                    !_allPeersLoader.isPeersLoaded
+                                ? const SizedBox(
+                                    height: 80,
+                                    child: Center(
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    ))
+                                : Padding(
+                                    padding: const EdgeInsets.only(top: 4),
+                                    child: ListView(
+                                      children: options
+                                          .map((peer) => AutocompletePeerTile(
+                                              onSelect: () => onSelected(peer),
+                                              peer: peer))
+                                          .toList(),
+                                    ),
+                                  ),
+                          ),
+                        ))),
+              );
+            },
+          ),
+        ),
+        const SizedBox(width: 8),
+        Material(
+          color: secondaryBg,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: BorderSide(color: secondaryBorder, width: 1),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: SizedBox(
+            height: 44,
+            width: 44,
+            child: StatefulBuilder(
+              builder: (context, setState) {
+                var offset = const Offset(0, 0);
+                return Obx(() => InkWell(
+                      child: Center(
+                        child: _menuOpen.value
+                            ? Transform.rotate(
+                                angle: pi,
+                                child: Icon(IconFont.more, size: 15),
+                              )
+                            : Icon(IconFont.more, size: 15),
+                      ),
+                      onTapDown: (e) {
+                        offset = e.globalPosition;
+                      },
+                      onTap: () async {
+                        _menuOpen.value = true;
+                        final x = offset.dx;
+                        final y = offset.dy;
+                        await mod_menu
+                            .showMenu(
+                          context: context,
+                          position: RelativeRect.fromLTRB(x, y, x, y),
+                          items: [
+                            (
+                              'Transfer file',
+                              () => onConnect(isFileTransfer: true)
+                            ),
+                            if (!isViewCameraMenuHidden())
+                              (
+                                'View camera',
+                                () => onConnect(isViewCamera: true)
+                              ),
+                            if (!isTerminalMenuHidden())
+                              (
+                                '${translate('Terminal')} (beta)',
+                                () => onConnect(isTerminal: true)
+                              ),
+                            if (isDesktop && !isTcpTunnelingMenuHidden())
+                              (
+                                'TCP tunneling',
+                                () => onConnect(isTcpTunneling: true)
+                              ),
+                          ]
+                              .map<MenuEntryBase<String>>(
+                                  (e) => MenuEntryButton<String>(
+                                    childBuilder: (TextStyle? style) => Text(
+                                      translate(e.$1),
+                                      style: style,
+                                    ),
+                                    proc: () => e.$2(),
+                                    padding: EdgeInsets.symmetric(
+                                        horizontal: kDesktopMenuPadding.left),
+                                    dismissOnClicked: true,
+                                  ))
+                              .followedBy([
+                                MenuEntryDivider<String>(),
+                                _requestApprovalMenu(context),
+                              ])
+                              .map((e) => e.build(
+                                  context,
+                                  const MenuConfig(
+                                      commonColor:
+                                          CustomPopupMenuTheme.commonColor,
+                                      height: CustomPopupMenuTheme.height,
+                                      dividerHeight:
+                                          CustomPopupMenuTheme.dividerHeight)))
+                              .expand((i) => i)
+                              .toList(),
+                          elevation: 8,
+                        )
+                            .then((_) {
+                          _menuOpen.value = false;
+                        });
+                      },
+                    ));
+              },
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        SizedBox(
+          height: 44,
+          child: ElevatedButton(
+            onPressed: () {
+              onConnect();
+            },
+            style: ElevatedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+            ),
+            child: Text(
+              translate("Connect"),
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ),
+      ],
+    );
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 640),
+        child: w,
+      ),
+    );
+  }""",
+        "desktop_conn_unified_command_bar",
+    )
+
+    # -------------------------------------------------------------------------
+    # F. Desktop Settings: Remove 4px left stripe, clean cards, clean About
+    # -------------------------------------------------------------------------
+    desktop_settings = pathlib.Path("flutter/lib/desktop/pages/desktop_setting_page.dart")
+    replace_exact(
+        desktop_settings,
+        """  Widget _listItem({required _TabInfo tab}) {
+    return Obx(() {
+      bool selected = tab.key == selectedTab.value;
+      return SizedBox(
+        width: _kTabWidth,
+        height: _kTabHeight,
+        child: InkWell(
+          onTap: () {
+            if (selectedTab.value != tab.key) {
+              int index = DesktopSettingPage.tabKeys.indexOf(tab.key);
+              if (index == -1) {
+                return;
+              }
+              controller.jumpToPage(index);
+            }
+            selectedTab.value = tab.key;
+          },
+          child: Row(children: [
+            Container(
+              width: 4,
+              height: _kTabHeight * 0.7,
+              color: selected ? _accentColor : null,
+            ),
+            Icon(
+              selected ? tab.selected : tab.unselected,
+              color: selected ? _accentColor : null,
+              size: 20,
+            ).marginOnly(left: 13, right: 10),
+            Text(
+              translate(tab.label),
+              style: TextStyle(
+                  color: selected ? _accentColor : null,
+                  fontWeight: FontWeight.w400,
+                  fontSize: _kContentFontSize),
+            ),
+          ]),
+        ),
+      );
+    });
+  }""",
+        """  Widget _listItem({required _TabInfo tab}) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final activeColor = isDark ? MyTheme.accent : MyTheme.accentLight;
+    final activeBg =
+        isDark ? const Color(0xFF2A201A) : const Color(0xFFFCEEE5);
+    return Obx(() {
+      bool selected = tab.key == selectedTab.value;
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+        child: Material(
+          color: selected ? activeBg : Colors.transparent,
+          borderRadius: BorderRadius.circular(8),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () {
+              if (selectedTab.value != tab.key) {
+                int index = DesktopSettingPage.tabKeys.indexOf(tab.key);
+                if (index == -1) {
+                  return;
+                }
+                controller.jumpToPage(index);
+              }
+              selectedTab.value = tab.key;
+            },
+            child: SizedBox(
+              height: 40,
+              child: Row(children: [
+                const SizedBox(width: 12),
+                Icon(
+                  selected ? tab.selected : tab.unselected,
+                  color: selected ? activeColor : null,
+                  size: 18,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    translate(tab.label),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        color: selected ? activeColor : null,
+                        fontWeight:
+                            selected ? FontWeight.w600 : FontWeight.w400,
+                        fontSize: 14),
+                  ),
+                ),
+              ]),
+            ),
+          ),
+        ),
+      );
+    });
+  }""",
+        "desktop_settings_nav_pill_no_left_stripe",
+    )
+
+    replace_exact(
+        desktop_settings,
+        """                    Expanded(
+                        child: Text(
+                      translate(title),
+                      textAlign: TextAlign.start,
+                      style: const TextStyle(
+                        fontSize: _kTitleFontSize,
+                      ),
+                    )),""",
+        """                    Expanded(
+                        child: Text(
+                      translate(title),
+                      textAlign: TextAlign.start,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    )),""",
+        "desktop_settings_card_title_scale",
+    )
+
+    replace_exact(
+        desktop_settings,
+        """        child: _Card(title: translate('About RustDesk'), children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(
+                height: 8.0,
+              ),
+              SelectionArea(
+                  child: Text('${translate('Version')}: $version')
+                      .marginSymmetric(vertical: 4.0)),
+              SelectionArea(
+                  child: Text('${translate('Build Date')}: $buildDate')
+                      .marginSymmetric(vertical: 4.0)),
+              if (!isWeb)
+                SelectionArea(
+                    child: Text('${translate('Fingerprint')}: $fingerprint')
+                        .marginSymmetric(vertical: 4.0)),
+              SelectionArea(
+                  child: Text('${translate('ID')}: $myId')
+                      .marginSymmetric(vertical: 4.0)),
+              InkWell(
+                  onTap: () {
+                    launchUrlString('https://rustdesk.com/privacy.html');
+                  },
+                  child: Text(
+                    translate('Privacy Statement'),
+                    style: linkStyle,
+                  ).marginSymmetric(vertical: 4.0)),
+              InkWell(
+                  onTap: () {
+                    launchUrlString('https://rustdesk.com');
+                  },
+                  child: Text(
+                    translate('Website'),
+                    style: linkStyle,
+                  ).marginSymmetric(vertical: 4.0)),
+              Container(
+                decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
+                padding:
+                    const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
+                child: SelectionArea(
+                    child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\\n$license',
+                            style: const TextStyle(color: Colors.white),
+                          ),
+                          Text(
+                            translate('Slogan_tip'),
+                            style: TextStyle(
+                                fontWeight: FontWeight.w800,
+                                color: Colors.white),
+                          )
+                        ],
+                      ),
+                    ),
+                  ],
+                )),
+              ).marginSymmetric(vertical: 4.0)
+            ],
+          ).marginOnly(left: _kContentHMargin)
+        ]),""",
+        """        child: _Card(title: 'Burger Remote', children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  loadIcon(40),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Burger Remote',
+                          style: TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${translate('Version')} $version',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      await triggerManualUpdateCheck();
+                    },
+                    icon: const Icon(Icons.system_update_alt_rounded, size: 16),
+                    label: const Text('检查更新'),
+                  ),
+                ],
+              ).marginOnly(top: 4, bottom: 14),
+              const Divider(height: 1),
+              const SizedBox(height: 10),
+              SelectionArea(
+                  child: Text('${translate('Build Date')}: $buildDate')
+                      .marginSymmetric(vertical: 4.0)),
+              if (!isWeb)
+                SelectionArea(
+                    child: Text('${translate('Fingerprint')}: $fingerprint')
+                        .marginSymmetric(vertical: 4.0)),
+              SelectionArea(
+                  child: Text('${translate('ID')}: $myId')
+                      .marginSymmetric(vertical: 4.0)),
+              const SizedBox(height: 12),
+              Text(
+                'Burger Remote — Powered by open-source RustDesk ($license)',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ).marginOnly(left: _kContentHMargin),
+        ]),""",
+        "desktop_settings_about_burger",
+    )
+
+    # -------------------------------------------------------------------------
+    # G. Peer tabs, Connection Manager header & Update progress bar colors
+    # -------------------------------------------------------------------------
+    replace_exact(
+        pathlib.Path("flutter/lib/common/widgets/peer_tab_page.dart"),
+        """          final color = selected
+              ? MyTheme.tabbar(context).selectedTextColor
+              : MyTheme.tabbar(context).unSelectedTextColor
+            ?..withOpacity(0.5);""",
+        """          final color = selected
+              ? (Theme.of(context).brightness == Brightness.dark
+                  ? MyTheme.accent
+                  : MyTheme.accentLight)
+              : MyTheme.tabbar(context).unSelectedTextColor;""",
+        "peer_tab_page_active_accent",
+    )
+
+    replace_exact(
+        pathlib.Path("flutter/lib/desktop/pages/server_page.dart"),
+        """          colors: [
+            Color(0xff00bfe1),
+            Color(0xff0071ff),
+          ],""",
+        """          colors: [
+            Color(0xFFFF9A56),
+            Color(0xFFDF6322),
+          ],""",
+        "desktop_server_page_cm_gradient",
+    )
+
+    replace_exact(
+        pathlib.Path("flutter/lib/desktop/widgets/update_progress.dart"),
+        """      valueColor: const AlwaysStoppedAnimation<Color>(Colors.blue),""",
+        """      valueColor: const AlwaysStoppedAnimation<Color>(MyTheme.accent),""",
+        "update_progress_bar_burger_accent",
+    )
+
+    # -------------------------------------------------------------------------
+    # H. Android Mobile UI: Brand Header, Concave Command Input, Settings Theme
+    # -------------------------------------------------------------------------
+    mobile_home = pathlib.Path("flutter/lib/mobile/pages/home_page.dart")
+    replace_exact(
+        mobile_home,
+        """          appBar: AppBar(
+            centerTitle: true,
+            title: appTitle(),
+            actions: _pages.elementAt(_selectedIndex).appBarActions,
+          ),
+          bottomNavigationBar: BottomNavigationBar(
+            key: navigationBarKey,
+            items: _pages
+                .map((page) =>
+                    BottomNavigationBarItem(icon: page.icon, label: page.title))
+                .toList(),
+            currentIndex: _selectedIndex,
+            type: BottomNavigationBarType.fixed,
+            selectedItemColor: MyTheme.accent, //
+            unselectedItemColor: MyTheme.darkGray,""",
+        """          appBar: AppBar(
+            centerTitle: true,
+            elevation: 0,
+            bottom: PreferredSize(
+              preferredSize: const Size.fromHeight(1),
+              child: Container(
+                height: 1,
+                color: Theme.of(context).dividerColor,
+              ),
+            ),
+            title: appTitle(),
+            actions: _pages.elementAt(_selectedIndex).appBarActions,
+          ),
+          bottomNavigationBar: Container(
+            decoration: BoxDecoration(
+              border: Border(
+                top: BorderSide(color: Theme.of(context).dividerColor, width: 1),
+              ),
+            ),
+            child: BottomNavigationBar(
+              key: navigationBarKey,
+              elevation: 0,
+              items: _pages
+                  .map((page) =>
+                      BottomNavigationBarItem(icon: page.icon, label: page.title))
+                  .toList(),
+              currentIndex: _selectedIndex,
+              type: BottomNavigationBarType.fixed,
+              selectedItemColor: Theme.of(context).brightness == Brightness.dark
+                  ? MyTheme.accent
+                  : MyTheme.accentLight,
+              unselectedItemColor: MyTheme.darkGray,""",
+        "mobile_home_appbar_and_nav_hairlines",
+    )
+    replace_exact(
+        mobile_home,
+        """                }
+              }
+            }),
+          ),
+          body: _pages.elementAt(_selectedIndex),""",
+        """                }
+              }
+            }),
+          ),
+          ),
+          body: _pages.elementAt(_selectedIndex),""",
+        "mobile_home_close_nav_wrapper",
+    )
+    replace_exact(
+        mobile_home,
+        "    return Text(bind.mainGetAppNameSync());",
+        """    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final fg = isDark ? const Color(0xFFF5F4FB) : const Color(0xFF1C1A22);
+    final accent = isDark ? MyTheme.accent : MyTheme.accentLight;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        loadIcon(22),
+        const SizedBox(width: 8),
+        RichText(
+          text: TextSpan(
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.6,
+              color: fg,
+            ),
+            children: [
+              const TextSpan(text: 'BURGER '),
+              TextSpan(text: 'REMOTE', style: TextStyle(color: accent)),
+            ],
+          ),
+        ),
+      ],
+    );""",
+        "mobile_home_brand_appbar_title",
+    )
+
+    mobile_conn = pathlib.Path("flutter/lib/mobile/pages/connection_page.dart")
+    replace_exact(
+        mobile_conn,
+        """  Widget _buildRemoteIDTextField() {
+    final w = SizedBox(
+      height: 84,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
+        child: Ink(
+          decoration: BoxDecoration(
+            color: Theme.of(context).cardColor,
+            borderRadius: BorderRadius.all(Radius.circular(13)),
+          ),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.only(left: 16, right: 16),""",
+        """  Widget _buildRemoteIDTextField() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final wellBg = isDark ? const Color(0xFF14141B) : const Color(0xFFEFEAE2);
+    final wellBorder =
+        isDark ? const Color(0xFF2F2F3D) : const Color(0xFFDDD4C8);
+    final w = SizedBox(
+      height: 78,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
+        child: Container(
+          decoration: BoxDecoration(
+            color: wellBg,
+            borderRadius: const BorderRadius.all(Radius.circular(14)),
+            border: Border.all(color: wellBorder, width: 1),
+          ),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.only(left: 16, right: 8),""",
+        "mobile_conn_concave_input_well",
+    )
+    replace_exact(
+        mobile_conn,
+        """              SizedBox(
+                width: 60,
+                height: 60,
+                child: IconButton(
+                  icon: const Icon(Icons.arrow_forward,
+                      color: MyTheme.darkGray, size: 45),
+                  onPressed: onConnect,
+                ),
+              ),""",
+        """              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: Material(
+                  color: isDark ? MyTheme.accent : MyTheme.accentLight,
+                  borderRadius: BorderRadius.circular(10),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: onConnect,
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Icon(
+                        Icons.arrow_forward_rounded,
+                        color: isDark
+                            ? const Color(0xFF1E1108)
+                            : Colors.white,
+                        size: 24,
+                      ),
+                    ),
+                  ),
+                ),
+              ),""",
+        "mobile_conn_primary_connect_cta",
+    )
+
+    mobile_settings = pathlib.Path("flutter/lib/mobile/pages/settings_page.dart")
+    replace_exact(
+        mobile_settings,
+        """    final settings = SettingsList(
+      sections: [""",
+        """    final settings = SettingsList(
+      lightTheme: SettingsThemeData(
+        settingsListBackground: Color(0xFFFAF8F5),
+        settingsSectionBackground: Colors.white,
+        titleTextColor: Color(0xFFDF6322),
+        dividerColor: Color(0xFFE5DED4),
+        leadingIconsColor: Color(0xFF6B6778),
+        tileHighlightColor: Color(0xFFEBE4DB),
+        settingsTileTextColor: Color(0xFF1C1A22),
+      ),
+      darkTheme: SettingsThemeData(
+        settingsListBackground: Color(0xFF101015),
+        settingsSectionBackground: Color(0xFF1B1B23),
+        titleTextColor: MyTheme.accent,
+        dividerColor: Color(0xFF2B2B37),
+        leadingIconsColor: Color(0xFFA5A4B4),
+        tileHighlightColor: Color(0xFF252532),
+        settingsTileTextColor: Color(0xFFF5F4FB),
+      ),
+      sections: [""",
+        "mobile_settings_burger_theme_data",
+    )
+    replace_exact(
+        mobile_settings,
+        """        SettingsSection(
+          title: Text(translate("About")),
+          tiles: [
+            SettingsTile(
+                onPressed: (context) async {
+                  await launchUrl(Uri.parse(url));
+                },
+                title: Text('${translate('Version')}: $version'),
+                value: Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text('rustdesk.com',
+                      style: TextStyle(
+                        decoration: TextDecoration.underline,
+                      )),
+                ),
+                leading: Icon(Icons.info)),
+            SettingsTile(
+                title: Text(translate("Build Date")),
+                value: Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text(_buildDate),
+                ),
+                leading: Icon(Icons.query_builder)),
+            if (isAndroid)
+              SettingsTile(
+                  onPressed: (context) => onCopyFingerprint(_fingerprint),
+                  title: Text(translate("Fingerprint")),
+                  value: Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Text(_fingerprint),
+                  ),
+                  leading: Icon(Icons.fingerprint)),
+            SettingsTile(
+                onPressed: (context) => onCopyId(_myId),
+                title: Text(translate("ID")),
+                value: Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text(_myId),
+                ),
+                leading: Icon(Icons.perm_identity)),
+            SettingsTile(
+              title: Text(translate("Privacy Statement")),
+              onPressed: (context) =>
+                  launchUrlString('https://rustdesk.com/privacy.html'),
+              leading: Icon(Icons.privacy_tip),
+            )
+          ],
+        ),""",
+        """        SettingsSection(
+          title: Text(translate("About")),
+          tiles: [
+            SettingsTile(
+                title: Text('Burger Remote'),
+                value: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Text('${translate('Version')}: $version'),
+                ),
+                leading: const Icon(Icons.info_outline)),
+            SettingsTile(
+                onPressed: (context) async {
+                  await triggerManualUpdateCheck();
+                },
+                title: const Text('检查更新'),
+                value: const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 6),
+                  child: Text('自建更新源'),
+                ),
+                leading: const Icon(Icons.system_update_alt_rounded)),
+            SettingsTile(
+                title: Text(translate("Build Date")),
+                value: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Text(_buildDate),
+                ),
+                leading: const Icon(Icons.query_builder)),
+            if (isAndroid)
+              SettingsTile(
+                  onPressed: (context) => onCopyFingerprint(_fingerprint),
+                  title: Text(translate("Fingerprint")),
+                  value: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Text(_fingerprint),
+                  ),
+                  leading: const Icon(Icons.fingerprint)),
+            SettingsTile(
+                onPressed: (context) => onCopyId(_myId),
+                title: Text(translate("ID")),
+                value: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Text(_myId),
+                ),
+                leading: const Icon(Icons.perm_identity)),
+          ],
+        ),""",
+        "mobile_settings_about_burger",
+    )
+    replace_exact(
+        mobile_settings,
+        """void showAbout(OverlayDialogManager dialogManager) {
+  dialogManager.show((setState, close, context) {
+    return CustomAlertDialog(
+      title: Text(translate('About RustDesk')),
+      content: Wrap(direction: Axis.vertical, spacing: 12, children: [
+        Text('Version: $version'),
+        InkWell(
+            onTap: () async {
+              const url = 'https://rustdesk.com/';
+              await launchUrl(Uri.parse(url));
+            },
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: Text('rustdesk.com',
+                  style: TextStyle(
+                    decoration: TextDecoration.underline,
+                  )),
+            )),
+      ]),
+      actions: [],
+    );
+  }, clickMaskDismiss: true, backDismiss: true);
+}""",
+        """void showAbout(OverlayDialogManager dialogManager) {
+  dialogManager.show((setState, close, context) {
+    return CustomAlertDialog(
+      title: const Text('Burger Remote'),
+      content: Wrap(direction: Axis.vertical, spacing: 10, children: [
+        Text('${translate('Version')}: $version'),
+        const Text('Powered by open-source RustDesk'),
+      ]),
+      actions: [
+        dialogButton('Close', onPressed: close, isOutline: true),
+      ],
+    );
+  }, clickMaskDismiss: true, backDismiss: true);
+}""",
+        "mobile_settings_show_about_burger",
+    )
+
+    mobile_server = pathlib.Path("flutter/lib/mobile/pages/server_page.dart")
+    replace_exact(
+        mobile_server,
+        """                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.blueAccent,
+                        ),
+                        child: Text(
+                          isButtonLocked
+                              ? "${translate("I Agree")} (${_countdown}s)"
+                              : translate("I Agree"),""",
+        """                        style: ElevatedButton.styleFrom(
+                          backgroundColor: MyTheme.accent,
+                        ),
+                        child: Text(
+                          isButtonLocked
+                              ? "${translate("I Agree")} (${_countdown}s)"
+                              : translate("I Agree"),""",
+        "mobile_server_agree_btn_accent",
+    )
+    replace_exact(
+        mobile_server,
+        """                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.blueAccent,
+                        ),
+                        child: Text(
+                          translate("Decline"),""",
+        """                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF3A3A4A),
+                          foregroundColor: Colors.white,
+                        ),
+                        child: Text(
+                          translate("Decline"),""",
+        "mobile_server_decline_btn_neutral",
+    )
+
+
 def main() -> None:
     server = os.environ.get("RENDEZVOUS_SERVER", "").strip()
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.6").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "74").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.7").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "75").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -59,7 +3578,7 @@ def main() -> None:
     rust_pub_bytes = ", ".join(str(b) for b in pub_bytes)
 
     # =========================================================================
-    # 1. Version bump (1.5.5 -> 1.5.6)
+    # 1. Version bump (1.5.5 -> target version)
     # =========================================================================
     replace_exact(
         pathlib.Path("Cargo.toml"),
@@ -243,8 +3762,9 @@ def main() -> None:
     # =========================================================================
     # 4. Self-hosted Ed25519-signed auto-updater backend (Windows & Android)
     # =========================================================================
+    common_rs = pathlib.Path("src/common.rs")
     replace_exact(
-        pathlib.Path("src/common.rs"),
+        common_rs,
         """pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
     let url = url::Url::parse(update_url)?;
     if url.scheme() != "https" || url.host_str() != Some("github.com") {
@@ -319,6 +3839,28 @@ def main() -> None:
         ),
     }};""",
         "common_release_id_from_update_url",
+    )
+
+    replace_exact(
+        common_rs,
+        """        *SOFTWARE_UPDATE_URL.lock().unwrap() = response_url;
+    } else {
+        clear_software_update_url();
+    }""",
+        """        *SOFTWARE_UPDATE_URL.lock().unwrap() = response_url;
+    } else {
+        clear_software_update_url();
+        #[cfg(feature = "flutter")]
+        {
+            let mut m = HashMap::new();
+            m.insert("name", "check_software_update_finish");
+            m.insert("url", "");
+            if let Ok(data) = serde_json::to_string(&m) {
+                let _ = crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data);
+            }
+        }
+    }""",
+        "common_emit_up_to_date_event",
     )
 
     replace_exact(
@@ -492,6 +4034,18 @@ def main() -> None:
     flutter_ffi_rs = pathlib.Path("src/flutter_ffi.rs")
     replace_exact(
         flutter_ffi_rs,
+        """pub fn main_set_common(_key: String, _value: String) {
+    #[cfg(target_os = "windows")]""",
+        """pub fn main_set_common(_key: String, _value: String) {
+    if _key == "check-update-now" {
+        std::thread::spawn(move || allow_err!(crate::common::do_check_software_update()));
+        return;
+    }
+    #[cfg(target_os = "windows")]""",
+        "flutter_ffi_manual_check_update_now",
+    )
+    replace_exact(
+        flutter_ffi_rs,
         """        } else if let Some(release_page_url) = key.strip_prefix("verified-download-url-") {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
@@ -581,7 +4135,7 @@ fn verified_update_artifact_for_release_page_url(
     )
 
     # =========================================================================
-    # 5. Flutter UI: 60Hz default, 144Hz max, 30/60/120/144 selectors everywhere
+    # 5. Flutter UI: 60Hz default, 144Hz max, gui-craft Segmented Control (30/60/120/144)
     # =========================================================================
     replace_exact(
         pathlib.Path("flutter/lib/consts.dart"),
@@ -672,40 +4226,32 @@ fn verified_update_artifact_for_release_page_url(
                         flex: 1,
                         child: Text(
                           '${fpsValue.value.round()}',
-                          style: const TextStyle(fontSize: 15),
+                          style: const TextStyle(
+                              fontSize: 14, fontWeight: FontWeight.w600),
                         )),
                     Expanded(
                         flex: 2,
                         child: Text(
                           translate('FPS'),
-                          style: const TextStyle(fontSize: 15),
+                          style: const TextStyle(fontSize: 14),
                         ))
                   ],
                 ),
                 Padding(
                   padding: const EdgeInsets.only(top: 4, bottom: 4),
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    children: kPresetFpsOptions
-                        .map((preset) => ChoiceChip(
-                              label: Text('$preset FPS'),
-                              selected: fpsValue.value.round() == preset,
-                              onSelected: setFps == null
-                                  ? null
-                                  : (selected) {
-                                      if (!selected) return;
-                                      final v = preset.toDouble();
-                                      fpsValue.value = v;
-                                      setFps(v);
-                                    },
-                            ))
-                        .toList(),
+                  child: BurgerFpsSegmentedControl(
+                    selectedFps: fpsValue.value.round(),
+                    enabled: setFps != null,
+                    onSelected: (preset) {
+                      final v = preset.toDouble();
+                      fpsValue.value = v;
+                      setFps?.call(v);
+                    },
                   ),
                 ),
               ],
             )),""",
-        "setting_widgets_fps_slider_and_presets",
+        "setting_widgets_fps_slider_and_segmented",
     )
 
     replace_exact(
@@ -728,6 +4274,96 @@ fn verified_update_artifact_for_release_page_url(
       showMoreQuality: true);
 }
 
+class BurgerFpsSegmentedControl extends StatelessWidget {
+  final int selectedFps;
+  final bool enabled;
+  final ValueChanged<int> onSelected;
+
+  const BurgerFpsSegmentedControl({
+    Key? key,
+    required this.selectedFps,
+    required this.enabled,
+    required this.onSelected,
+  }) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final trackBg = isDark ? const Color(0xFF121218) : const Color(0xFFEFEAE2);
+    final trackBorder =
+        isDark ? const Color(0xFF2E2E3B) : const Color(0xFFDDD4C8);
+    final activeBg = isDark ? MyTheme.accent : MyTheme.accentLight;
+    final activeFg = isDark ? const Color(0xFF1E1108) : Colors.white;
+    final inactiveFg =
+        isDark ? const Color(0xFFA5A4B4) : const Color(0xFF666373);
+    final isCustom = !kPresetFpsOptions.contains(selectedFps);
+
+    return Row(
+      children: [
+        Expanded(
+          child: Container(
+            height: 36,
+            padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(
+              color: trackBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: trackBorder, width: 1),
+            ),
+            child: Row(
+              children: kPresetFpsOptions.map((preset) {
+                final isSelected = selectedFps == preset;
+                return Expanded(
+                  child: Material(
+                    color: isSelected ? activeBg : Colors.transparent,
+                    borderRadius: BorderRadius.circular(7),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: enabled ? () => onSelected(preset) : null,
+                      child: Center(
+                        child: Text(
+                          '$preset Hz',
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight:
+                                isSelected ? FontWeight.w700 : FontWeight.w500,
+                            color: isSelected
+                                ? activeFg
+                                : (enabled
+                                    ? inactiveFg
+                                    : inactiveFg.withOpacity(0.45)),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ),
+        if (isCustom) ...[
+          const SizedBox(width: 8),
+          Container(
+            height: 28,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: trackBg,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: trackBorder, width: 1),
+            ),
+            child: Text(
+              '$selectedFps FPS',
+              style: TextStyle(fontSize: 12, color: inactiveFg),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
 Widget fpsPresetSetting() {
   final fpsKey = 'custom-fps';
   final parsed =
@@ -740,29 +4376,17 @@ Widget fpsPresetSetting() {
   final selectedFps = initFps.obs;
   final isFpsFixed = isOptionFixed(fpsKey);
 
-  return Obx(() => Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          ...kPresetFpsOptions.map((preset) => ChoiceChip(
-                label: Text('$preset FPS'),
-                selected: selectedFps.value == preset,
-                onSelected: isFpsFixed
-                    ? null
-                    : (selected) {
-                        if (!selected) return;
-                        selectedFps.value = preset;
-                        bind.mainSetUserDefaultOption(
-                            key: fpsKey, value: preset.toString());
-                      },
-              )),
-          if (!kPresetFpsOptions.contains(selectedFps.value))
-            Chip(label: Text('${selectedFps.value} FPS')),
-        ],
+  return Obx(() => BurgerFpsSegmentedControl(
+        selectedFps: selectedFps.value,
+        enabled: !isFpsFixed,
+        onSelected: (preset) {
+          selectedFps.value = preset;
+          bind.mainSetUserDefaultOption(
+              key: fpsKey, value: preset.toString());
+        },
       ));
 }""",
-        "setting_widgets_fps_preset_setting",
+        "setting_widgets_fps_segmented_control",
     )
 
     toolbar_dart = pathlib.Path("flutter/lib/common/widgets/toolbar.dart")
@@ -935,7 +4559,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
         """  Widget targetFps(BuildContext context) {
     return _Card(title: 'FPS', children: [
       Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
+        padding: const EdgeInsets.fromLTRB(15, 4, 0, 8),
         child: fpsPresetSetting(),
       ),
     ]);
@@ -1036,7 +4660,9 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
                     style: const TextStyle(
                         color: Colors.white, fontWeight: FontWeight.bold))));
   }""",
-        """  Future<void> _handleAndroidAutoUpdate(String releasePageUrl) async {
+        """  final RxString _dismissedUpdateUrl = ''.obs;
+
+  Future<void> _handleAndroidAutoUpdate(String releasePageUrl) async {
     final progress = 0.0.obs;
     final statusText = translate('Preparing for installation ...').obs;
     String downloadId = '';
@@ -1161,24 +4787,70 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
   }
 
   Widget _buildUpdateUI(String updateUrl) {
+    if (updateUrl.isEmpty || _dismissedUpdateUrl.value == updateUrl) {
+      return const SizedBox.shrink();
+    }
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final tintBg = isDark ? const Color(0xFF281E18) : const Color(0xFFFFF4EC);
+    final accentColor = isDark ? MyTheme.accent : MyTheme.accentLight;
+    final textColor =
+        isDark ? const Color(0xFFF5F4FB) : const Color(0xFF1C1A22);
     final newVer = bind.mainGetNewVersion();
     final label = newVer.isNotEmpty
         ? '${translate('Download new version')} ($newVer)'
         : translate('Download new version');
-    return updateUrl.isEmpty
-        ? const SizedBox(height: 0)
-        : InkWell(
-            onTap: () async {
-              await _handleAndroidAutoUpdate(updateUrl);
-            },
-            child: Container(
-                alignment: AlignmentDirectional.center,
-                width: double.infinity,
-                color: Colors.pinkAccent,
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(label,
-                    style: const TextStyle(
-                        color: Colors.white, fontWeight: FontWeight.bold))));
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(2, 8, 2, 2),
+      decoration: BoxDecoration(
+        color: tintBg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: accentColor.withOpacity(0.45), width: 1),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () async {
+            await _handleAndroidAutoUpdate(updateUrl);
+          },
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+            child: Row(
+              children: [
+                Icon(Icons.system_update_rounded, size: 18, color: accentColor),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: textColor,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13.5,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: () {
+                    _dismissedUpdateUrl.value = updateUrl;
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Icon(Icons.close_rounded,
+                        size: 16, color: textColor.withOpacity(0.65)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }""",
         "connection_page_android_in_app_update",
     )
@@ -1292,7 +4964,13 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
         "main_activity_install_apk_handler",
     )
 
-    print("All Burger Remote v1.5.6 customizations applied cleanly.")
+    # =========================================================================
+    # 8. Apply gui-craft Burger Remote GUI overhaul & generate Burger icon suite
+    # =========================================================================
+    apply_gui_craft_overhaul(version)
+    generate_burger_icons()
+
+    print(f"All Burger Remote v{version} customizations applied cleanly.")
 
 
 if __name__ == "__main__":
