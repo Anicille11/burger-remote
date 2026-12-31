@@ -3562,8 +3562,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.11").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "79").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.12").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "80").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -6058,6 +6058,7 @@ mod native_raw_mouse {
             std::thread::Builder::new()
                 .name("burger-raw-mouse-flush".into())
                 .spawn(|| {
+                    crate::server::video_service::burger_boost_media_thread(2);
                     let (lock, cvar) = &*WAKE_LOCK;
                     loop {
                         {
@@ -6066,6 +6067,7 @@ mod native_raw_mouse {
                                 active = cvar.wait(active).unwrap();
                             }
                         }
+                        let _mouse_timer = crate::server::video_service::WinTimerPeriodGuard::new(1);
                         while ACTIVE.load(Ordering::Acquire) {
                             let dx = PENDING_DX.swap(0, Ordering::AcqRel);
                             let dy = PENDING_DY.swap(0, Ordering::AcqRel);
@@ -6089,7 +6091,7 @@ mod native_raw_mouse {
                                     }
                                 }
                             }
-                            std::thread::sleep(Duration::from_millis(7));
+                            std::thread::sleep(Duration::from_millis(4));
                         }
                         PENDING_DX.store(0, Ordering::Release);
                         PENDING_DY.store(0, Ordering::Release);
@@ -7905,6 +7907,8 @@ def apply_stream_monitor() -> None:
   uint32 burger_retrans_ppm_plus_one = 104;
   map<uint32, uint32> burger_capture_fps = 105;
   uint32 burger_tcp_rtt_ms_plus_one = 106;
+  map<uint32, uint32> burger_max_encode_ms = 107;
+  uint32 burger_tcp_loss_events_plus_one = 108;
 }""", "optional_host_counters")
     patch("src/platform/windows.rs", "pub fn current_resolution(name: &str) -> ResultType<Resolution> {",
           """pub fn burger_refresh_rate(name: &str) -> Option<u32> {
@@ -7926,7 +7930,7 @@ pub fn current_resolution(name: &str) -> ResultType<Resolution> {""", "current_d
           r"""const TEST_DELAY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[cfg(windows)]
-fn burger_tcp_info(stream: &Stream) -> Option<(u64, u32, u32)> {
+fn burger_tcp_info(stream: &Stream) -> Option<(u64, u32, u32, u32)> {
     use std::os::windows::io::AsRawSocket;
     use windows::Win32::Networking::WinSock::{SOCKET, SIO_TCP_INFO, TCP_INFO_v0, WSAIoctl};
     let Stream::Tcp(s) = stream else { return None; };
@@ -7942,7 +7946,8 @@ fn burger_tcp_info(stream: &Stream) -> Option<(u64, u32, u32)> {
             Some((&mut info as *mut TCP_INFO_v0).cast()), size,
             &mut returned, None, None)
     };
-    (rc == 0 && returned == size).then_some((info.BytesOut, info.BytesRetrans, info.RttUs))
+    let loss_events = info.FastRetrans.wrapping_add(info.TimeoutEpisodes);
+    (rc == 0 && returned == size).then_some((info.BytesOut, info.BytesRetrans, info.RttUs, loss_events))
 }
 
 fn burger_retrans_ppm(prev: Option<(u64, u32)>, next: Option<(u64, u32)>) -> Option<u32> {
@@ -7956,7 +7961,8 @@ fn burger_retrans_ppm(prev: Option<(u64, u32)>, next: Option<(u64, u32)>) -> Opt
     patch(conn, "        let mut test_delay_timer =",
           """        let mut burger_sent = std::collections::HashMap::<u32, u32>::new();
         let mut burger_window = Instant::now();
-        let mut burger_previous_tcp = None;
+        let mut burger_previous_tcp: Option<(u64, u32)> = None;
+        let mut burger_previous_loss_events: Option<u32> = None;
         let mut test_delay_timer =""", "session_counters")
     patch(conn, """                    if let Err(err) = conn.stream.send(&value as &Message).await {
                         conn.on_close(&err.to_string(), false).await;
@@ -7985,20 +7991,27 @@ fn burger_retrans_ppm(prev: Option<(u64, u32)>, next: Option<(u64, u32)>) -> Opt
                             #[cfg(windows)]
                             let tcp_info = if is_kcp { None } else { burger_tcp_info(conn.stream) };
                             #[cfg(not(windows))]
-                            let tcp_info: Option<(u64, u32, u32)> = None;
-                            let counters = tcp_info.map(|(out, retrans, _)| (out, retrans));
+                            let tcp_info: Option<(u64, u32, u32, u32)> = None;
+                            let counters = tcp_info.map(|(out, retrans, _, _)| (out, retrans));
                             let ppm = burger_retrans_ppm(burger_previous_tcp, counters);
                             burger_previous_tcp = counters;
+                            let loss_events = tcp_info.and_then(|(_, _, _, ev)| {
+                                let delta = burger_previous_loss_events.map(|prev| ev.wrapping_sub(prev));
+                                burger_previous_loss_events = Some(ev);
+                                delta
+                            });
                             probe.burger_retrans_ppm_plus_one = ppm.map_or(0, |n| n + 1);
                             probe.burger_tcp_rtt_ms_plus_one = tcp_info
-                                .and_then(|(_, _, rtt_us)| (rtt_us > 0).then_some((rtt_us + 500) / 1000))
+                                .and_then(|(_, _, rtt_us, _)| (rtt_us > 0).then_some((rtt_us + 500) / 1000))
                                 .map_or(0, |ms| ms + 1);
+                            probe.burger_tcp_loss_events_plus_one = loss_events.map_or(0, |n| n.saturating_add(1));
                             for (&display, count) in burger_sent.iter_mut() {
                                 let fps = (*count as f64 / elapsed).round() as u32;
                                 probe.burger_sent_fps.insert(display, fps);
                                 *count = 0;
                             }
                             probe.burger_capture_fps = video_service::burger_capture_fps();
+                            probe.burger_max_encode_ms = video_service::burger_max_encode_ms();
                             #[cfg(windows)]
                             if !conn.view_camera {
                                 for (idx, d) in display_service::get_sync_displays().iter().enumerate() {
@@ -8138,11 +8151,15 @@ fn burger_retrans_ppm(prev: Option<(u64, u32)>, next: Option<(u64, u32)>) -> Opt
     patch("libs/scrap/examples/benchmark.rs", "EncoderCfg::HWRAM(HwRamEncoderConfig {",
           "EncoderCfg::HWRAM(HwRamEncoderConfig {\n                stream_fps: 60,", "benchmark_config")
 
-    # 7. Host capture FPS telemetry, dynamic encoder FPS sync, absolute deadline pacing,
-    #    and 1ms Win32 timer precision in portable_service capture process.
+    # 7. Host capture FPS & encode latency telemetry, dynamic encoder FPS sync,
+    #    elevated media thread priority, throttled desktop_changed syscall,
+    #    absolute deadline pacing, and 1ms Win32 timer precision across host,
+    #    portable_service, and client decode thread (eliminates 15.6ms Sleep(1) freezes
+    #    inside hwcodec NativeDevice::Query() on every VRAM-decoded frame).
     patch(service, "    pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> = Default::default();",
           """    pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> = Default::default();
-    static ref BURGER_CAPTURE_FPS: Arc<Mutex<HashMap<usize, u32>>> = Default::default();""",
+    static ref BURGER_CAPTURE_FPS: Arc<Mutex<HashMap<usize, u32>>> = Default::default();
+    static ref BURGER_MAX_ENCODE_MS: Arc<Mutex<HashMap<usize, u32>>> = Default::default();""",
           "capture_fps_store")
     patch(service, "pub fn notify_video_frame_fetched_by_conn_id(",
           """pub fn burger_capture_fps() -> HashMap<u32, u32> {
@@ -8154,13 +8171,50 @@ fn burger_retrans_ppm(prev: Option<(u64, u32)>, next: Option<(u64, u32)>) -> Opt
         .collect()
 }
 
+pub fn burger_max_encode_ms() -> HashMap<u32, u32> {
+    BURGER_MAX_ENCODE_MS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&k, &v)| (k as u32, v))
+        .collect()
+}
+
 pub fn notify_video_frame_fetched_by_conn_id(""", "capture_fps_getter")
     patch(service, "        DISPLAY_CONN_IDS.lock().unwrap().remove(&self.display_idx);",
           """        DISPLAY_CONN_IDS.lock().unwrap().remove(&self.display_idx);
-        BURGER_CAPTURE_FPS.lock().unwrap().remove(&self.display_idx);""", "capture_fps_drop")
+        BURGER_CAPTURE_FPS.lock().unwrap().remove(&self.display_idx);
+        BURGER_MAX_ENCODE_MS.lock().unwrap().remove(&self.display_idx);""", "capture_fps_drop")
+    patch(service, "    #[cfg(windows)]\n    let _win_timer_guard = WinTimerPeriodGuard::new(1);",
+          """    #[cfg(windows)]
+    let _win_timer_guard = WinTimerPeriodGuard::new(1);
+    #[cfg(windows)]
+    burger_boost_media_thread(1);""", "host_video_thread_priority")
+    patch(service, "    let mut last_check_displays = time::Instant::now();",
+          """    let mut last_check_displays = time::Instant::now();
+    #[cfg(windows)]
+    let mut last_desktop_check = time::Instant::now();""", "host_desktop_check_clock")
+    patch(service, """        #[cfg(windows)]
+        {
+            if crate::platform::windows::desktop_changed()
+                && !crate::portable_service::client::running()
+            {
+                bail!("Desktop changed");
+            }
+        }""",
+          """        #[cfg(windows)]
+        if last_desktop_check.elapsed() >= Duration::from_millis(250) {
+            last_desktop_check = time::Instant::now();
+            if crate::platform::windows::desktop_changed()
+                && !crate::portable_service::client::running()
+            {
+                bail!("Desktop changed");
+            }
+        }""", "host_throttle_desktop_changed")
     patch(service, "    let (mut second_instant, mut send_counter) = (Instant::now(), 0);",
           """    let (mut second_instant, mut send_counter) = (Instant::now(), 0);
     let mut burger_capture_counter: usize = 0;
+    let mut burger_max_encode_ms: u32 = 0;
     let mut burger_deadline = Instant::now();""", "pacing_clock")
     patch(service, """        check_qos(
             &mut encoder,
@@ -8178,6 +8232,7 @@ pub fn notify_video_frame_fetched_by_conn_id(""", "capture_fps_getter")
             client_record,
             &mut send_counter,
             &mut burger_capture_counter,
+            &mut burger_max_encode_ms,
             &mut second_instant,
             display_idx,
             &sp.name(),
@@ -8189,6 +8244,35 @@ pub fn notify_video_frame_fetched_by_conn_id(""", "capture_fps_getter")
                 repeat_encode_counter = 0;
                 if frame.valid() {
                     burger_capture_counter += 1;""", "count_captured_frame")
+    patch(service, """                    let result = handle_one_frame(
+                        display_idx,
+                        &sp,
+                        frame,
+                        ms,
+                        &mut encoder,
+                        recorder.clone(),
+                        &mut encode_fail_counter,
+                        &mut first_frame,
+                        &mut encoder_warmed_up,
+                        capture_width,
+                        capture_height,
+                    )?;""",
+          """                    let enc_start = Instant::now();
+                    let result = handle_one_frame(
+                        display_idx,
+                        &sp,
+                        frame,
+                        ms,
+                        &mut encoder,
+                        recorder.clone(),
+                        &mut encode_fail_counter,
+                        &mut first_frame,
+                        &mut encoder_warmed_up,
+                        capture_width,
+                        capture_height,
+                    )?;
+                    burger_max_encode_ms = burger_max_encode_ms.max(enc_start.elapsed().as_millis() as u32);""",
+          "measure_encode_peak_ms")
     patch(service, """fn check_qos(
     encoder: &mut Encoder,
     ratio: &mut f32,
@@ -8208,6 +8292,7 @@ pub fn notify_video_frame_fetched_by_conn_id(""", "capture_fps_getter")
     client_record: bool,
     send_counter: &mut usize,
     capture_counter: &mut usize,
+    max_encode_ms: &mut u32,
     second_instant: &mut Instant,
     display_idx: usize,
     name: &str,
@@ -8226,7 +8311,9 @@ pub fn notify_video_frame_fetched_by_conn_id(""", "capture_fps_getter")
         *second_instant = Instant::now();
         let cap_fps = (*capture_counter as f64 / sec).round() as u32;
         *capture_counter = 0;
+        let enc_peak = std::mem::take(max_encode_ms);
         BURGER_CAPTURE_FPS.lock().unwrap().insert(display_idx, cap_fps);
+        BURGER_MAX_ENCODE_MS.lock().unwrap().insert(display_idx, enc_peak);
         video_qos.update_display_data(&name, *send_counter);
         *send_counter = 0;
     }""", "check_qos_publish_capture_fps")
@@ -8256,12 +8343,45 @@ pub fn notify_video_frame_fetched_by_conn_id(""", "capture_fps_getter")
                 std::thread::yield_now();
             }
         }""", "deadline_pacing")
-    patch(service, "struct WinTimerPeriodGuard", "pub(super) struct WinTimerPeriodGuard", "timer_visibility")
-    patch(service, "impl WinTimerPeriodGuard {\n    fn new(", "impl WinTimerPeriodGuard {\n    pub(super) fn new(", "timer_ctor")
+    patch(service, "struct WinTimerPeriodGuard", "pub(crate) struct WinTimerPeriodGuard", "timer_visibility")
+    patch(service, "impl WinTimerPeriodGuard {\n    fn new(", "impl WinTimerPeriodGuard {\n    pub(crate) fn new(", "timer_ctor")
+    patch(service, """        unsafe {
+            timeEndPeriod(self.0);
+        }
+    }
+}""",
+          """        unsafe {
+            timeEndPeriod(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn burger_boost_media_thread(priority: i32) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(hThread: *mut std::ffi::c_void, nPriority: i32) -> i32;
+    }
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), priority);
+    }
+}""", "media_thread_priority_helper")
     patch("src/server/portable_service.rs", "        let mut last_timeout_ms: i32 = 33;",
           """        // The shared-memory producer can run in a separate process.
         let _timer = crate::server::video_service::WinTimerPeriodGuard::new(1);
+        crate::server::video_service::burger_boost_media_thread(1);
         let mut last_timeout_ms: i32 = 33;""", "portable_capture_timer")
+    patch("src/client.rs", """    std::thread::spawn(move || {
+        #[cfg(windows)]
+        sync_cpu_usage();""",
+          """    std::thread::spawn(move || {
+        #[cfg(windows)]
+        let _win_timer_guard = crate::server::video_service::WinTimerPeriodGuard::new(1);
+        #[cfg(windows)]
+        crate::server::video_service::burger_boost_media_thread(1);
+        #[cfg(windows)]
+        sync_cpu_usage();""", "client_decode_thread_1ms_timer_and_priority")
 
     # 8. Client auto-FPS control, lock-safe FPS rounding, recv/drop/GPU-render counters,
     #    and honest Windows IPv4 ICMP probe (never reports fake 0% or 100%).
@@ -8466,6 +8586,10 @@ pub struct Remote<T: InvokeUiSession> {""", "echo_worker")
                                 let m = v.burger_render_mode.load(Ordering::Relaxed);
                                 (m > 0).then_some((k, m))
                             }).collect();
+                            let gaps: HashMap<_, _> = self.video_threads.iter().filter_map(|(&k, v)| {
+                                let g = v.burger_max_gap_ms.swap(0, Ordering::Relaxed);
+                                (g > 0).then_some((k, g))
+                            }).collect();
                             let local_stats = serde_json::json!({
                                 "selected": requested,
                                 "requested": self.last_auto_fps.unwrap_or(requested),
@@ -8474,6 +8598,7 @@ pub struct Remote<T: InvokeUiSession> {""", "echo_worker")
                                 "recv": recv,
                                 "drop": drops,
                                 "render": render,
+                                "gap": gaps,
                             });
                             self.handler.update_quality_status(QualityStatus {
                                 burger_local: Some(local_stats.to_string()),
@@ -8550,6 +8675,8 @@ pub struct Remote<T: InvokeUiSession> {""", "echo_worker")
         let burger_recv_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let burger_drop_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let burger_render_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let burger_max_gap_ms = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut burger_last_frame: Option<Instant> = None;
         let discard_queue = Arc::new(RwLock::new(false));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
@@ -8559,12 +8686,21 @@ pub struct Remote<T: InvokeUiSession> {""", "echo_worker")
             burger_recv_count,
             burger_drop_count,
             burger_render_mode: burger_render_mode.clone(),
+            burger_max_gap_ms: burger_max_gap_ms.clone(),
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
         };""", "video_thread_init_counters")
     patch(io, """                *frame_count.write().unwrap() += 1;
                 if pixelbuffer {""",
           """                *frame_count.write().unwrap() += 1;
+                let frame_now = Instant::now();
+                if let Some(prev) = burger_last_frame {
+                    let gap = frame_now.duration_since(prev).as_millis() as u32;
+                    if gap <= 500 {
+                        burger_max_gap_ms.fetch_max(gap, Ordering::Relaxed);
+                    }
+                }
+                burger_last_frame = Some(frame_now);
                 burger_render_mode.store(if pixelbuffer { 1 } else { 2 }, Ordering::Relaxed);
                 if pixelbuffer {""", "video_callback_render_mode")
     patch(io, """struct VideoThread {
@@ -8583,6 +8719,7 @@ pub struct Remote<T: InvokeUiSession> {""", "echo_worker")
     burger_recv_count: Arc<std::sync::atomic::AtomicU32>,
     burger_drop_count: Arc<std::sync::atomic::AtomicU32>,
     burger_render_mode: Arc<std::sync::atomic::AtomicU8>,
+    burger_max_gap_ms: Arc<std::sync::atomic::AtomicU32>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
 }""", "video_thread_fields")
@@ -8602,6 +8739,7 @@ pub struct Remote<T: InvokeUiSession> {""", "echo_worker")
                 burger_recv_count: Default::default(),
                 burger_drop_count: Default::default(),
                 burger_render_mode: Default::default(),
+                burger_max_gap_ms: Default::default(),
                 discard_queue: Default::default(),
                 fps_control: Default::default(),
             },""", "test_video_thread_fields")
@@ -8618,9 +8756,11 @@ pub struct Remote<T: InvokeUiSession> {""", "echo_worker")
                     "cap": t.burger_qos_fps,
                     "sent": &t.burger_sent_fps,
                     "capture": &t.burger_capture_fps,
+                    "encode": &t.burger_max_encode_ms,
                     "hz": &t.burger_panel_hz,
                     "retrans": t.burger_retrans_ppm_plus_one.checked_sub(1),
                     "rtt": t.burger_tcp_rtt_ms_plus_one.checked_sub(1),
+                    "loss_events": t.burger_tcp_loss_events_plus_one.checked_sub(1),
                 }).to_string()),
                 delay: Some(t.last_delay as _),""", "report_host")
     patch("src/flutter.rs", '                ("speed", &status.speed.map_or(NULL, |it| it)),',
@@ -8635,13 +8775,14 @@ class BurgerSample {
   final int timeMs;
   final List<double?> values;
   final int? selected, requested, cap, hz, queue, sent, target;
-  final int? capture, recv, drop, tcpRtt, renderMode;
+  final int? capture, recv, drop, tcpRtt, renderMode, gapMs, encodeMs, lossEvents;
   final bool allDisplays;
 
   BurgerSample(this.timeMs, this.values,
       {this.selected, this.requested, this.cap, this.hz, this.queue,
       this.sent, this.target, this.capture, this.recv, this.drop,
-      this.tcpRtt, this.renderMode, this.allDisplays = false});
+      this.tcpRtt, this.renderMode, this.gapMs, this.encodeMs, this.lossEvents,
+      this.allDisplays = false});
 }
 
 class BurgerHistory {
@@ -8724,9 +8865,12 @@ class BurgerHistory {
       cap: cap == 0 ? null : cap,
       sent: forDisplay(host['sent']),
       capture: forDisplay(host['capture']),
+      encodeMs: forDisplay(host['encode']),
       recv: forDisplay(local['recv']),
       drop: forDisplay(local['drop'], sumMulti: true),
+      gapMs: forDisplay(local['gap']),
       tcpRtt: number(host['rtt']),
+      lossEvents: number(host['loss_events']),
       renderMode: forDisplay(local['render']),
       hz: multi ? null : forDisplay(host['hz']),
       queue: forDisplay(local['queue'], sumMulti: true),
@@ -8902,30 +9046,35 @@ class _BurgerChart extends CustomPainter {
     text(route, 13, 16, 12, _white, bold: true, maxWidth: 146);
     text(format, 313, 16, 11.5, _muted, align: 1, maxWidth: 152);
     canvas.drawLine(const Offset(12, 30), const Offset(314, 30), ruler);
+    final hasIcmp = samples.any((p) => p.values[2] != null);
     final labels = [
       last?.allDisplays == true ? t('解码峰值', 'Max FPS') : t('解码帧率', 'Decode'),
       t('往返延迟', 'Delay'),
-      relayed ? t('中继探测丢包', 'Relay loss') : t('探测丢包', 'Ping loss'),
+      hasIcmp
+          ? (relayed ? t('中继探测丢包', 'Relay loss') : t('探测丢包', 'Ping loss'))
+          : t('卡顿峰值', 'Frame gap'),
       relayed ? t('主机到中继重传', 'Host retry') : t('TCP 重传', 'TCP retry'),
       t('接收速度', 'Receive'),
     ];
-    final units = ['FPS', 'ms', '%', '%', 'Mbps'];
-    const floors = [60.0, 25.0, 5.0, 1.0, 5.0];
+    final units = ['FPS', 'ms', hasIcmp ? '%' : 'ms', '%', 'Mbps'];
+    final floors = [60.0, 25.0, hasIcmp ? 5.0 : 50.0, 1.0, 5.0];
+    double? rowVal(BurgerSample p, int row) =>
+        (row == 2 && !hasIcmp) ? p.gapMs?.toDouble() : p.values[row];
     for (int row = 0; row < 5; row++) {
       final color = _colors[row];
       final top = 38.0 + row * dy;
       final bottom = top + 28;
       double peak = floors[row];
       for (final point in samples) {
-        final n = point.values[row];
+        final n = rowVal(point, row);
         if (n != null && n > peak) peak = n;
       }
       final scale = row == 0
           ? (peak <= 60 ? 60.0 : peak <= 120 ? 120.0 : peak <= 144 ? 144.0 : peak.ceilToDouble())
           : const [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0]
               .firstWhere((n) => n >= peak, orElse: () => peak.ceilToDouble());
-      final value = last?.values[row];
-      final decimals = row < 2 ? 0 : row == 3 ? 2 : 1;
+      final value = last == null ? null : rowVal(last, row);
+      final decimals = (row < 2 || (row == 2 && !hasIcmp)) ? 0 : row == 3 ? 2 : 1;
       final formatted = value == null ? '—' : value.toStringAsFixed(decimals);
       text(labels[row], 13, top + 5, 10.5, _muted, maxWidth: 78);
       text('$formatted ${units[row]}', 13, bottom - 5, 13.5,
@@ -8951,7 +9100,7 @@ class _BurgerChart extends CustomPainter {
       int? previous;
       bool any = false;
       for (final p in samples) {
-        final v = p.values[row];
+        final v = rowVal(p, row);
         if (v == null) {
           previous = null;
           end = null;
@@ -8972,7 +9121,7 @@ class _BurgerChart extends CustomPainter {
       canvas.drawPath(path, line);
       if (end != null) canvas.drawCircle(end, 2.5, Paint()..color = color);
       if (!any) {
-        final hint = row == 2 ? t('ICMP 无响应', 'ICMP unavailable') :
+        final hint = row == 2 ? t('画面静止 / 无帧间隔', 'Idle / no gap') :
             row == 3 ? t('暂无发送端数据', 'No sender data') : '—';
         text(hint, (x0 + x1) / 2, top + 14, 10, _muted, align: .5);
       }
@@ -8985,23 +9134,27 @@ class _BurgerChart extends CustomPainter {
     for (int i = 0; i < 4; i++) {
       text('${titles[i]} ${numOrDash(rates[i])}', cols[i], 252, 11.2, _white, maxWidth: 72);
     }
-    final rttText = last?.tcpRtt == null ? '—' : '${last!.tcpRtt}ms';
+    final encText = last?.encodeMs == null ? '—' : '${last!.encodeMs}ms';
+    final retxText = last?.lossEvents == null ? '—' : (zh ? '${last!.lossEvents}次' : '${last!.lossEvents}');
     final pipe = [
       '${t("采集", "Capt")} ${numOrDash(last?.capture)}',
       '${t("接收", "Recv")} ${numOrDash(last?.recv)}',
-      '${t("丢帧", "Drop")} ${numOrDash(last?.drop)}',
-      'TCP $rttText',
+      '${t("编码", "Enc")} $encText',
+      '${t("重传", "Retx")} $retxText',
     ];
     for (int i = 0; i < 4; i++) {
-      text(pipe[i], cols[i], 271, 10.8, _light, maxWidth: i == 3 ? 74 : 72);
+      text(pipe[i], cols[i], 271, 10.6, _light, maxWidth: i == 3 ? 74 : 72);
     }
     final rate = last?.target;
-    final target = rate == null || rate == 0 ? '—' : (rate / 1000).toStringAsFixed(1);
+    final target = rate == null || rate == 0 ? '—' : '${(rate / 1000).toStringAsFixed(1)}M';
     final panel = last?.allDisplays == true ? displayFps :
-        '${t("屏幕", "Panel")} ${numOrDash(last?.hz)} Hz';
-    text(panel, 13, 290, 10.8, _muted, maxWidth: 102);
-    text('${t("排队", "Queue")} ${numOrDash(last?.queue)}', 120, 290, 10.8, _muted, maxWidth: 64);
-    text('${t("目标", "Target")} $target Mbps', 313, 290, 10.8, _muted, align: 1, maxWidth: 132);
+        '${t("屏幕", "Hz")} ${numOrDash(last?.hz)}${zh ? "Hz" : ""}';
+    final qd = '${t("队", "Q")}${numOrDash(last?.queue)} ${t("丢", "D")}${numOrDash(last?.drop)}';
+    final rttText = last?.tcpRtt == null ? '—' : '${last!.tcpRtt}ms';
+    text(panel, 13, 290, 10.5, _muted, maxWidth: 80);
+    text(qd, 96, 290, 10.5, _muted, maxWidth: 68);
+    text('TCP $rttText', 168, 290, 10.5, _muted, maxWidth: 68);
+    text('${t("目标", "Tgt")} $target', 313, 290, 10.5, _muted, align: 1, maxWidth: 78);
   }
 
   @override
