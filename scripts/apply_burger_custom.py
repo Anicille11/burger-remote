@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Apply Burger Remote v1.5.8 customizations to RustDesk 1.5.5 before building:
-1. Bump version to 1.5.8 (Cargo.toml, Cargo.lock, pubspec.yaml) for clean semver auto-updates.
+"""Apply Burger Remote v1.5.9 customizations to RustDesk 1.5.5 before building:
+1. Bump version to 1.5.9 (Cargo.toml, Cargo.lock, pubspec.yaml, portable) for clean semver auto-updates.
 2. Hardcode self-hosted Rendezvous server and public key in hbb_common.
 3. Raise FPS cap to 144 Hz, out-of-the-box default 60 Hz, 30/60/120/144 segmented selector
    on Windows & Android, preserve last user FPS across all image quality presets and sessions,
@@ -12,6 +12,9 @@
    (aligned with BURGER P2P obsidian/amber palette) across Windows x64 and Android arm64-v8a.
 6. Fix FPS game (CS2/Source/DirectX/SDL) cursor hiding across Windows host and Desktop/Mobile
    clients, plus 125 Hz relative mouse polling for 120/144 Hz gaming.
+7. Complete Burger Remote rebranding across all UI translations, Windows Control Panel,
+   Start Menu / Desktop shortcuts, Windows Service display name, portable EXE metadata,
+   and MSI installer ("Burger Remote Setup") while preserving ID/password/auto-update compatibility.
 """
 
 import math
@@ -3551,8 +3554,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.8").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "76").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.9").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "77").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -4974,12 +4977,322 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_fps_cursor_hiding_fix()
 
     # =========================================================================
-    # 9. Apply gui-craft Burger Remote GUI overhaul & generate Burger icon suite
+    # 9. Complete Burger Remote rebranding (UI i18n, Windows shortcuts/ARP/service, EXE & MSI)
+    # =========================================================================
+    apply_full_burger_rebranding(version, update_base_url)
+
+    # =========================================================================
+    # 10. Apply gui-craft Burger Remote GUI overhaul & generate Burger icon suite
     # =========================================================================
     apply_gui_craft_overhaul(version)
     generate_burger_icons()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_full_burger_rebranding(version: str, update_base_url: str) -> None:
+    """Rebrand all user-facing names to 'Burger Remote' across UI, Windows, EXE, and MSI,
+    while preserving internal service/config/upgrade compatibility with existing installations.
+    """
+    # 1. Global i18n replacement: substitute 'RustDesk' -> 'Burger Remote' across all UI strings
+    #    (Chinese, English, and every locale) on both Windows and Android.
+    replace_exact(
+        pathlib.Path("src/lang.rs"),
+        """        if !crate::is_rustdesk() {
+            if s.contains("RustDesk")
+                && !name.starts_with("upgrade_rustdesk_server_pro")
+                && name != "powered_by_me"
+            {
+                let app_name = crate::get_app_name();""",
+        """        {
+            if s.contains("RustDesk")
+                && !name.starts_with("upgrade_rustdesk_server_pro")
+                && name != "powered_by_me"
+            {
+                let app_name = "Burger Remote".to_owned();""",
+        "lang_rs_brand_all_translations_burger_remote",
+    )
+
+    # 2. Flutter appName getter & update banner brand name
+    replace_exact(
+        pathlib.Path("flutter/lib/common.dart"),
+        """String _appName = '';
+String get appName {
+  if (_appName.isEmpty) {
+    _appName = bind.mainGetAppNameSync();
+  }
+  return _appName;
+}""",
+        """String _appName = 'Burger Remote';
+String get appName => _appName;""",
+        "common_dart_app_name_burger_remote",
+    )
+    replace_exact(
+        pathlib.Path("flutter/lib/desktop/pages/desktop_home_page.dart"),
+        '          "${translate("new-version-of-{${bind.mainGetAppNameSync()}}-tip")} (${bind.mainGetNewVersion()}).",',
+        '          "${translate("new-version-of-{Burger Remote}-tip")} (${bind.mainGetNewVersion()}).",',
+        "desktop_home_update_banner_burger_remote",
+    )
+
+    # 3. Portable self-extractor Cargo.toml (Windows File Explorer Properties -> ProductName & Version)
+    portable_toml = pathlib.Path("libs/portable/Cargo.toml")
+    replace_exact(
+        portable_toml,
+        """[package]
+name = "rustdesk-portable-packer"
+version = "1.5.5"
+edition = "2021"
+description = "RustDesk Remote Desktop\"""",
+        f"""[package]
+name = "rustdesk-portable-packer"
+version = "{version}"
+edition = "2021"
+description = "Burger Remote Desktop\"""",
+        "portable_cargo_toml_version_and_desc",
+    )
+    replace_exact(
+        portable_toml,
+        """[package.metadata.winres]
+LegalCopyright = "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved."
+ProductName = "RustDesk"
+OriginalFilename = "rustdesk.exe"
+FileDescription = "RustDesk Remote Desktop\"""",
+        """[package.metadata.winres]
+LegalCopyright = "Copyright © 2026 Burger Remote."
+ProductName = "Burger Remote"
+OriginalFilename = "BurgerRemote.exe"
+FileDescription = "Burger Remote Desktop\"""",
+        "portable_cargo_toml_winres_burger_remote",
+    )
+
+    # 4. Windows self-installer, updater, shortcuts, Control Panel DisplayName & Service DisplayName
+    win_rs = pathlib.Path("src/platform/windows.rs")
+    replace_exact(
+        win_rs,
+        r"""    let (mk_shortcut_commands, mk_shortcut_file) = staged_shortcut_commands(
+        shortcut_bytes(&exe, None, shortcut_icon_location.as_deref())?,
+        &format!("{app_name}.lnk"),
+    )?;
+    let (uninstall_shortcut_commands, uninstall_shortcut_file) = staged_shortcut_commands(
+        shortcut_bytes(&exe, Some("--uninstall"), Some("msiexec.exe"))?,
+        &format!("Uninstall {app_name}.lnk"),
+    )?;
+    let (tray_shortcut_commands, tray_shortcut_file) =
+        staged_tray_shortcut_commands(&app_name, &exe, shortcut_icon_location.as_deref())?;
+    let mut reg_value_desktop_shortcuts = "0".to_owned();
+    let mut reg_value_start_menu_shortcuts = "0".to_owned();
+    let mut reg_value_printer = "0".to_owned();
+    let mut shortcuts = Default::default();
+    if options.contains("desktopicon") {
+        shortcuts = format!(
+            "copy /Y \"{}\\{}.lnk\" \"%PUBLIC%\\Desktop\\\"",
+            tmp_path,
+            crate::get_app_name()
+        );
+        reg_value_desktop_shortcuts = "1".to_owned();
+    }
+    if options.contains("startmenu") {
+        shortcuts = format!(
+            "{shortcuts}
+md \"{start_menu}\"
+copy /Y \"{tmp_path}\\{app_name}.lnk\" \"{start_menu}\\\"
+copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{start_menu}\\\"
+     "
+        );
+        reg_value_start_menu_shortcuts = "1".to_owned();
+    }""",
+        r"""    let display_brand = "Burger Remote";
+    let brand_start_menu = "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Burger Remote";
+    let (mk_shortcut_commands, mk_shortcut_file) = staged_shortcut_commands(
+        shortcut_bytes(&exe, None, shortcut_icon_location.as_deref())?,
+        &format!("{display_brand}.lnk"),
+    )?;
+    let (uninstall_shortcut_commands, uninstall_shortcut_file) = staged_shortcut_commands(
+        shortcut_bytes(&exe, Some("--uninstall"), Some("msiexec.exe"))?,
+        &format!("Uninstall {display_brand}.lnk"),
+    )?;
+    let (tray_shortcut_commands, tray_shortcut_file) =
+        staged_tray_shortcut_commands(&app_name, &exe, shortcut_icon_location.as_deref())?;
+    let mut reg_value_desktop_shortcuts = "0".to_owned();
+    let mut reg_value_start_menu_shortcuts = "0".to_owned();
+    let mut reg_value_printer = "0".to_owned();
+    let mut shortcuts = Default::default();
+    if options.contains("desktopicon") {
+        shortcuts = format!(
+            "if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{app_name}.lnk\"
+copy /Y \"{tmp_path}\\{display_brand}.lnk\" \"%PUBLIC%\\Desktop\\\""
+        );
+        reg_value_desktop_shortcuts = "1".to_owned();
+    }
+    if options.contains("startmenu") {
+        shortcuts = format!(
+            "{shortcuts}
+if exist \"{start_menu}\" rd /s /q \"{start_menu}\"
+md \"{brand_start_menu}\"
+copy /Y \"{tmp_path}\\{display_brand}.lnk\" \"{brand_start_menu}\\\"
+copy /Y \"{tmp_path}\\Uninstall {display_brand}.lnk\" \"{brand_start_menu}\\\"
+     "
+        );
+        reg_value_start_menu_shortcuts = "1".to_owned();
+    }""",
+        "win_install_me_burger_shortcuts",
+    )
+    replace_exact(
+        win_rs,
+        r"""    let dels = format!(
+        "
+if exist \"{tmp_path}\\{app_name}.lnk\" del /f /q \"{tmp_path}\\{app_name}.lnk\"
+if exist \"{tmp_path}\\Uninstall {app_name}.lnk\" del /f /q \"{tmp_path}\\Uninstall {app_name}.lnk\"
+if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name} Tray.lnk\"
+        "
+    );""",
+        r"""    let dels = format!(
+        "
+if exist \"{tmp_path}\\{display_brand}.lnk\" del /f /q \"{tmp_path}\\{display_brand}.lnk\"
+if exist \"{tmp_path}\\Uninstall {display_brand}.lnk\" del /f /q \"{tmp_path}\\Uninstall {display_brand}.lnk\"
+if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name} Tray.lnk\"
+        "
+    );""",
+        "win_install_me_dels_burger_shortcuts",
+    )
+    replace_exact(
+        win_rs,
+        r"""reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{app_name}\"
+reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
+reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
+reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
+reg add {subkey} /f /v InstallLocation /t REG_SZ /d \"{path}\"
+reg add {subkey} /f /v Publisher /t REG_SZ /d \"{app_name}\"
+reg add {subkey} /f /v VersionMajor""",
+        r"""reg add {subkey} /f /v DisplayName /t REG_SZ /d \"Burger Remote\"
+reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
+reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
+reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
+reg add {subkey} /f /v InstallLocation /t REG_SZ /d \"{path}\"
+reg add {subkey} /f /v Publisher /t REG_SZ /d \"Burger Remote\"
+reg add {subkey} /f /v VersionMajor""",
+        "win_install_me_arp_display_name",
+    )
+    replace_exact(
+        win_rs,
+        r'copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"',
+        r'copy /Y \"{tmp_path}\\Uninstall {display_brand}.lnk\" \"{path}\\\"',
+        "win_install_me_copy_uninstall_lnk",
+    )
+    replace_exact(
+        win_rs,
+        r"""    if exist \"{start_menu}\" rd /s /q \"{start_menu}\"
+    if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{app_name}.lnk\"
+    if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"""",
+        r"""    if exist \"{start_menu}\" rd /s /q \"{start_menu}\"
+    if exist \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Burger Remote\" rd /s /q \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Burger Remote\"
+    if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{app_name}.lnk\"
+    if exist \"%PUBLIC%\\Desktop\\Burger Remote.lnk\" del /f /q \"%PUBLIC%\\Desktop\\Burger Remote.lnk\"
+    if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"""",
+        "win_uninstall_cleanup_burger_shortcuts",
+    )
+    replace_exact(
+        win_rs,
+        r"""{reg_display_icon}
+reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
+reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
+reg add {subkey} /f /v BuildDate""",
+        r"""{reg_display_icon}
+reg add {subkey} /f /v DisplayName /t REG_SZ /d \"Burger Remote\"
+reg add {subkey} /f /v Publisher /t REG_SZ /d \"Burger Remote\"
+reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
+reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
+reg add {subkey} /f /v BuildDate""",
+        "win_update_me_arp_display_name",
+    )
+    replace_exact(
+        win_rs,
+        r"""{restore_service_cmd}
+{uninstall_printer_cmd}""",
+        r"""sc config {app_name} DisplayName= \"Burger Remote Service\"
+if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" move /Y \"%PUBLIC%\\Desktop\\{app_name}.lnk\" \"%PUBLIC%\\Desktop\\Burger Remote.lnk\"
+if exist \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{app_name}\\{app_name}.lnk\" (
+    if not exist \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Burger Remote\" md \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Burger Remote\"
+    move /Y \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{app_name}\\{app_name}.lnk\" \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Burger Remote\\Burger Remote.lnk\"
+    if exist \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{app_name}\\Uninstall {app_name}.lnk\" move /Y \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{app_name}\\Uninstall {app_name}.lnk\" \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\Burger Remote\\Uninstall Burger Remote.lnk\"
+    rd /s /q \"%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{app_name}\"
+)
+{restore_service_cmd}
+{uninstall_printer_cmd}""",
+        "win_update_me_migrate_shortcuts_and_service_display_name",
+    )
+    replace_exact(
+        win_rs,
+        r'sc create {app_name} binpath= \"\\\"{exe}\\\" --import-config \\\"{config_path}\\\"\" start= auto DisplayName= \"{app_name} Service\"',
+        r'sc create {app_name} binpath= \"\\\"{exe}\\\" --import-config \\\"{config_path}\\\"\" start= auto DisplayName= \"Burger Remote Service\"',
+        "win_import_service_display_name",
+    )
+    replace_exact(
+        win_rs,
+        r'sc create {app_name} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"{app_name} Service\"',
+        r'sc create {app_name} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"Burger Remote Service\"',
+        "win_create_service_display_name",
+    )
+
+    # 5. MSI Installer: title ('Burger Remote Setup'), Manufacturer, ARP metadata, Start Menu, and strings
+    replace_exact(
+        pathlib.Path("res/msi/Package/Package.wxs"),
+        """\t<Package Name="$(var.Product)" Version="$(var.Version)" Manufacturer="$(var.Manufacturer)" Language="!(loc.ProductLanguage)" UpgradeCode="$(var.UpgradeCode)" Scope="perMachine">
+
+\t\t<SummaryInformation Keywords="Installer" Description="$(var.Description)" Codepage="!(loc.SummaryCodepage)" />""",
+        """\t<Package Name="Burger Remote" Version="$(var.Version)" Manufacturer="Burger Remote" Language="!(loc.ProductLanguage)" UpgradeCode="$(var.UpgradeCode)" Scope="perMachine">
+
+\t\t<SummaryInformation Keywords="Installer" Description="Burger Remote Installer" Codepage="!(loc.SummaryCodepage)" />""",
+        "msi_package_wxs_burger_remote_name",
+    )
+    replace_exact(
+        pathlib.Path("res/msi/Package/Components/Folders.wxs"),
+        '\t\t<StandardDirectory Id="ProgramMenuFolder">\n\t\t\t<Directory Id="App.StartMenu" Name="$(var.Product)" />\n\t\t</StandardDirectory>',
+        '\t\t<StandardDirectory Id="ProgramMenuFolder">\n\t\t\t<Directory Id="App.StartMenu" Name="Burger Remote" />\n\t\t</StandardDirectory>',
+        "msi_folders_wxs_burger_start_menu",
+    )
+    wxl = pathlib.Path("res/msi/Package/Language/Package.en-us.wxl")
+    wxl_text = wxl.read_text(encoding="utf-8")
+    if "RustDesk" not in wxl_text:
+        raise RuntimeError("[msi_wxl_burger_remote] expected RustDesk strings in Package.en-us.wxl")
+    wxl.write_text(wxl_text.replace("RustDesk", "Burger Remote"), encoding="utf-8")
+    print(f"[OK] Patched msi_wxl_burger_remote in {wxl}")
+
+    msi_pre = pathlib.Path("res/msi/preprocess.py")
+    replace_exact(
+        msi_pre,
+        """    "Contact": {
+        "msi": "ARPCONTACT",
+        "v": "https://github.com/rustdesk/rustdesk",
+    },
+    "HelpLink": {
+        "msi": "ARPHELPLINK",
+        "v": "https://github.com/rustdesk/rustdesk/issues/",
+    },
+    "ReadMe": {
+        "msi": "ARPREADME",
+        "v": "https://github.com/rustdesk/rustdesk",
+    },""",
+        f"""    "Contact": {{
+        "msi": "ARPCONTACT",
+        "v": "Burger Remote",
+    }},
+    "HelpLink": {{
+        "msi": "ARPHELPLINK",
+        "v": "{update_base_url}/releases/tag/{version}",
+    }},
+    "ReadMe": {{
+        "msi": "ARPREADME",
+        "v": "{update_base_url}/releases/tag/{version}",
+    }},""",
+        "msi_preprocess_arp_links",
+    )
+    replace_exact(
+        msi_pre,
+        '        default="Purslane Tech Pte. Ltd.",',
+        '        default="Burger Remote",',
+        "msi_preprocess_default_manufacturer",
+    )
 
 
 def apply_fps_cursor_hiding_fix() -> None:
