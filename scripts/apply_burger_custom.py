@@ -4038,7 +4038,9 @@ def main() -> None:
     #[cfg(target_os = "windows")]""",
         """pub fn main_set_common(_key: String, _value: String) {
     if _key == "check-update-now" {
-        std::thread::spawn(move || allow_err!(crate::common::do_check_software_update()));
+        std::thread::spawn(move || {
+            let _ = crate::common::do_check_software_update();
+        });
         return;
     }
     #[cfg(target_os = "windows")]""",
