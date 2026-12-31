@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Apply Burger Remote v1.5.7 customizations to RustDesk 1.5.5 before building:
-1. Bump version to 1.5.7 (Cargo.toml, Cargo.lock, pubspec.yaml) for clean semver auto-updates.
+"""Apply Burger Remote v1.5.8 customizations to RustDesk 1.5.5 before building:
+1. Bump version to 1.5.8 (Cargo.toml, Cargo.lock, pubspec.yaml) for clean semver auto-updates.
 2. Hardcode self-hosted Rendezvous server and public key in hbb_common.
 3. Raise FPS cap to 144 Hz, out-of-the-box default 60 Hz, 30/60/120/144 segmented selector
    on Windows & Android, preserve last user FPS across all image quality presets and sessions,
@@ -10,6 +10,8 @@
    download + native APK installer), plus deterministic on-demand update checks.
 5. Apply gui-craft restraint-first Burger Remote GUI redesign & pixel-art Burger icon suite
    (aligned with BURGER P2P obsidian/amber palette) across Windows x64 and Android arm64-v8a.
+6. Fix FPS game (CS2/Source/DirectX/SDL) cursor hiding across Windows host and Desktop/Mobile
+   clients, plus 125 Hz relative mouse polling for 120/144 Hz gaming.
 """
 
 import math
@@ -3549,8 +3551,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.7").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "75").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.8").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "76").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -4967,12 +4969,372 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     )
 
     # =========================================================================
-    # 8. Apply gui-craft Burger Remote GUI overhaul & generate Burger icon suite
+    # 8. Fix FPS game cursor hiding (CS2 / SDL / DirectX) & 125 Hz relative mouse
+    # =========================================================================
+    apply_fps_cursor_hiding_fix()
+
+    # =========================================================================
+    # 9. Apply gui-craft Burger Remote GUI overhaul & generate Burger icon suite
     # =========================================================================
     apply_gui_craft_overhaul(version)
     generate_burger_icons()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_fps_cursor_hiding_fix() -> None:
+    """Propagate Windows hidden/null/tiny-blank cursors and hide client cursors in FPS games."""
+
+    # 1. Windows host: treat NULL HCURSOR (e.g. SDL/CS2 SetCursor(NULL)) as hidden,
+    #    and convert 1x1 / tiny blank cursors instead of bailing and freezing stale arrows.
+    win_rs = pathlib.Path("src/platform/windows.rs")
+    replace_exact(
+        win_rs,
+        """        if ci.flags & CURSOR_SHOWING == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(ci.hCursor as _))
+        }""",
+        """        if ci.flags & CURSOR_SHOWING == 0 || ci.hCursor.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(ci.hCursor as _))
+        }""",
+        "win_get_cursor_treat_null_as_hidden",
+    )
+    replace_exact(
+        win_rs,
+        """        let cbits_size = width * height * 4;
+        if cbits_size < 16 {
+            bail!("Invalid icon: too small"); // solve some crash
+        }""",
+        """        if width <= 0 || height <= 0 {
+            bail!("Invalid icon: empty dimensions");
+        }
+        let cbits_size = width * height * 4;
+        if cbits_size < 16 {
+            // Tiny blank cursors (e.g. 1x1 SDL/DirectX game cursors) hide the OS pointer.
+            return Ok(CursorData {
+                id: hcursor,
+                colors: vec![0u8; 4 * 4 * 4].into(),
+                hotx: 0,
+                hoty: 0,
+                width: 4,
+                height: 4,
+                ..Default::default()
+            });
+        }""",
+        "win_get_cursor_data_allow_tiny_blank",
+    )
+
+    # 2. Server input_service: emit a cached 4x4 fully-transparent CursorData when Windows
+    #    hides the cursor (ShowCursor(FALSE) / SetCursor(NULL)), instead of sending nothing.
+    input_svc = pathlib.Path("src/server/input_service.rs")
+    replace_exact(
+        input_svc,
+        """            // A new handle or seed for the shape already shown changes nothing a controller sees;
+            // a shape is one message however many handles name it.
+            if !Arc::ptr_eq(&msg, &state.cursor_data) {
+                sp.send_shared(msg.clone());
+                state.cursor_data = msg;
+            }
+        }
+    }
+    sp.snapshot(|sps| {
+        sps.send_shared(state.cursor_data.clone());
+        Ok(())
+    })?;""",
+        """            // A new handle or seed for the shape already shown changes nothing a controller sees;
+            // a shape is one message however many handles name it.
+            if !Arc::ptr_eq(&msg, &state.cursor_data) {
+                sp.send_shared(msg.clone());
+                state.cursor_data = msg;
+            }
+        }
+    } else {
+        #[cfg(target_os = "windows")]
+        {
+            const HIDDEN_HCURSOR: u64 = u64::MAX;
+            if state.hcursor != HIDDEN_HCURSOR {
+                let msg = if let Some(cached) = state.cached_cursor_data.get(&HIDDEN_HCURSOR) {
+                    cached.clone()
+                } else {
+                    let data = CursorData {
+                        width: 4,
+                        height: 4,
+                        hotx: 0,
+                        hoty: 0,
+                        colors: vec![0u8; 4 * 4 * 4].into(),
+                        ..Default::default()
+                    };
+                    let msg = cursor_shape_message(data, hbb_common::compress::compress);
+                    limit_cursor_handles(&mut state.cached_cursor_data, &msg);
+                    state.cached_cursor_data.insert(HIDDEN_HCURSOR, msg.clone());
+                    msg
+                };
+                state.hcursor = HIDDEN_HCURSOR;
+                if !Arc::ptr_eq(&msg, &state.cursor_data) {
+                    sp.send_shared(msg.clone());
+                    state.cursor_data = msg;
+                }
+            }
+        }
+    }
+    sp.snapshot(|sps| {
+        sps.send_shared(state.cursor_data.clone());
+        Ok(())
+    })?;""",
+        "input_service_send_hidden_cursor_on_windows",
+    )
+
+    # 3. Client CursorModel: detect all-transparent (alpha == 0) cursor shapes and expose isHidden.
+    model_dart = pathlib.Path("flutter/lib/models/model.dart")
+    replace_exact(
+        model_dart,
+        """  final _cacheMap = <String, CursorData>{};
+  final _cacheKeys = <String>{};
+  double _x = -10000;
+  double _y = -10000;
+  // int.parse(evt['id']) may cause FormatException
+  // So we use String here.
+  String _id = "-1";""",
+        """  final _cacheMap = <String, CursorData>{};
+  final _cacheKeys = <String>{};
+  final _hiddenCursorIds = <String>{};
+  double _x = -10000;
+  double _y = -10000;
+  // int.parse(evt['id']) may cause FormatException
+  // So we use String here.
+  String _id = "-1";
+
+  bool get isHidden => _hiddenCursorIds.contains(_id);""",
+        "cursor_model_add_is_hidden_state",
+    )
+    replace_exact(
+        model_dart,
+        """    if (!await _updateCache(
+        generation, rgba, image, id, hotx, hoty, width, height)) {
+      // Not kept, or the session was cleared while it decoded.
+      image.dispose();
+      _markUnavailable(generation, id);
+      return;
+    }
+    final old = _images.remove(id);""",
+        """    if (!await _updateCache(
+        generation, rgba, image, id, hotx, hoty, width, height)) {
+      // Not kept, or the session was cleared while it decoded.
+      image.dispose();
+      _markUnavailable(generation, id);
+      return;
+    }
+    var isTransparent = rgba.length >= 4;
+    for (var i = 3; i < rgba.length; i += 4) {
+      if (rgba[i] != 0) {
+        isTransparent = false;
+        break;
+      }
+    }
+    if (isTransparent) {
+      _hiddenCursorIds.add(id);
+    } else {
+      _hiddenCursorIds.remove(id);
+    }
+    final old = _images.remove(id);""",
+        "cursor_model_detect_transparent_cursor",
+    )
+    replace_exact(
+        model_dart,
+        """    _cache = null;
+    _cacheMap.clear();
+    _nativeIds.clear();
+    _awaitingNative.clear();
+    _unavailable = null;
+    _generation++;""",
+        """    _id = "-1";
+    _hiddenCursorIds.clear();
+    _cache = null;
+    _cacheMap.clear();
+    _nativeIds.clear();
+    _awaitingNative.clear();
+    _unavailable = null;
+    _generation++;""",
+        "cursor_model_clear_hidden_ids",
+    )
+
+    # 4. Desktop remote_page: hide CursorPaint in relative mouse mode and when host cursor is hidden,
+    #    and return SystemMouseCursors.none in ImagePaint while staying subscribed to CursorModel.
+    desktop_remote = pathlib.Path("flutter/lib/desktop/pages/remote_page.dart")
+    replace_exact(
+        desktop_remote,
+        """    if (!_ffi.canvasModel.cursorEmbedded) {
+      paints
+          .add(Obx(() => _showRemoteCursor.isFalse || _remoteCursorMoved.isFalse
+              ? Offstage()
+              : CursorPaint(
+                  id: widget.id,
+                  zoomCursor: _zoomCursor,
+                )));
+    }""",
+        """    if (!_ffi.canvasModel.cursorEmbedded) {
+      paints.add(Obx(() => _showRemoteCursor.isFalse ||
+              _remoteCursorMoved.isFalse ||
+              _ffi.inputModel.relativeMouseMode.value
+          ? Offstage()
+          : CursorPaint(
+              id: widget.id,
+              zoomCursor: _zoomCursor,
+            )));
+    }""",
+        "desktop_remote_hide_cursor_paint_in_relative_mode",
+    )
+    replace_exact(
+        desktop_remote,
+        """    mouseRegion({child}) => Obx(() {
+          double getCursorScale() {
+            var c = Provider.of<CanvasModel>(context);
+            if (isDesktop) {
+              return _getDesktopCursorScale(c, dpr);
+            } else {
+              return zoomCursor.value || isViewOriginal() ? s : 1.0;
+            }
+          }
+
+          return MouseRegion(
+              cursor: cursorOverImage.isTrue
+                  ? c.cursorEmbedded
+                      ? SystemMouseCursors.none
+                      // Hide cursor when relative mouse mode is active
+                      : widget.ffi.inputModel.relativeMouseMode.value
+                          ? SystemMouseCursors.none
+                          : keyboardEnabled.isTrue
+                              ? (() {
+                                  if (remoteCursorMoved.isTrue) {
+                                    _lastRemoteCursorMoved = true;
+                                    return SystemMouseCursors.none;
+                                  } else {
+                                    if (_lastRemoteCursorMoved) {
+                                      _lastRemoteCursorMoved = false;
+                                      _firstEnterImage.value = true;
+                                    }
+                                    return _buildCustomCursor(
+                                        context, getCursorScale());
+                                  }
+                                }())
+                              : _buildDisabledCursor(context, getCursorScale())
+                  : MouseCursor.defer,
+              onHover: (evt) {},
+              child: child);
+        });""",
+        """    mouseRegion({child}) => Obx(() {
+          final cursor = Provider.of<CursorModel>(context);
+          double getCursorScale() {
+            var c = Provider.of<CanvasModel>(context);
+            if (isDesktop) {
+              return _getDesktopCursorScale(c, dpr);
+            } else {
+              return zoomCursor.value || isViewOriginal() ? s : 1.0;
+            }
+          }
+
+          return MouseRegion(
+              cursor: cursorOverImage.isTrue
+                  ? c.cursorEmbedded
+                      ? SystemMouseCursors.none
+                      // Hide cursor when relative mouse mode is active
+                      : widget.ffi.inputModel.relativeMouseMode.value
+                          ? SystemMouseCursors.none
+                          : keyboardEnabled.isTrue
+                              ? (() {
+                                  if (cursor.isHidden) {
+                                    return SystemMouseCursors.none;
+                                  }
+                                  if (remoteCursorMoved.isTrue) {
+                                    _lastRemoteCursorMoved = true;
+                                    return SystemMouseCursors.none;
+                                  } else {
+                                    if (_lastRemoteCursorMoved) {
+                                      _lastRemoteCursorMoved = false;
+                                      _firstEnterImage.value = true;
+                                    }
+                                    return _buildCustomCursor(
+                                        context, getCursorScale());
+                                  }
+                                }())
+                              : _buildDisabledCursor(context, getCursorScale())
+                  : MouseCursor.defer,
+              onHover: (evt) {},
+              child: child);
+        });""",
+        "desktop_remote_hide_local_cursor_when_host_hidden",
+    )
+    replace_exact(
+        desktop_remote,
+        """  @override
+  Widget build(BuildContext context) {
+    final m = Provider.of<CursorModel>(context);
+    final c = Provider.of<CanvasModel>(context);""",
+        """  @override
+  Widget build(BuildContext context) {
+    final m = Provider.of<CursorModel>(context);
+    if (m.isHidden) {
+      return const SizedBox.shrink();
+    }
+    final c = Provider.of<CanvasModel>(context);""",
+        "desktop_cursor_paint_skip_when_hidden",
+    )
+
+    # 5. Mobile remote_page: hide CursorPaint reactively in relative mouse mode and when hidden.
+    mobile_remote = pathlib.Path("flutter/lib/mobile/pages/remote_page.dart")
+    replace_exact(
+        mobile_remote,
+        """        if (showCursorPaint) CursorPaint(widget.id),""",
+        """        Obx(() {
+          final isRelative = gFFI.inputModel.relativeMouseMode.value;
+          return !isRelative && showCursorPaint
+              ? CursorPaint(widget.id)
+              : const SizedBox.shrink();
+        }),""",
+        "mobile_remote_reactive_cursor_paint_relative_mode",
+    )
+    replace_exact(
+        mobile_remote,
+        """    if (preForbiddenCursor.image != null &&
+        !ffiModel.viewOnly &&
+        !ffiModel.keyboard &&
+        !ShowRemoteCursorState.find(id).value) {
+      image = preForbiddenCursor.image;
+      hotx = preForbiddenCursor.image!.width / 2;
+      hoty = preForbiddenCursor.image!.height / 2;
+    }
+    if (image == null) {
+      return Offstage();
+    }""",
+        """    final showForbidden = preForbiddenCursor.image != null &&
+        !ffiModel.viewOnly &&
+        !ffiModel.keyboard &&
+        !ShowRemoteCursorState.find(id).value;
+    if (m.isHidden && !showForbidden) {
+      return Offstage();
+    }
+    if (showForbidden) {
+      image = preForbiddenCursor.image;
+      hotx = preForbiddenCursor.image!.width / 2;
+      hoty = preForbiddenCursor.image!.height / 2;
+    }
+    if (image == null) {
+      return Offstage();
+    }""",
+        "mobile_cursor_paint_skip_when_hidden",
+    )
+
+    # 6. Tighten relative mouse throttle interval from 16ms (60Hz) to 8ms (125Hz) for 120/144Hz FPS play.
+    rel_mouse = pathlib.Path("flutter/lib/models/relative_mouse_model.dart")
+    replace_exact(
+        rel_mouse,
+        "  static const Duration _throttleInterval = Duration(milliseconds: 16);",
+        "  static const Duration _throttleInterval = Duration(milliseconds: 8);",
+        "relative_mouse_125hz_throttle",
+    )
 
 
 if __name__ == "__main__":
