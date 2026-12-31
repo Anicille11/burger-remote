@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Apply Burger Remote v1.5.10 customizations to RustDesk 1.5.5 before building:
-1. Bump version to 1.5.10 (Cargo.toml, Cargo.lock, pubspec.yaml, portable) for clean semver auto-updates.
+"""Apply Burger Remote v1.5.11 customizations to RustDesk 1.5.5 before building:
+1. Bump version to 1.5.11 (Cargo.toml, Cargo.lock, pubspec.yaml, portable) for clean semver auto-updates.
 2. Hardcode self-hosted Rendezvous server and public key in hbb_common.
 3. Raise FPS cap to 144 Hz, out-of-the-box default 60 Hz, 30/60/120/144 segmented selector
    on Windows & Android, preserve last user FPS across all image quality presets and sessions,
@@ -22,6 +22,7 @@
    calibration, fast ABR recovery, Windows 1ms timeBeginPeriod frame pacing, persistent video
    Tokio runtime, 2MB TCP buffers, smooth client auto-FPS, multi-thread decode) + out-of-the-box
    configurable Ctrl+Alt+F fullscreen shortcut editable in Settings -> Keyboard Shortcuts.
+10. GPUI desktop home, peer management and quick settings in an isolated Windows x64 crate.
 """
 
 import math
@@ -3561,8 +3562,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.10").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "78").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.11").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "79").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -4989,6 +4990,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     # 8b. Gaming high-bitrate / anti-stutter streaming pipeline & Ctrl+Alt+F shortcut
     # =========================================================================
     apply_high_bitrate_low_stutter_and_shortcut_fixes()
+    apply_stream_monitor()
 
     # =========================================================================
     # 9. Complete Burger Remote rebranding (UI i18n, Windows shortcuts/ARP/service, EXE & MSI)
@@ -5000,6 +5002,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     # =========================================================================
     apply_gui_craft_overhaul(version)
     generate_burger_icons()
+    apply_gpui_desktop(version, update_base_url)
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
 
@@ -7648,6 +7651,7858 @@ impl VideoFrameController {
     }""",
         "shortcut_settings_ui_default_enabled_ctrl_alt_f",
     )
+
+
+# BEGIN BURGER STREAM MONITOR
+def apply_stream_monitor() -> None:
+    """High-FPS (120/144 Hz) pipeline optimization, congestion-aware ABR,
+    real-time performance chart, and end-to-end bottleneck telemetry.
+    Keeps the Flutter Rust Bridge ABI unchanged; missing telemetry stays missing.
+    """
+    def patch(rel, old, new, label):
+        replace_exact(pathlib.Path(rel), old, new, "stream_" + label)
+
+    qos = "src/server/video_qos.rs"
+    service = "src/server/video_service.rs"
+    conn = "src/server/connection.rs"
+    io = "src/client/io_loop.rs"
+    model = "flutter/lib/models/model.dart"
+    overlay = "flutter/lib/common/widgets/overlay.dart"
+    tcp = "libs/hbb_common/src/tcp.rs"
+
+    # 1. Enable Windows D3D11 zero-copy VRAM decode (allow-d3d-render) by default
+    #    when unset, still respecting explicit 'N' in Settings -> Display -> Use D3D rendering.
+    #    Automatic fallback to HwRamDecoder remains intact when VRAM decode is unavailable.
+    patch("libs/hbb_common/src/config.rs",
+          'pub fn option2bool(option: &str, value: &str) -> bool {\n    if option.starts_with("enable-") {\n        value != "N"',
+          'pub fn option2bool(option: &str, value: &str) -> bool {\n    if option.starts_with("enable-") || option == "allow-d3d-render" {\n        value != "N"',
+          "d3d_render_default_on_rust")
+    patch("flutter/lib/common.dart",
+          """bool option2bool(String option, String value) {
+  bool res;
+  if (option.startsWith("enable-")) {
+    res = value != "N";""",
+          """bool option2bool(String option, String value) {
+  bool res;
+  if (option.startsWith("enable-") || option == kOptionD3DRender) {
+    res = value != "N";""", "d3d_render_default_on_dart")
+    patch("flutter/lib/common.dart",
+          """  if (option.startsWith('enable-') &&
+      option != kOptionEnableUdpPunch &&
+      option != kOptionEnableIpv6Punch &&
+      option != kOptionEnableWebrtc) {
+    res = b ? defaultOptionYes : 'N';""",
+          """  if ((option.startsWith('enable-') &&
+      option != kOptionEnableUdpPunch &&
+      option != kOptionEnableIpv6Punch &&
+      option != kOptionEnableWebrtc) || option == kOptionD3DRender) {
+    res = b ? defaultOptionYes : 'N';""", "d3d_render_bool2option_dart")
+
+    # 2. Fix Windows DXGI capture bottlenecks:
+    #    a) Round AcquireNextFrame timeout UP to ms (avoid 6.94ms -> 6ms / 8.33ms -> 8ms misses).
+    #    b) Drain cursor-only updates (LastPresentTime == 0 / AccumulatedFrames == 0) inside the
+    #       remaining timeout budget instead of returning WouldBlock in 0.1ms and triggering a
+    #       full-frame sleep in video_service.rs during 1000Hz gaming mouse movement.
+    #    c) Reuse DXGI staging ID3D11Texture2D in ohgodwhat() instead of CreateTexture2D per frame.
+    patch("libs/scrap/src/common/dxgi.rs",
+          """impl TraitCapturer for Capturer {
+    fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
+        match self.inner.frame(timeout.as_millis() as _) {""",
+          """impl TraitCapturer for Capturer {
+    fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
+        let timeout_ms = if timeout.is_zero() {
+            0
+        } else {
+            ((timeout.as_micros() + 999) / 1000).min(u32::MAX as u128) as _
+        };
+        match self.inner.frame(timeout_ms) {""", "dxgi_ceil_timeout")
+    patch("libs/scrap/src/dxgi/mod.rs",
+          """    surface: ComPtr<IDXGISurface>,
+    texture: ComPtr<ID3D11Texture2D>,""",
+          """    surface: ComPtr<IDXGISurface>,
+    staging_texture: ComPtr<ID3D11Texture2D>,
+    staging_desc: (u32, u32, winapi::shared::dxgiformat::DXGI_FORMAT),
+    texture: ComPtr<ID3D11Texture2D>,""", "dxgi_staging_fields")
+    patch("libs/scrap/src/dxgi/mod.rs",
+          """            surface: ComPtr(ptr::null_mut()),
+            texture: ComPtr(ptr::null_mut()),""",
+          """            surface: ComPtr(ptr::null_mut()),
+            staging_texture: ComPtr(ptr::null_mut()),
+            staging_desc: (0, 0, 0),
+            texture: ComPtr(ptr::null_mut()),""", "dxgi_staging_init")
+    patch("libs/scrap/src/dxgi/mod.rs",
+          """        let mut frame = ptr::null_mut();
+        #[allow(invalid_value)]
+        let mut info = mem::MaybeUninit::uninit().assume_init();
+
+        wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+        self.frame_state = FrameState::Acquired;
+        let frame = ComPtr(frame);
+
+        if *info.LastPresentTime.QuadPart() == 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }""",
+          """        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64);
+        let mut remaining_ms = timeout;
+        let frame = {
+            let mut acquired = None;
+            for _ in 0..64 {
+                let mut raw = ptr::null_mut();
+                #[allow(invalid_value)]
+                let mut info = mem::MaybeUninit::uninit().assume_init();
+                wrap_hresult((*self.duplication.0).AcquireNextFrame(
+                    remaining_ms,
+                    &mut info,
+                    &mut raw,
+                ))?;
+                self.frame_state = FrameState::Acquired;
+                let candidate = ComPtr(raw);
+                if *info.LastPresentTime.QuadPart() != 0 {
+                    acquired = Some(candidate);
+                    break;
+                }
+                drop(candidate);
+                self.release_frame()?;
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                remaining_ms = ((rem.as_micros() + 999) / 1000).min(timeout as u128) as UINT;
+            }
+            match acquired {
+                Some(f) => f,
+                None => return Err(std::io::ErrorKind::WouldBlock.into()),
+            }
+        };""", "dxgi_load_frame_drain_cursor_only")
+    patch("libs/scrap/src/dxgi/mod.rs",
+          """            self.release_frame()?;
+            let mut frame = ptr::null_mut();
+            #[allow(invalid_value)]
+            let mut info = mem::MaybeUninit::uninit().assume_init();
+
+            wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+            self.frame_state = FrameState::Acquired;
+            let frame = ComPtr(frame);
+
+            if info.AccumulatedFrames == 0 || *info.LastPresentTime.QuadPart() == 0 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }""",
+          """            self.release_frame()?;
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64);
+            let mut remaining_ms = timeout;
+            let frame = {
+                let mut acquired = None;
+                for _ in 0..64 {
+                    let mut raw = ptr::null_mut();
+                    #[allow(invalid_value)]
+                    let mut info = mem::MaybeUninit::uninit().assume_init();
+                    wrap_hresult((*self.duplication.0).AcquireNextFrame(
+                        remaining_ms,
+                        &mut info,
+                        &mut raw,
+                    ))?;
+                    self.frame_state = FrameState::Acquired;
+                    let candidate = ComPtr(raw);
+                    if info.AccumulatedFrames != 0 && *info.LastPresentTime.QuadPart() != 0 {
+                        acquired = Some(candidate);
+                        break;
+                    }
+                    drop(candidate);
+                    self.release_frame()?;
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err(std::io::ErrorKind::WouldBlock.into());
+                    }
+                    remaining_ms = ((rem.as_micros() + 999) / 1000).min(timeout as u128) as UINT;
+                }
+                match acquired {
+                    Some(f) => f,
+                    None => return Err(std::io::ErrorKind::WouldBlock.into()),
+                }
+            };""", "dxgi_get_texture_drain_cursor_only")
+    patch("libs/scrap/src/dxgi/mod.rs",
+          """        texture_desc.Usage = D3D11_USAGE_STAGING;
+        texture_desc.BindFlags = 0;
+        texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        texture_desc.MiscFlags = 0;
+
+        let mut readable = ptr::null_mut();
+        wrap_hresult((*self.device.0).CreateTexture2D(
+            &mut texture_desc,
+            ptr::null(),
+            &mut readable,
+        ))?;
+        (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+        let readable = ComPtr(readable);
+
+        let mut surface = ptr::null_mut();
+        (*readable.0).QueryInterface(
+            &IID_IDXGISurface,
+            &mut surface as *mut *mut _ as *mut *mut _,
+        );
+
+        (*self.context.0).CopyResource(readable.0 as *mut _, source as *mut _);""",
+          """        let key = (texture_desc.Width, texture_desc.Height, texture_desc.Format);
+        if self.staging_texture.is_null() || self.staging_desc != key {
+            texture_desc.Usage = D3D11_USAGE_STAGING;
+            texture_desc.BindFlags = 0;
+            texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            texture_desc.MiscFlags = 0;
+
+            let mut readable = ptr::null_mut();
+            wrap_hresult((*self.device.0).CreateTexture2D(
+                &mut texture_desc,
+                ptr::null(),
+                &mut readable,
+            ))?;
+            (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+            self.staging_texture = ComPtr(readable);
+            self.staging_desc = key;
+        }
+
+        let mut surface = ptr::null_mut();
+        (*self.staging_texture.0).QueryInterface(
+            &IID_IDXGISurface,
+            &mut surface as *mut *mut _ as *mut *mut _,
+        );
+
+        (*self.context.0).CopyResource(self.staging_texture.0 as *mut _, source as *mut _);""",
+          "dxgi_reuse_staging_texture")
+
+    # 3. Query only the session's actual OS TCP socket. KCP tunnels, TLS wrappers,
+    #    WebRTC and SOCKS are not evidence about the remote desktop's TCP path.
+    patch("Cargo.toml", '    "Win32_System_IO",',
+          '    "Win32_System_IO",\n    "Win32_Networking_WinSock",\n    "Win32_NetworkManagement_IpHelper",',
+          "windows_network_api")
+    patch(tcp, "pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {}",
+          """pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {
+    #[cfg(windows)]
+    fn burger_tcp(&self) -> Option<&tokio::net::TcpStream>;
+}""", "tcp_view")
+    patch(tcp, "impl<R: AsyncRead + AsyncWrite + Unpin> TcpStreamTrait for R {}",
+          """impl<R: AsyncRead + AsyncWrite + Unpin + 'static> TcpStreamTrait for R {
+    #[cfg(windows)]
+    fn burger_tcp(&self) -> Option<&tokio::net::TcpStream> {
+        (self as &dyn std::any::Any).downcast_ref()
+    }
+}""", "tcp_downcast")
+    # Restore OS TCP send/receive auto-tuning (setting SO_RCVBUF disables Windows
+    # receive auto-tuning; forcing 2 MiB SO_SNDBUF causes stale video bufferbloat
+    # on constrained links while OS dynamic send buffering scales cleanly for bulk transfers).
+    patch(tcp, """    socket.set_send_buffer_size(2 * 1024 * 1024).ok();
+    socket.set_recv_buffer_size(2 * 1024 * 1024).ok();
+    socket.bind(addr)?;""", """    socket.bind(addr)?;""", "transport_autotune")
+
+    # 4. Optional protobuf telemetry fields on TestDelay (backward-compatible with older peers;
+    #    zero flutter_rust_bridge ABI changes).
+    patch("libs/base/protos/message.proto", "  uint32 target_bitrate = 4;\n}",
+          """  uint32 target_bitrate = 4;
+  uint32 burger_qos_fps = 101;
+  map<uint32, uint32> burger_sent_fps = 102;
+  map<uint32, uint32> burger_panel_hz = 103;
+  uint32 burger_retrans_ppm_plus_one = 104;
+  map<uint32, uint32> burger_capture_fps = 105;
+  uint32 burger_tcp_rtt_ms_plus_one = 106;
+}""", "optional_host_counters")
+    patch("src/platform/windows.rs", "pub fn current_resolution(name: &str) -> ResultType<Resolution> {",
+          """pub fn burger_refresh_rate(name: &str) -> Option<u32> {
+    if name.is_empty() { return None; }
+    let device = str_to_device_name(name);
+    unsafe {
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as _;
+        if EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) == 0 {
+            return None;
+        }
+        (mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+    }
+}
+
+pub fn current_resolution(name: &str) -> ResultType<Resolution> {""", "current_display_hz")
+
+    patch(conn, "const TEST_DELAY_TIMEOUT: Duration = Duration::from_secs(1);",
+          r"""const TEST_DELAY_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(windows)]
+fn burger_tcp_info(stream: &Stream) -> Option<(u64, u32, u32)> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{SOCKET, SIO_TCP_INFO, TCP_INFO_v0, WSAIoctl};
+    let Stream::Tcp(s) = stream else { return None; };
+    let sock = s.0.get_ref().0.as_ref().burger_tcp()?;
+    let version = 0u32;
+    let mut info = TCP_INFO_v0::default();
+    let size = std::mem::size_of_val(&info) as u32;
+    let mut returned = 0;
+    // Synchronous read on the borrowed socket. Both buffers live through WSAIoctl.
+    let rc = unsafe {
+        WSAIoctl(SOCKET(sock.as_raw_socket() as usize), SIO_TCP_INFO,
+            Some((&version as *const u32).cast()), 4,
+            Some((&mut info as *mut TCP_INFO_v0).cast()), size,
+            &mut returned, None, None)
+    };
+    (rc == 0 && returned == size).then_some((info.BytesOut, info.BytesRetrans, info.RttUs))
+}
+
+fn burger_retrans_ppm(prev: Option<(u64, u32)>, next: Option<(u64, u32)>) -> Option<u32> {
+    let (out, retrans) = next?;
+    let (old_out, old_retrans) = prev?;
+    let bytes = out.checked_sub(old_out)?;
+    if bytes < 4096 { return None; } // ignore keepalives and idle intervals
+    let resent = retrans.wrapping_sub(old_retrans) as u64;
+    Some(((resent * 1_000_000 / bytes).min(1_000_000)) as u32)
+}""", "socket_stats")
+    patch(conn, "        let mut test_delay_timer =",
+          """        let mut burger_sent = std::collections::HashMap::<u32, u32>::new();
+        let mut burger_window = Instant::now();
+        let mut burger_previous_tcp = None;
+        let mut test_delay_timer =""", "session_counters")
+    patch(conn, """                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
+                    }""",
+          """                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
+                    }
+                    if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                        *burger_sent.entry(vf.display as u32).or_default() += 1;
+                    }""", "count_sent_video")
+    patch(conn, """                        msg_out.set_test_delay(TestDelay{
+                            last_delay: conn.network_delay,
+                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
+                            ..Default::default()
+                        });""",
+          """                        let mut probe = TestDelay {
+                            last_delay: conn.network_delay,
+                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
+                            ..Default::default()
+                        };
+                        if conn.is_authed_remote_conn() || conn.view_camera {
+                            let elapsed = burger_window.elapsed().as_secs_f64().max(0.001);
+                            burger_window = Instant::now();
+                            #[cfg(windows)]
+                            let tcp_info = if is_kcp { None } else { burger_tcp_info(conn.stream) };
+                            #[cfg(not(windows))]
+                            let tcp_info: Option<(u64, u32, u32)> = None;
+                            let counters = tcp_info.map(|(out, retrans, _)| (out, retrans));
+                            let ppm = burger_retrans_ppm(burger_previous_tcp, counters);
+                            burger_previous_tcp = counters;
+                            probe.burger_retrans_ppm_plus_one = ppm.map_or(0, |n| n + 1);
+                            probe.burger_tcp_rtt_ms_plus_one = tcp_info
+                                .and_then(|(_, _, rtt_us)| (rtt_us > 0).then_some((rtt_us + 500) / 1000))
+                                .map_or(0, |ms| ms + 1);
+                            for (&display, count) in burger_sent.iter_mut() {
+                                let fps = (*count as f64 / elapsed).round() as u32;
+                                probe.burger_sent_fps.insert(display, fps);
+                                *count = 0;
+                            }
+                            probe.burger_capture_fps = video_service::burger_capture_fps();
+                            #[cfg(windows)]
+                            if !conn.view_camera {
+                                for (idx, d) in display_service::get_sync_displays().iter().enumerate() {
+                                    if let Some(hz) = crate::platform::windows::burger_refresh_rate(&d.name) {
+                                        probe.burger_panel_hz.insert(idx as u32, hz);
+                                    }
+                                }
+                            }
+                            let mut qos = video_service::VIDEO_QOS.lock().unwrap();
+                            qos.burger_link_sample(id, ppm);
+                            probe.burger_qos_fps = qos.fps();
+                        } else {
+                            burger_window = Instant::now();
+                        }
+                        msg_out.set_test_delay(probe);""", "send_session_stats")
+
+    # 5. Congestion-aware ABR & fast high-FPS cap ramp-up in src/server/video_qos.rs
+    #    Keep all high-bitrate gaming ceilings intact, but allow emergency ABR floor
+    #    to drain queues down to 1 Mbps when a link actually drops below 2 Mbps.
+    patch(qos,
+          'Some((self.ratio * 2000.0 / current_bitrate as f32).max(BR_MIN_HIGH_RESOLUTION))',
+          'Some((self.ratio * 1000.0 / current_bitrate as f32).max(BR_MIN_HIGH_RESOLUTION))',
+          "abr_emergency_floor_1mbps")
+    patch(qos, "    delay_history: VecDeque<u32>,",
+          """    delay_history: VecDeque<u32>,
+    burger_loss_streak: u8,
+    burger_recovery_hold: u8,""", "abr_history")
+    patch(qos, """    pub fn user_custom_fps(&mut self, id: i32, fps: u32) {
+        if fps < MIN_FPS || fps > MAX_FPS {
+            return;
+        }
+        if let Some(user) = self.users.get_mut(&id) {
+            user.custom_fps = Some(fps);
+        }
+    }""",
+          """    pub fn user_custom_fps(&mut self, id: i32, fps: u32) {
+        if fps < MIN_FPS || fps > MAX_FPS {
+            return;
+        }
+        if let Some(user) = self.users.get_mut(&id) {
+            let old_cap = user.fps_cap();
+            user.custom_fps = Some(fps);
+            if user.fps_cap() > old_cap && user.delay.consecutive_bad_samples == 0 {
+                user.delay.startup_good_samples = 0;
+            }
+        }
+        self.adjust_fps();
+    }""", "custom_fps_fast_ramp")
+    patch(qos, "    pub fn user_network_delay(&mut self, id: i32, delay: u32) {",
+          """    pub fn burger_link_sample(&mut self, id: i32, ppm: Option<u32>) {
+        let Some(user) = self.users.get_mut(&id) else { return; };
+        let d = &mut user.delay;
+        d.burger_loss_streak = match ppm {
+            Some(n) if n >= 15_000 => d.burger_loss_streak.saturating_add(1),
+            _ => 0,
+        };
+        d.burger_recovery_hold = if d.burger_loss_streak >= 2 {
+            4
+        } else {
+            d.burger_recovery_hold.saturating_sub(1)
+        };
+    }
+
+    pub fn user_network_delay(&mut self, id: i32, delay: u32) {""", "abr_feedback")
+    patch(qos, """        if reduction.is_none() && max_delay >= DELAY_THRESHOLD_150MS {""",
+          """        let loss_cut = self.users.values().any(|u| u.delay.burger_loss_streak >= 2);
+        let reduction = if loss_cut {
+            Some(reduction.unwrap_or(1.0).min(0.80))
+        } else {
+            reduction
+        };
+        let hold = self.users.values().any(|u| u.delay.burger_recovery_hold > 0);
+        if reduction.is_none() && (hold || max_delay >= DELAY_THRESHOLD_150MS) {""", "abr_retrans_cut")
+    patch(qos, """        } else if max_delay < 50 {
+            if dynamic_screen {
+                v = current_ratio * 1.25;
+            }
+        } else if max_delay < 100 {
+            if dynamic_screen {
+                v = current_ratio * 1.15;
+            }
+        } else if dynamic_screen {
+            v = current_ratio * 1.08;
+        }""",
+          """        } else if dynamic_screen && max_delay < 20 {
+            v = current_ratio * 1.15;
+        } else if dynamic_screen && max_delay < 50 {
+            v = current_ratio * 1.05;
+        } else if dynamic_screen && max_delay >= 80 {
+            // Stop feeding a growing send queue before the legacy 150ms brake.
+            v = current_ratio * 0.90;
+        }""", "abr_queue_recovery")
+
+    # 6. Configure hardware encoders from the viewer FPS limit AND dynamically update
+    #    VRamEncoder framerate when the target FPS changes (60 -> 120/144) without restart.
+    patch(qos, "    fn highest_fps(&self) -> u32 {", "    pub fn highest_fps(&self) -> u32 {", "encoder_cap")
+    patch("libs/scrap/src/common/codec.rs",
+          "    fn set_quality(&mut self, ratio: f32) -> ResultType<()>;",
+          """    fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
+
+    fn set_framerate(&mut self, _fps: u32) -> ResultType<()> {
+        Ok(())
+    }""", "encoder_api_set_framerate")
+    for hw, field, rate in (("vram", "framerate", "60"), ("hwcodec", "fps", "DEFAULT_FPS")):
+        path = "libs/scrap/src/common/" + hw + ".rs"
+        patch(path, "    pub quality: f32,\n", "    pub quality: f32,\n    pub stream_fps: i32,\n", hw + "_config")
+        patch(path, "                    " + field + ": " + rate + ",",
+              "                    " + field + ": config.stream_fps,", hw + "_rate")
+    patch("libs/scrap/src/common/vram.rs",
+          """        if bitrate > 0 {
+            if self.encoder.set_bitrate((bitrate) as _).is_ok() {
+                self.bitrate = bitrate;
+            }
+        }
+        Ok(())
+    }""",
+          """        if bitrate > 0 {
+            if self.encoder.set_bitrate((bitrate) as _).is_ok() {
+                self.bitrate = bitrate;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_framerate(&mut self, fps: u32) -> ResultType<()> {
+        let fps = fps.clamp(30, 144) as i32;
+        if fps != self.ctx.d.framerate && self.encoder.set_framerate(fps).is_ok() {
+            self.ctx.d.framerate = fps;
+        }
+        Ok(())
+    }""", "vram_dynamic_set_framerate")
+    for kind, cls in (("VRAM", "VRamEncoderConfig"), ("HWRAM", "HwRamEncoderConfig")):
+        anchor = f"return EncoderCfg::{kind}({cls} {{"
+        patch(service, anchor, anchor + "\n                    stream_fps: VIDEO_QOS.lock().unwrap().highest_fps().clamp(30, 144) as i32,", kind + "_requested")
+        anchor = f"::{cls} {{"
+        patch("src/server/video_service/static_refresh.rs", anchor, anchor + "\n                stream_fps: 60,", kind + "_fixture")
+    patch("libs/scrap/examples/benchmark.rs", "EncoderCfg::HWRAM(HwRamEncoderConfig {",
+          "EncoderCfg::HWRAM(HwRamEncoderConfig {\n                stream_fps: 60,", "benchmark_config")
+
+    # 7. Host capture FPS telemetry, dynamic encoder FPS sync, absolute deadline pacing,
+    #    and 1ms Win32 timer precision in portable_service capture process.
+    patch(service, "    pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> = Default::default();",
+          """    pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> = Default::default();
+    static ref BURGER_CAPTURE_FPS: Arc<Mutex<HashMap<usize, u32>>> = Default::default();""",
+          "capture_fps_store")
+    patch(service, "pub fn notify_video_frame_fetched_by_conn_id(",
+          """pub fn burger_capture_fps() -> HashMap<u32, u32> {
+    BURGER_CAPTURE_FPS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&k, &v)| (k as u32, v))
+        .collect()
+}
+
+pub fn notify_video_frame_fetched_by_conn_id(""", "capture_fps_getter")
+    patch(service, "        DISPLAY_CONN_IDS.lock().unwrap().remove(&self.display_idx);",
+          """        DISPLAY_CONN_IDS.lock().unwrap().remove(&self.display_idx);
+        BURGER_CAPTURE_FPS.lock().unwrap().remove(&self.display_idx);""", "capture_fps_drop")
+    patch(service, "    let (mut second_instant, mut send_counter) = (Instant::now(), 0);",
+          """    let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut burger_capture_counter: usize = 0;
+    let mut burger_deadline = Instant::now();""", "pacing_clock")
+    patch(service, """        check_qos(
+            &mut encoder,
+            &mut quality,
+            &mut spf,
+            client_record,
+            &mut send_counter,
+            &mut second_instant,
+            &sp.name(),
+        )?;""",
+          """        check_qos(
+            &mut encoder,
+            &mut quality,
+            &mut spf,
+            client_record,
+            &mut send_counter,
+            &mut burger_capture_counter,
+            &mut second_instant,
+            display_idx,
+            &sp.name(),
+        )?;""", "check_qos_call")
+    patch(service, """            Ok(frame) => {
+                repeat_encode_counter = 0;
+                if frame.valid() {""",
+          """            Ok(frame) => {
+                repeat_encode_counter = 0;
+                if frame.valid() {
+                    burger_capture_counter += 1;""", "count_captured_frame")
+    patch(service, """fn check_qos(
+    encoder: &mut Encoder,
+    ratio: &mut f32,
+    spf: &mut Duration,
+    client_record: bool,
+    send_counter: &mut usize,
+    second_instant: &mut Instant,
+    name: &str,
+) -> ResultType<()> {
+    let mut video_qos = VIDEO_QOS.lock().unwrap();
+    *spf = video_qos.spf();
+    if *ratio != video_qos.ratio() {""",
+          """fn check_qos(
+    encoder: &mut Encoder,
+    ratio: &mut f32,
+    spf: &mut Duration,
+    client_record: bool,
+    send_counter: &mut usize,
+    capture_counter: &mut usize,
+    second_instant: &mut Instant,
+    display_idx: usize,
+    name: &str,
+) -> ResultType<()> {
+    let mut video_qos = VIDEO_QOS.lock().unwrap();
+    *spf = video_qos.spf();
+    allow_err!(encoder.set_framerate(video_qos.highest_fps().clamp(30, 144)));
+    if *ratio != video_qos.ratio() {""", "check_qos_sync_fps")
+    patch(service, """    if second_instant.elapsed() > Duration::from_secs(1) {
+        *second_instant = Instant::now();
+        video_qos.update_display_data(&name, *send_counter);
+        *send_counter = 0;
+    }""",
+          """    if second_instant.elapsed() >= Duration::from_secs(1) {
+        let sec = second_instant.elapsed().as_secs_f64().max(0.001);
+        *second_instant = Instant::now();
+        let cap_fps = (*capture_counter as f64 / sec).round() as u32;
+        *capture_counter = 0;
+        BURGER_CAPTURE_FPS.lock().unwrap().insert(display_idx, cap_fps);
+        video_qos.update_display_data(&name, *send_counter);
+        *send_counter = 0;
+    }""", "check_qos_publish_capture_fps")
+    patch(service, """        let elapsed = now.elapsed();
+        // may need to enable frame(timeout)
+        log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
+        if elapsed < spf {
+            let remaining = spf - elapsed;
+            if remaining > Duration::from_millis(2) {
+                std::thread::sleep(remaining - Duration::from_millis(1));
+            }
+            while now.elapsed() < spf {
+                std::thread::yield_now();
+            }
+        }""",
+          """        burger_deadline += spf;
+        let end = Instant::now();
+        if end > burger_deadline {
+            // Do not replay missed slots after a stall or an idle screen.
+            burger_deadline = end;
+        } else {
+            let remaining = burger_deadline.duration_since(end);
+            if remaining > Duration::from_millis(1) {
+                std::thread::sleep(remaining - Duration::from_micros(850));
+            }
+            while Instant::now() < burger_deadline {
+                std::thread::yield_now();
+            }
+        }""", "deadline_pacing")
+    patch(service, "struct WinTimerPeriodGuard", "pub(super) struct WinTimerPeriodGuard", "timer_visibility")
+    patch(service, "impl WinTimerPeriodGuard {\n    fn new(", "impl WinTimerPeriodGuard {\n    pub(super) fn new(", "timer_ctor")
+    patch("src/server/portable_service.rs", "        let mut last_timeout_ms: i32 = 33;",
+          """        // The shared-memory producer can run in a separate process.
+        let _timer = crate::server::video_service::WinTimerPeriodGuard::new(1);
+        let mut last_timeout_ms: i32 = 33;""", "portable_capture_timer")
+
+    # 8. Client auto-FPS control, lock-safe FPS rounding, recv/drop/GPU-render counters,
+    #    and honest Windows IPv4 ICMP probe (never reports fake 0% or 100%).
+    patch(io, "    idle_counter: usize,\n    inactive_counter: usize,",
+          "    idle_counter: usize,\n    burger_busy: usize,\n    inactive_counter: usize,", "busy_samples")
+    patch(io, """            if len > 4 && last_auto_fps > limited_fps || len > std::cmp::max(4, decode_fps / 2) {
+                ctl.idle_counter = 0;
+                return Some(false);
+            }
+            if len <= 2 {
+                ctl.idle_counter += 1;
+                if ctl.idle_counter >= 2 && last_auto_fps + 2 <= limited_fps {
+                    return Some(true);
+                }
+            }
+            if len > 2 {
+                ctl.idle_counter = 0;
+            }""",
+          """            if len > 3 {
+                ctl.idle_counter = 0;
+                ctl.burger_busy = ctl.burger_busy.saturating_add(1);
+                if len >= (decode_fps / 8).clamp(6, 18) || ctl.burger_busy >= 2 {
+                    return Some(false);
+                }
+            } else {
+                ctl.burger_busy = 0;
+                if len <= 2 && ctl.inactive_counter == 0 {
+                    ctl.idle_counter = ctl.idle_counter.saturating_add(1);
+                    if ctl.idle_counter >= 2 && last_auto_fps < custom_fps {
+                        ctl.idle_counter = 0;
+                        return Some(true);
+                    }
+                } else {
+                    ctl.idle_counter = 0;
+                }
+            }""", "queue_hysteresis")
+    patch(io, """        let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));""",
+          """        let should_increase = !should_decrease && max_queue_len <= 2
+            && trendings.iter().any(|v| *v == Some(true));""", "all_queues_drained")
+    patch(io, """            // limited_fps to ensure decoding is faster than encoding
+            let mut auto_fps = limited_fps;
+            if should_decrease && limited_fps < max_queue_len {
+                auto_fps = limited_fps / 2;
+            }
+            if auto_fps < 1 {
+                auto_fps = 1;
+            }""",
+          """            let auto_fps = burger_next_fps(
+                custom_fps, last_auto_fps, limited_fps, max_queue_len, should_decrease,
+            );""", "adaptive_target")
+    patch(io, "pub struct Remote<T: InvokeUiSession> {",
+          r"""fn burger_next_fps(requested: usize, last: Option<usize>, capacity: usize,
+                   queued: usize, congested: bool) -> usize {
+    let previous = last.unwrap_or(requested).min(requested);
+    let next = if congested {
+        let drain = if queued >= (capacity / 4).max(10) { 65 } else { 88 };
+        (previous * drain / 100).min(capacity * 95 / 100)
+    } else if last.is_some() {
+        // Bounded probes above the estimated throughput, only on a drained queue.
+        previous + (previous / 4).clamp(8, 30)
+    } else {
+        requested
+    };
+    next.clamp(5, requested)
+}
+
+// No ICMP on a guessed address, a KCP loopback tunnel, or a proxy wrapper.
+// Probe only the connected IPv4 endpoint and only while the monitor is visible.
+// Closing the session drops the sender and wakes the worker immediately.
+#[cfg(windows)]
+struct BurgerEcho {
+    _stop: std::sync::mpsc::Sender<()>,
+    ppm: Arc<AtomicUsize>,
+}
+
+#[cfg(windows)]
+impl BurgerEcho {
+    fn start(peer: &Stream) -> Option<Self> {
+        use windows::Win32::{Foundation::GetLastError, NetworkManagement::IpHelper::{
+            IcmpCreateFile, IcmpCloseHandle, IcmpSendEcho, ICMP_ECHO_REPLY, IP_REQ_TIMED_OUT,
+        }};
+        let Stream::Tcp(s) = peer else { return None; };
+        let addr = s.0.get_ref().0.as_ref().burger_tcp()?.peer_addr().ok()?;
+        let v4 = match addr.ip() {
+            std::net::IpAddr::V4(ip) => ip,
+            std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped()?,
+        };
+        if v4.is_loopback() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+            return None;
+        }
+        let dest = u32::from_ne_bytes(v4.octets());
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let ppm = Arc::new(AtomicUsize::new(usize::MAX));
+        let output = ppm.clone();
+        std::thread::Builder::new().name("burger-echo".into()).spawn(move || {
+            let Ok(handle) = (unsafe { IcmpCreateFile() }) else { return; };
+            let mut samples = std::collections::VecDeque::<bool>::with_capacity(20);
+            let mut has_reply = false;
+            let payload = [0x42u8; 16];
+            loop {
+                let start = std::time::Instant::now();
+                // Aligned space for ICMP_ECHO_REPLY, payload, and error data.
+                let mut reply = [0u64; 32];
+                let count = unsafe {
+                    IcmpSendEcho(handle, dest, payload.as_ptr().cast(), payload.len() as u16,
+                        None, reply.as_mut_ptr().cast(), std::mem::size_of_val(&reply) as u32, 600)
+                };
+                let sample = if count != 0 {
+                    let header = unsafe { &*reply.as_ptr().cast::<ICMP_ECHO_REPLY>() };
+                    if header.Status == 0 && header.Address == dest {
+                        Some(true)
+                    } else if header.Status == IP_REQ_TIMED_OUT {
+                        Some(false)
+                    } else { None }
+                } else if unsafe { GetLastError() }.0 == IP_REQ_TIMED_OUT {
+                    Some(false)
+                } else { None };
+                if let Some(success) = sample {
+                    if samples.len() == 20 { samples.pop_front(); }
+                    samples.push_back(success);
+                    has_reply |= success;
+                    let lost = samples.iter().filter(|&&ok| !ok).count();
+                    let val = if has_reply && samples.len() >= 4 {
+                        lost * 1_000_000 / samples.len()
+                    } else { usize::MAX };
+                    output.store(val, Ordering::Relaxed);
+                } else {
+                    samples.clear();
+                    has_reply = false;
+                    output.store(usize::MAX, Ordering::Relaxed);
+                }
+                let period = if !has_reply && samples.len() >= 5 { 3000 } else { 500 };
+                let wait = Duration::from_millis(period).saturating_sub(start.elapsed());
+                if !matches!(rx.recv_timeout(wait), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    break;
+                }
+            }
+            let _ = unsafe { IcmpCloseHandle(handle) };
+        }).ok()?;
+        Some(Self { _stop: tx, ppm })
+    }
+}
+
+pub struct Remote<T: InvokeUiSession> {""", "echo_worker")
+    patch(io, "                let mut fps_instant = Instant::now();",
+          """                let mut fps_instant = Instant::now();
+                #[cfg(windows)]
+                let mut burger_echo: Option<BurgerEcho> = None;""", "echo_lifetime")
+    patch(io, """                            let elapsed = fps_instant.elapsed().as_millis();
+                            if elapsed < 1000 {
+                                continue;
+                            }
+                            fps_instant = Instant::now();""",
+          """                            let tick = Instant::now();
+                            let elapsed = tick.duration_since(fps_instant).as_millis();
+                            if elapsed < 500 {
+                                continue;
+                            }
+                            fps_instant = tick;
+                            #[cfg(windows)]
+                            let echo_ppm = {
+                                let visible = self.handler.lc.read().unwrap().get_toggle_option("show-quality-monitor");
+                                if !visible || kcp.is_some() || !self.is_connected || self.video_threads.is_empty() {
+                                    burger_echo = None;
+                                } else if burger_echo.is_none() {
+                                    burger_echo = BurgerEcho::start(&peer);
+                                }
+                                burger_echo.as_ref().and_then(|e| {
+                                    let n = e.ppm.load(Ordering::Relaxed);
+                                    (n <= 1_000_000).then_some(n as u32)
+                                })
+                            };
+                            #[cfg(not(windows))]
+                            let echo_ppm: Option<u32> = None;""", "echo_while_visible")
+    patch(io, """                            let fps = self.video_threads.iter().map(|(k, v)| {
+                                // Correcting the inaccuracy of status_timer
+                                (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
+                            }).collect::<HashMap<usize, i32>>();
+                            self.video_threads.iter().for_each(|(_, v)| {
+                                *v.frame_count.write().unwrap() = 0;
+                            });""",
+          """                            let fps = self.video_threads.iter().map(|(&k, v)| {
+                                // Take and reset under one lock. Rounding avoids a permanent
+                                // 59 reading when 60 frames took 1001 milliseconds.
+                                let n = std::mem::take(&mut *v.frame_count.write().unwrap());
+                                (k, (n as f64 * 1000.0 / elapsed as f64).round() as i32)
+                            }).collect::<HashMap<usize, i32>>();""", "count_without_race")
+    patch(io, """                            self.handler.update_quality_status(QualityStatus {
+                                speed: Some(speed),""",
+          """                            let requested = self.handler.lc.read().unwrap().custom_fps.clone();
+                            let requested = (*requested.lock().unwrap()).unwrap_or(60).clamp(5, 144);
+                            let queued: HashMap<_, _> = self.video_threads.iter()
+                                .map(|(&k, v)| (k, v.video_queue.read().unwrap().len())).collect();
+                            let recv: HashMap<_, _> = self.video_threads.iter().map(|(&k, v)| {
+                                let n = v.burger_recv_count.swap(0, Ordering::Relaxed);
+                                (k, (n as f64 * 1000.0 / elapsed as f64).round() as u32)
+                            }).collect();
+                            let drops: HashMap<_, _> = self.video_threads.iter().map(|(&k, v)| {
+                                (k, v.burger_drop_count.swap(0, Ordering::Relaxed))
+                            }).collect();
+                            let render: HashMap<_, _> = self.video_threads.iter().filter_map(|(&k, v)| {
+                                let m = v.burger_render_mode.load(Ordering::Relaxed);
+                                (m > 0).then_some((k, m))
+                            }).collect();
+                            let local_stats = serde_json::json!({
+                                "selected": requested,
+                                "requested": self.last_auto_fps.unwrap_or(requested),
+                                "queue": queued,
+                                "loss": echo_ppm,
+                                "recv": recv,
+                                "drop": drops,
+                                "render": render,
+                            });
+                            self.handler.update_quality_status(QualityStatus {
+                                burger_local: Some(local_stats.to_string()),
+                                speed: Some(speed),""", "report_client")
+    patch(io, """                        Some(misc::Union::RefreshVideo(_)) => {
+                            self.video_threads.iter().for_each(|(_, v)| {
+                                *v.discard_queue.write().unwrap() = true;
+                            });
+                        }
+                        Some(misc::Union::RefreshVideoDisplay(display)) => {
+                            if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
+                                *v.discard_queue.write().unwrap() = true;
+                            }
+                        }""",
+          """                        Some(misc::Union::RefreshVideo(_)) => {
+                            self.video_threads.iter().for_each(|(_, v)| {
+                                let dropped = v.video_queue.read().unwrap().len() as u32;
+                                if dropped > 0 {
+                                    v.burger_drop_count.fetch_add(dropped, Ordering::Relaxed);
+                                }
+                                *v.discard_queue.write().unwrap() = true;
+                            });
+                        }
+                        Some(misc::Union::RefreshVideoDisplay(display)) => {
+                            if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
+                                let dropped = v.video_queue.read().unwrap().len() as u32;
+                                if dropped > 0 {
+                                    v.burger_drop_count.fetch_add(dropped, Ordering::Relaxed);
+                                }
+                                *v.discard_queue.write().unwrap() = true;
+                            }
+                        }""", "count_refresh_drops")
+    patch(io, """                    let Some(thread) = self.video_threads.get_mut(&display) else {
+                        return true;
+                    };
+                    if Self::contains_key_frame(&vf) {
+                        thread
+                            .video_sender
+                            .send(MediaData::VideoFrame(Box::new(vf)))
+                            .ok();
+                    } else {
+                        let video_queue = thread.video_queue.read().unwrap();
+                        if video_queue.force_push(vf).is_some() {
+                            drop(video_queue);
+                            self.handler.refresh_video(display as _);
+                        } else {""",
+          """                    let Some(thread) = self.video_threads.get_mut(&display) else {
+                        return true;
+                    };
+                    thread.burger_recv_count.fetch_add(1, Ordering::Relaxed);
+                    if Self::contains_key_frame(&vf) {
+                        thread
+                            .video_sender
+                            .send(MediaData::VideoFrame(Box::new(vf)))
+                            .ok();
+                    } else {
+                        let video_queue = thread.video_queue.read().unwrap();
+                        if video_queue.force_push(vf).is_some() {
+                            thread.burger_drop_count.fetch_add(1, Ordering::Relaxed);
+                            drop(video_queue);
+                            self.handler.refresh_video(display as _);
+                        } else {""", "count_recv_and_overflow_drops")
+    patch(io, """        let frame_count = Arc::new(RwLock::new(0));
+        let discard_queue = Arc::new(RwLock::new(false));
+        let video_thread = VideoThread {
+            video_queue: video_queue.clone(),
+            video_sender,
+            decode_fps: decode_fps.clone(),
+            frame_count: frame_count.clone(),
+            fps_control: Default::default(),
+            discard_queue: discard_queue.clone(),
+        };""",
+          """        let frame_count = Arc::new(RwLock::new(0));
+        let burger_recv_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let burger_drop_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let burger_render_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let discard_queue = Arc::new(RwLock::new(false));
+        let video_thread = VideoThread {
+            video_queue: video_queue.clone(),
+            video_sender,
+            decode_fps: decode_fps.clone(),
+            frame_count: frame_count.clone(),
+            burger_recv_count,
+            burger_drop_count,
+            burger_render_mode: burger_render_mode.clone(),
+            fps_control: Default::default(),
+            discard_queue: discard_queue.clone(),
+        };""", "video_thread_init_counters")
+    patch(io, """                *frame_count.write().unwrap() += 1;
+                if pixelbuffer {""",
+          """                *frame_count.write().unwrap() += 1;
+                burger_render_mode.store(if pixelbuffer { 1 } else { 2 }, Ordering::Relaxed);
+                if pixelbuffer {""", "video_callback_render_mode")
+    patch(io, """struct VideoThread {
+    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_sender: MediaSender,
+    decode_fps: Arc<RwLock<Option<usize>>>,
+    frame_count: Arc<RwLock<usize>>,
+    discard_queue: Arc<RwLock<bool>>,
+    fps_control: FpsControl,
+}""",
+          """struct VideoThread {
+    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_sender: MediaSender,
+    decode_fps: Arc<RwLock<Option<usize>>>,
+    frame_count: Arc<RwLock<usize>>,
+    burger_recv_count: Arc<std::sync::atomic::AtomicU32>,
+    burger_drop_count: Arc<std::sync::atomic::AtomicU32>,
+    burger_render_mode: Arc<std::sync::atomic::AtomicU8>,
+    discard_queue: Arc<RwLock<bool>>,
+    fps_control: FpsControl,
+}""", "video_thread_fields")
+    patch(io, """            VideoThread {
+                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
+                video_sender,
+                decode_fps: Arc::new(RwLock::new(Some(23))),
+                frame_count: Default::default(),
+                discard_queue: Default::default(),
+                fps_control: Default::default(),
+            },""",
+          """            VideoThread {
+                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
+                video_sender,
+                decode_fps: Arc::new(RwLock::new(Some(23))),
+                frame_count: Default::default(),
+                burger_recv_count: Default::default(),
+                burger_drop_count: Default::default(),
+                burger_render_mode: Default::default(),
+                discard_queue: Default::default(),
+                fps_control: Default::default(),
+            },""", "test_video_thread_fields")
+    patch(io, "    async fn manual_fps_update_allows_the_same_automatic_limit_again() {",
+          "    async fn manual_fps_update_survives_a_slow_estimate_with_empty_queue() {", "test_name")
+    patch(io, "in [(None, 20), (Some(90), 90), (None, 20)] {",
+          "in [(None, 60), (Some(90), 90), (None, 90)] {", "test_requests")
+    patch("src/client/helper.rs", "pub struct QualityStatus {",
+          """pub struct QualityStatus {
+    pub burger_local: Option<String>,
+    pub burger_host: Option<String>,""", "quality_fields")
+    patch("src/ui_session_interface.rs", "                delay: Some(t.last_delay as _),",
+          """                burger_host: Some(serde_json::json!({
+                    "cap": t.burger_qos_fps,
+                    "sent": &t.burger_sent_fps,
+                    "capture": &t.burger_capture_fps,
+                    "hz": &t.burger_panel_hz,
+                    "retrans": t.burger_retrans_ppm_plus_one.checked_sub(1),
+                    "rtt": t.burger_tcp_rtt_ms_plus_one.checked_sub(1),
+                }).to_string()),
+                delay: Some(t.last_delay as _),""", "report_host")
+    patch("src/flutter.rs", '                ("speed", &status.speed.map_or(NULL, |it| it)),',
+          """                ("burger_local", &status.burger_local.unwrap_or_default()),
+                ("burger_host", &status.burger_host.unwrap_or_default()),
+                ("speed", &status.speed.map_or(NULL, |it| it)),""", "quality_event")
+
+    # 9. Flutter monitor history & 60s real-time performance chart (no bridge ABI change).
+    patch(model, "class QualityMonitorData {", r"""// A local tick and a TestDelay arrive separately. Only the local tick
+// appends a point. Expire unanswered probes instead of plotting false zeroes.
+class BurgerSample {
+  final int timeMs;
+  final List<double?> values;
+  final int? selected, requested, cap, hz, queue, sent, target;
+  final int? capture, recv, drop, tcpRtt, renderMode;
+  final bool allDisplays;
+
+  BurgerSample(this.timeMs, this.values,
+      {this.selected, this.requested, this.cap, this.hz, this.queue,
+      this.sent, this.target, this.capture, this.recv, this.drop,
+      this.tcpRtt, this.renderMode, this.allDisplays = false});
+}
+
+class BurgerHistory {
+  final _clock = Stopwatch()..start();
+  final List<BurgerSample> points = [];
+  Map<String, dynamic> _host = const {};
+  int? _lastProbe, _display;
+  int? _delay, _target;
+  bool? direct;
+  String transport = '';
+
+  void reset(bool isDirect, String path) {
+    points.clear();
+    _host = const {};
+    _lastProbe = _display = _delay = _target = null;
+    direct = isDirect;
+    transport = path;
+  }
+
+  void ingest(Map<String, dynamic> event, int display, {int? atMs}) {
+    final now = atMs ?? _clock.elapsedMilliseconds;
+    Map<String, dynamic> decode(String field) {
+      final text = event[field];
+      if (text is! String || text.isEmpty) return const {};
+      try {
+        final obj = jsonDecode(text);
+        if (obj is Map<String, dynamic>) return obj;
+      } on FormatException {
+        return const {};
+      }
+      return const {};
+    }
+
+    int? number(dynamic value) {
+      final n = int.tryParse('$value');
+      return n != null && n >= 0 ? n : null;
+    }
+
+    double? percent(dynamic value) {
+      final ppm = number(value);
+      return ppm != null && ppm <= 1000000 ? ppm / 10000 : null;
+    }
+
+    final multi = display == kAllDisplayValue;
+    int? forDisplay(dynamic map, {bool sumMulti = false}) {
+      if (map is! Map) return null;
+      if (!multi) return number(map['$display']);
+      final counts = map.values.map(number).whereType<int>();
+      if (counts.isEmpty) return null;
+      return sumMulti ? counts.reduce((a, b) => a + b) : counts.reduce(max);
+    }
+
+    final delay = number(event['delay']);
+    if (delay != null) {
+      _host = decode('burger_host');
+      _delay = delay > 0 ? delay : null;
+      _target = number(event['target_bitrate']);
+      _lastProbe = now;
+    }
+    final speed = event['speed'];
+    if (speed is! String || speed.isEmpty) return;
+    if (_display != display) {
+      _display = display;
+      points.clear();
+    }
+    final local = decode('burger_local');
+    final recent = _lastProbe != null && now - _lastProbe! <= 2500;
+    final host = recent ? _host : const <String, dynamic>{};
+    final kb = double.tryParse(speed.replaceFirst(RegExp(r'kB/s$'), ''));
+    final cap = number(host['cap']);
+    points.add(BurgerSample(now, [
+      forDisplay(decode('fps'))?.toDouble(),
+      recent ? _delay?.toDouble() : null,
+      percent(local['loss']),
+      percent(host['retrans']),
+      kb != null && kb.isFinite && kb >= 0 ? kb * 8192 / 1000000 : null,
+    ],
+      selected: number(local['selected']),
+      requested: number(local['requested']),
+      cap: cap == 0 ? null : cap,
+      sent: forDisplay(host['sent']),
+      capture: forDisplay(host['capture']),
+      recv: forDisplay(local['recv']),
+      drop: forDisplay(local['drop'], sumMulti: true),
+      tcpRtt: number(host['rtt']),
+      renderMode: forDisplay(local['render']),
+      hz: multi ? null : forDisplay(host['hz']),
+      queue: forDisplay(local['queue'], sumMulti: true),
+      target: recent ? _target : null,
+      allDisplays: multi,
+    ));
+    points.removeWhere((p) => now - p.timeMs > 60000);
+    if (points.length > 125) points.removeRange(0, points.length - 125);
+  }
+}
+
+class QualityMonitorData {""", "history")
+    patch(model, "  final _data = QualityMonitorData();",
+          """  final burgerHistory = BurgerHistory();
+  var _data = QualityMonitorData();
+
+  void burgerReset(bool direct, String transport) {
+    burgerHistory.reset(direct, transport);
+    _data = QualityMonitorData();
+    if (_show) notifyListeners();
+  }""", "history_per_session")
+    patch(model, "      } else if (name == 'connection_ready') {",
+          """      } else if (name == 'connection_ready') {
+        parent.target?.qualityMonitorModel.burgerReset(
+            evt['direct'] == 'true', evt['stream_type'] ?? '');""", "reset_on_reconnect")
+    patch(model, """      if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
+        _data.chroma = evt['chroma'];
+      }
+      notifyListeners();""",
+          """      if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
+        _data.chroma = evt['chroma'];
+      }
+      burgerHistory.ingest(evt, parent.target?.ffiModel.pi.currentDisplay ?? 0);
+      if (_show && (evt['speed'] ?? '').isNotEmpty) notifyListeners();""", "merge_samples")
+    patch(overlay, "import 'package:provider/provider.dart';\n", "", "provider_import")
+    patch(overlay, "import 'package:auto_size_text/auto_size_text.dart';\n", "", "imports")
+    patch(overlay, r"""class QualityMonitor extends StatelessWidget {
+  final QualityMonitorModel qualityMonitorModel;
+  QualityMonitor(this.qualityMonitorModel);
+
+  Widget _row(String info, String? value, {Color? rightColor}) {
+    return Row(
+      children: [
+        Expanded(
+            flex: 8,
+            child: AutoSizeText(info,
+                style: TextStyle(color: Color.fromARGB(255, 210, 210, 210)),
+                textAlign: TextAlign.right,
+                maxLines: 1)),
+        Spacer(flex: 1),
+        Expanded(
+            flex: 8,
+            child: AutoSizeText(value ?? '',
+                style: TextStyle(color: rightColor ?? Colors.white),
+                maxLines: 1)),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => ChangeNotifierProvider.value(
+      value: qualityMonitorModel,
+      child: Consumer<QualityMonitorModel>(
+          builder: (context, qualityMonitorModel, child) => qualityMonitorModel
+                  .show
+              ? Container(
+                  constraints: BoxConstraints(maxWidth: 200),
+                  padding: const EdgeInsets.all(8),
+                  color: MyTheme.canvasColor.withAlpha(150),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _row("Speed", qualityMonitorModel.data.speed ?? '-'),
+                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
+                      // let delay be 0 if fps is 0
+                      _row(
+                          "Delay",
+                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
+                          rightColor: Colors.green),
+                      _row("Target Bitrate",
+                          "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
+                      _row(
+                          "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
+                      _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
+                      if (qualityMonitorModel.webrtcTransport != null)
+                        _row("Transport",
+                            qualityMonitorModel.webrtcTransport!),
+                    ],
+                  ),
+                )
+              : const SizedBox.shrink()));
+}""", r"""class QualityMonitor extends StatelessWidget {
+  final QualityMonitorModel qualityMonitorModel;
+  const QualityMonitor(this.qualityMonitorModel, {super.key});
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: qualityMonitorModel,
+    builder: (context, _) {
+      final model = qualityMonitorModel;
+      if (!model.show) return const SizedBox.shrink();
+      final h = model.burgerHistory;
+      final d = model.data;
+      final bounds = MediaQuery.sizeOf(context);
+      final width = (bounds.width - 24).clamp(1.0, 326.0).toDouble();
+      final height = (bounds.height - 64).clamp(1.0, 304.0).toDouble();
+      final zh = localeName.toString().toLowerCase().startsWith('zh') ||
+          translate('Show quality monitor').contains('质量');
+      String label(String chinese, String english) => zh ? chinese : english;
+      final route = h.direct == null ? '' :
+          (h.direct! ? label('直连', 'Direct') : label('中继', 'Relay'));
+      final transport = model.webrtcTransport ?? h.transport;
+      final header = [route, transport].where((s) => s.isNotEmpty).join('  ');
+      final last = h.points.isEmpty ? null : h.points.last;
+      final render = last?.renderMode == 2 ? 'GPU' : last?.renderMode == 1 ? 'CPU' : null;
+      final format = [d.codecFormat, d.chroma, render]
+          .whereType<String>().where((v) => v.isNotEmpty && v != '-').join('  ');
+      return IgnorePointer(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: width, maxHeight: height),
+          child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.topRight,
+            child: RepaintBoundary(
+              child: CustomPaint(size: const Size(326, 304), painter: _BurgerChart(
+                List<BurgerSample>.of(h.points), header, format, zh,
+                h.direct == false, d.fps ?? '')),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
+class _BurgerChart extends CustomPainter {
+  final List<BurgerSample> samples;
+  final String route, format, displayFps;
+  final bool zh, relayed;
+  _BurgerChart(this.samples, this.route, this.format, this.zh, this.relayed, this.displayFps);
+
+  static const _colors = [
+    Color(0xff65dbff), Color(0xffffb172), Color(0xffff788b),
+    Color(0xffc4a2ff), Color(0xff50dfb5),
+  ];
+  static const _white = Color(0xfff6f7fb);
+  static const _light = Color(0xffcfd8e6);
+  static const _muted = Color(0xffafbacb);
+  static const _grid = Color(0xff343b48);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const x0 = 116.0, x1 = 311.0, dy = 38.0;
+    String t(String cn, String en) => zh ? cn : en;
+    void text(String s, double x, double y, double font, Color color,
+        {double align = 0, double maxWidth = 303, bool bold = false}) {
+      final p = TextPainter(
+        text: TextSpan(text: s, style: TextStyle(
+          fontSize: font, height: 1.1, color: color,
+          fontWeight: bold ? FontWeight.w600 : FontWeight.w400,
+          fontFamily: 'Segoe UI', fontFamilyFallback: const ['Microsoft YaHei UI', 'Roboto'])),
+        textDirection: TextDirection.ltr, maxLines: 1, ellipsis: '…',
+      )..layout(maxWidth: maxWidth);
+      p.paint(canvas, Offset(x - align * p.width, y - p.height / 2));
+      p.dispose();
+    }
+
+    final card = RRect.fromRectAndRadius(
+        Offset.zero & size, const Radius.circular(10));
+    canvas.drawRRect(card, Paint()..color = const Color(0xed10141d));
+    canvas.drawRRect(card.deflate(.5), Paint()..color = const Color(0x405d6b81)
+        ..style = PaintingStyle.stroke);
+    final ruler = Paint()..color = _grid..strokeWidth = .7;
+    final last = samples.isEmpty ? null : samples.last;
+    text(route, 13, 16, 12, _white, bold: true, maxWidth: 146);
+    text(format, 313, 16, 11.5, _muted, align: 1, maxWidth: 152);
+    canvas.drawLine(const Offset(12, 30), const Offset(314, 30), ruler);
+    final labels = [
+      last?.allDisplays == true ? t('解码峰值', 'Max FPS') : t('解码帧率', 'Decode'),
+      t('往返延迟', 'Delay'),
+      relayed ? t('中继探测丢包', 'Relay loss') : t('探测丢包', 'Ping loss'),
+      relayed ? t('主机到中继重传', 'Host retry') : t('TCP 重传', 'TCP retry'),
+      t('接收速度', 'Receive'),
+    ];
+    final units = ['FPS', 'ms', '%', '%', 'Mbps'];
+    const floors = [60.0, 25.0, 5.0, 1.0, 5.0];
+    for (int row = 0; row < 5; row++) {
+      final color = _colors[row];
+      final top = 38.0 + row * dy;
+      final bottom = top + 28;
+      double peak = floors[row];
+      for (final point in samples) {
+        final n = point.values[row];
+        if (n != null && n > peak) peak = n;
+      }
+      final scale = row == 0
+          ? (peak <= 60 ? 60.0 : peak <= 120 ? 120.0 : peak <= 144 ? 144.0 : peak.ceilToDouble())
+          : const [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0]
+              .firstWhere((n) => n >= peak, orElse: () => peak.ceilToDouble());
+      final value = last?.values[row];
+      final decimals = row < 2 ? 0 : row == 3 ? 2 : 1;
+      final formatted = value == null ? '—' : value.toStringAsFixed(decimals);
+      text(labels[row], 13, top + 5, 10.5, _muted, maxWidth: 78);
+      text('$formatted ${units[row]}', 13, bottom - 5, 13.5,
+          value == null ? _muted : color, bold: true, maxWidth: 80);
+      text(scale.toInt().toString(), x0 - 6, top + 3, 9.5, _muted, align: 1, maxWidth: 23);
+      text('0', x0 - 6, bottom - 3, 9.5, _muted, align: 1);
+      canvas.drawLine(Offset(x0, top), Offset(x1, top), ruler);
+      canvas.drawLine(Offset(x0, bottom), Offset(x1, bottom), ruler);
+      for (var k = 0; k <= 4; k++) {
+        final x = x0 + (x1 - x0) * k / 4;
+        canvas.drawLine(Offset(x, top), Offset(x, bottom), ruler);
+        if (row == 4) {
+          text(k == 4 ? t('现在', 'Now') : '−${60 - k * 15}s',
+              x, bottom + 13, 10, _muted, align: k == 4 ? .8 : .5);
+        }
+      }
+
+      final line = Paint()..color = color..strokeWidth = 1.6
+        ..strokeJoin = StrokeJoin.round..strokeCap = StrokeCap.round
+        ..style = PaintingStyle.stroke;
+      final path = Path();
+      Offset? end;
+      int? previous;
+      bool any = false;
+      for (final p in samples) {
+        final v = p.values[row];
+        if (v == null) {
+          previous = null;
+          end = null;
+          continue;
+        }
+        any = true;
+        final x = x1 - (last!.timeMs - p.timeMs) * (x1 - x0) / 60000;
+        final y = bottom - v / scale * (bottom - top);
+        end = Offset(x, y);
+        if (previous == null || p.timeMs - previous > 2100) {
+          path.moveTo(x, y);
+          canvas.drawCircle(end, 1.1, Paint()..color = color);
+        } else {
+          path.lineTo(x, y);
+        }
+        previous = p.timeMs;
+      }
+      canvas.drawPath(path, line);
+      if (end != null) canvas.drawCircle(end, 2.5, Paint()..color = color);
+      if (!any) {
+        final hint = row == 2 ? t('ICMP 无响应', 'ICMP unavailable') :
+            row == 3 ? t('暂无发送端数据', 'No sender data') : '—';
+        text(hint, (x0 + x1) / 2, top + 14, 10, _muted, align: .5);
+      }
+    }
+    canvas.drawLine(const Offset(12, 239), const Offset(314, 239), ruler);
+    String numOrDash(int? n) => n?.toString() ?? '—';
+    const cols = [13.0, 88.0, 163.0, 240.0];
+    final rates = [last?.selected, last?.requested, last?.cap, last?.sent];
+    final titles = zh ? ['设置', '请求', '上限', '发送'] : ['Set', 'Ask', 'QoS', 'Sent'];
+    for (int i = 0; i < 4; i++) {
+      text('${titles[i]} ${numOrDash(rates[i])}', cols[i], 252, 11.2, _white, maxWidth: 72);
+    }
+    final rttText = last?.tcpRtt == null ? '—' : '${last!.tcpRtt}ms';
+    final pipe = [
+      '${t("采集", "Capt")} ${numOrDash(last?.capture)}',
+      '${t("接收", "Recv")} ${numOrDash(last?.recv)}',
+      '${t("丢帧", "Drop")} ${numOrDash(last?.drop)}',
+      'TCP $rttText',
+    ];
+    for (int i = 0; i < 4; i++) {
+      text(pipe[i], cols[i], 271, 10.8, _light, maxWidth: i == 3 ? 74 : 72);
+    }
+    final rate = last?.target;
+    final target = rate == null || rate == 0 ? '—' : (rate / 1000).toStringAsFixed(1);
+    final panel = last?.allDisplays == true ? displayFps :
+        '${t("屏幕", "Panel")} ${numOrDash(last?.hz)} Hz';
+    text(panel, 13, 290, 10.8, _muted, maxWidth: 102);
+    text('${t("排队", "Queue")} ${numOrDash(last?.queue)}', 120, 290, 10.8, _muted, maxWidth: 64);
+    text('${t("目标", "Target")} $target Mbps', 313, 290, 10.8, _muted, align: 1, maxWidth: 132);
+  }
+
+  @override
+  bool shouldRepaint(_BurgerChart old) =>
+      old.samples.lastOrNull != samples.lastOrNull || old.route != route ||
+      old.format != format || old.zh != zh || old.relayed != relayed ||
+      old.displayFps != displayFps;
+}""", "quality_chart")
+# END BURGER STREAM MONITOR
+
+
+# BEGIN GPUI DESKTOP
+# Keep the native shell in its own Cargo workspace. The main engine, bridge
+# generator, Android and portable packer must continue to use Rust 1.75.
+def apply_gpui_desktop(version: str, update_base_url: str) -> None:
+    import base64
+
+    def generate(rel: str, content: str) -> None:
+        path = pathlib.Path(rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{{BURGER_SOURCE}}", encoding="utf-8")
+        replace_exact(path, "{{BURGER_SOURCE}}", content, "burger_" + path.name)
+
+    generate("burger-gpui/Cargo.toml", GPUI_MANIFEST.replace("@VERSION@", version))
+    generate("burger-gpui/build.rs", GPUI_BUILD)
+    generate("burger-gpui/src/main.rs", GPUI_DESKTOP)
+    lock = zlib.decompress(base64.b64decode(GPUI_CARGO_LOCK)).decode("utf-8")
+    generate("burger-gpui/Cargo.lock", lock.replace("@VERSION@", version))
+    generate(
+        "flutter/lib/burger_gpui.dart",
+        GPUI_HOST.replace("@UPDATE_BASE_URL@", update_base_url.rstrip("/")),
+    )
+    main = pathlib.Path("flutter/lib/main.dart")
+    replace_exact(
+        main,
+        "/// Basic window and launch properties.",
+        """import 'package:url_launcher/url_launcher.dart' as gpui_url;
+import 'common/hbbs/hbbs.dart' as gpui_hbbs;
+import 'common/widgets/keyboard_shortcuts/shortcut_constants.dart' as gpui_sc_const;
+import 'common/widgets/keyboard_shortcuts/shortcut_utils.dart' as gpui_sc_utils;
+import 'common/widgets/login.dart' as gpui_login;
+import 'common/widgets/peer_card.dart' as gpui_cards;
+import 'common/widgets/setting_widgets.dart' as gpui_defaults;
+import 'desktop/pages/desktop_setting_page.dart' as gpui_settings;
+import 'desktop/widgets/tabbar_widget.dart' as gpui_tab;
+import 'desktop/widgets/update_progress.dart' as gpui_update;
+import 'models/peer_model.dart' as gpui_peer;
+import 'models/peer_tab_model.dart' as gpui_tabs;
+import 'models/server_model.dart' as gpui_server;
+import 'models/shortcut_model.dart' as gpui_shortcuts;
+
+part 'burger_gpui.dart';
+
+/// Basic window and launch properties.""",
+        "gpui_main_window_host",
+    )
+    replace_exact(
+        main,
+        """      windowManager.show();
+      windowManager.focus();
+      // Move registration of active main window here to prevent from async visible check.""",
+        """      if (isWindows && await burgerDesktop.start()) {
+        await windowManager.hide();
+      } else {
+        windowManager.show();
+        windowManager.focus();
+      }
+      // Move registration of active main window here to prevent from async visible check.""",
+        "gpui_windows_start_and_fallback",
+    )
+    main_cpp = pathlib.Path("flutter/windows/runner/main.cpp")
+    replace_exact(
+        main_cpp,
+        """        // Not called with arguments, or just open the app shortcut on desktop.
+        // So we just show the main window instead.
+        ::ShowWindow(hwnd, SW_NORMAL);
+        ::SetForegroundWindow(hwnd);""",
+        """        // Not called with arguments, or just open the app shortcut/tray.
+        // Focus the native GPUI window directly to avoid flashing the hidden host HWND.
+        HWND gpui_hwnd = ::FindWindowW(L"Zed::Window", app_name.c_str());
+        if (gpui_hwnd != NULL) {
+          ::ShowWindow(gpui_hwnd, ::IsIconic(gpui_hwnd) ? SW_RESTORE : SW_SHOW);
+          ::SetForegroundWindow(gpui_hwnd);
+        } else {
+          ::ShowWindow(hwnd, SW_NORMAL);
+          ::SetForegroundWindow(hwnd);
+        }""",
+        "gpui_win_main_cpp_zero_flash_focus",
+    )
+    tabs = pathlib.Path("flutter/lib/desktop/widgets/tabbar_widget.dart")
+    replace_exact(
+        tabs,
+        """  void onWindowFocus() {
+    stateGlobal.isFocused.value = true;""",
+        """  void onWindowFocus() {
+    if (tabType == DesktopTabType.main && isWindows) {
+      burgerDesktop.onFocus();
+    }
+    stateGlobal.isFocused.value = true;""",
+        "gpui_reactivate_from_tray",
+    )
+    replace_exact(
+        tabs,
+        """    // hide window on close
+    if (isMainWindow) {""",
+        """    // Closing the auxiliary Flutter page must not terminate the GPUI home.
+    if (tabType == DesktopTabType.main && isWindows && burgerDesktop.closeAuxiliary()) {
+      return;
+    }
+    // hide window on close
+    if (isMainWindow) {""",
+        "gpui_auxiliary_close",
+    )
+    desktop_home = pathlib.Path("flutter/lib/desktop/pages/desktop_home_page.dart")
+    replace_exact(
+        desktop_home,
+        "import '../widgets/button.dart';",
+        "import '../widgets/button.dart';\nimport '../../main.dart' show burgerDesktop;",
+        "gpui_desktop_home_import_host",
+    )
+    replace_exact(
+        desktop_home,
+        """      if (call.method == kWindowMainWindowOnTop) {
+        windowOnTop(null);""",
+        """      if (call.method == kWindowMainWindowOnTop) {
+        if (isWindows && await burgerDesktop.showOrRestart()) {
+          await rustDeskWinManager.registerActiveWindow(kWindowMainId);
+        } else {
+          windowOnTop(null);
+        }""",
+        "gpui_desktop_home_window_on_top",
+    )
+    connection_page = pathlib.Path("flutter/lib/desktop/pages/connection_page.dart")
+    replace_exact(
+        connection_page,
+        "    bind.mainOnMainWindowClose();",
+        "    if (!burgerDesktop.active) { bind.mainOnMainWindowClose(); }",
+        "gpui_keep_portable_service_on_auxiliary_close",
+    )
+    replace_exact(
+        connection_page,
+        "import '../../common/formatter/id_formatter.dart';",
+        "import '../../common/formatter/id_formatter.dart';\nimport '../../main.dart' show burgerDesktop;",
+        "gpui_share_home_lifetime",
+    )
+    replace_exact(
+        connection_page,
+        "import 'dart:ui' show FontFeature;\n",
+        "",
+        "gpui_connection_material_font_feature",
+    )
+    replace_exact(
+        connection_page,
+        "import 'package:flutter_hbb/common/widgets/connection_page_title.dart';\n",
+        "",
+        "gpui_remove_unused_connection_title",
+    )
+
+    # Keep the session renderer, mobile views, and auxiliary dialogs on the
+    # same Codex-inspired neutral surfaces. Warm amber stays on the app icon.
+    import re
+    palette = {
+        "FAF8F5": "FFFFFF", "F2EDE6": "F7F7F7", "EFEAE2": "F4F4F4",
+        "EDE6DC": "EEEEEE", "EBE4DB": "EAEAEA", "EAE2D8": "EAEAEA",
+        "E5DED4": "E8E8E8", "E2DAD0": "DEDEDE", "DDD4C8": "DADADA",
+        "D3C9BC": "CECECE", "D0C6B9": "C7C7C7", "1C1A22": "202020",
+        "DF6322": "272727", "FF8A4C": "878787", "FF804A": "3B3B3B",
+        "FF9256": "BDBDBD", "FF9A62": "E4E4E4", "FF843D": "8B8B8B",
+        "FFF4EC": "F0F0F0", "281E18": "303030", "1E1108": "101010",
+        "101015": "171717", "121218": "191919", "14141B": "1B1B1B",
+        "16161D": "202020", "1B1B23": "242424", "23232E": "292929",
+        "242430": "303030", "252532": "303030", "282834": "333333",
+        "2B2B37": "353535", "2C2C38": "373737", "2E2E3B": "383838",
+        "2F2F3D": "3A3A3A", "343442": "414141", "444456": "494949",
+        "525165": "626262", "666373": "666666", "6B6878": "696969",
+        "736F80": "686868", "777382": "737373", "7D798A": "777777",
+        "8B8A9C": "9E9E9E", "8F8E9F": "ABABAB", "F5F4FB": "F4F4F4",
+    }
+    for rel in (
+        "common.dart", "consts.dart", "desktop/pages/desktop_home_page.dart",
+        "desktop/pages/connection_page.dart", "desktop/pages/desktop_setting_page.dart",
+        "desktop/widgets/tabbar_widget.dart", "desktop/widgets/remote_toolbar.dart",
+        "mobile/pages/home_page.dart", "mobile/pages/connection_page.dart",
+        "mobile/pages/server_page.dart", "mobile/pages/settings_page.dart",
+        "common/widgets/peer_card.dart", "common/widgets/peer_tab_page.dart",
+        "common/widgets/setting_widgets.dart", "desktop/widgets/titlebar_widget.dart",
+        "desktop/pages/remote_tab_page.dart", "desktop/pages/server_page.dart",
+        "common/widgets/toolbar.dart",
+    ):
+        path = pathlib.Path("flutter/lib") / rel
+        original = path.read_text(encoding="utf-8")
+        adjusted = re.sub(
+            r"Color\(0x([0-9A-F]{2})([0-9A-F]{6})\)",
+            lambda m: "Color(0x" + m[1] + palette.get(m[2], m[2]) + ")",
+            original,
+        )
+        if adjusted != original:
+            replace_exact(path, original, adjusted, "gpui_companion_palette_" + rel)
+
+
+GPUI_MANIFEST = r'''[package]
+name = "burger-gpui"
+version = "@VERSION@"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+gpui-component = "=0.5.1"
+gpui-component-assets = "=0.5.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-channel = "=2.5.0"
+
+[profile.release]
+opt-level = 2
+strip = "debuginfo"
+'''
+
+
+GPUI_BUILD = r'''use std::{env, fs, path::PathBuf, process::Command};
+
+fn main() {
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let rc = dir.join("burger.rc");
+    let res = dir.join("burger.res");
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.5.11".into());
+    let mut parts = ver.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
+    let major = parts.next().unwrap_or(1);
+    let minor = parts.next().unwrap_or(5);
+    let patch = parts.next().unwrap_or(0);
+    let rc_body = format!(
+        r#"1 ICON "../res/icon.ico"
+
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Burger Remote\0"
+            VALUE "FileDescription", "Burger Remote\0"
+            VALUE "FileVersion", "{ver}\0"
+            VALUE "InternalName", "burger-gpui\0"
+            VALUE "OriginalFilename", "burger-gpui.exe\0"
+            VALUE "ProductName", "Burger Remote\0"
+            VALUE "ProductVersion", "{ver}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"#
+    );
+    fs::write(&rc, rc_body).unwrap();
+    let status = Command::new("rc.exe")
+        .args(["/nologo", "/fo"])
+        .arg(&res)
+        .arg(&rc)
+        .status()
+        .expect("Windows x64 SDK is required");
+    assert!(status.success());
+    println!("cargo:rustc-link-arg={}", res.display());
+    println!("cargo:rerun-if-changed=../res/icon.ico");
+}
+'''
+
+
+GPUI_DESKTOP = r'''#![windows_subsystem = "windows"]
+
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Root, Theme, ThemeMode, TitleBar,
+    input::{Input, InputEvent, InputState},
+    tooltip::Tooltip,
+};
+use gpui_component_assets::Assets as ComponentAssets;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    io::{self, BufRead, Write},
+    sync::Arc,
+    time::Duration,
+};
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+compile_error!("Burger Remote desktop requires Windows x64");
+
+// ---------------------------------------------------------------------------
+// Crisp Lucide-style custom SVG icons merged with gpui-component-assets so we
+// never rely on mismatched Segoe MDL2 font glyphs.
+// ---------------------------------------------------------------------------
+struct BurgerAssets;
+
+fn custom_svg(path: &str) -> Option<&'static [u8]> {
+    match path {
+        "burger/monitor.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>"##),
+        "burger/laptop.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>"##),
+        "burger/smartphone.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>"##),
+        "burger/video.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>"##),
+        "burger/network.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>"##),
+        "burger/wifi.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/></svg>"##),
+        "burger/refresh.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"##),
+        "burger/star-filled.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>"##),
+        "burger/shield.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>"##),
+        "burger/lock.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>"##),
+        "burger/key.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/></svg>"##),
+        "burger/keyboard.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></svg>"##),
+        "burger/server.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>"##),
+        "burger/sliders.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>"##),
+        "burger/download.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>"##),
+        "burger/log-out.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>"##),
+        _ => None,
+    }
+}
+
+impl AssetSource for BurgerAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = custom_svg(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        ComponentAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        ComponentAssets.list(path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPC Protocol Types
+// ---------------------------------------------------------------------------
+fn send(msg: Value) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{msg}").and_then(|_| out.flush());
+}
+
+#[derive(Default, Clone, Deserialize)]
+#[serde(default)]
+struct Peer {
+    id: String,
+    // Backward-compatible with legacy mock payloads that send `name`.
+    name: String,
+    alias: String,
+    hostname: String,
+    username: String,
+    platform: String,
+    favorite: bool,
+    recent: bool,
+    lan: bool,
+    book: bool,
+    group: bool,
+    online: bool,
+}
+
+impl Peer {
+    fn effective_alias(&self) -> &str {
+        if !self.alias.is_empty() {
+            &self.alias
+        } else if self.hostname.is_empty() && !self.name.is_empty() {
+            &self.name
+        } else {
+            ""
+        }
+    }
+
+    fn display_title(&self) -> String {
+        if !self.alias.is_empty() {
+            self.alias.clone()
+        } else if !self.hostname.is_empty() {
+            self.hostname.clone()
+        } else if !self.name.is_empty() {
+            self.name.clone()
+        } else {
+            fmt_id(&self.id)
+        }
+    }
+
+    fn subtitle(&self) -> String {
+        let mut parts = Vec::new();
+        let has_label =
+            !self.alias.is_empty() || !self.hostname.is_empty() || !self.name.is_empty();
+        if has_label {
+            parts.push(fmt_id(&self.id));
+        }
+        if !self.alias.is_empty() && !self.hostname.is_empty() && self.hostname != self.alias {
+            parts.push(self.hostname.clone());
+        }
+        if !self.platform.is_empty() {
+            parts.push(self.platform.clone());
+        }
+        parts.join("   ")
+    }
+}
+
+#[derive(Default, Clone, Deserialize)]
+#[serde(default)]
+struct Preference {
+    key: String,
+    label: String,
+    enabled: bool,
+    locked: bool,
+}
+
+#[derive(Default, Clone, Deserialize)]
+#[serde(default)]
+struct BookInfo {
+    id: String,
+    name: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct State {
+    id: String,
+    status: String,
+    password: bool,
+    preset: bool,
+    permanent_password_set: bool,
+    incoming: bool,
+    outgoing: bool,
+    settings: bool,
+    install: bool,
+    installed: bool,
+    version: String,
+    build_date: String,
+    fingerprint: String,
+    license: String,
+    update: String,
+    theme: String,
+    dark: bool,
+    modes: Vec<String>,
+    tabs: Vec<bool>,
+    peers: Vec<Peer>,
+    loaded: bool,
+    fixed: Vec<String>,
+
+    // Account & address books
+    account_disabled: bool,
+    account: bool,
+    user_name: String,
+    user_display: String,
+    book_name: String,
+    book_id: String,
+    books: Vec<BookInfo>,
+    book_busy: bool,
+    group_busy: bool,
+    book_error: Value,
+    group_error: Value,
+
+    // Display & streaming
+    fps: String,
+    quality: String,
+    bitrate: i32,
+    codec: String,
+    codecs: Vec<String>,
+    view: String,
+    scroll: String,
+    keyboard: String,
+    defaults: Vec<Preference>,
+
+    // General & shortcuts
+    general: Vec<Preference>,
+    shortcuts_enabled: bool,
+    shortcuts_passthrough: bool,
+    fullscreen_shortcut: String,
+
+    // Security
+    security_locked: bool,
+    security_pin: bool,
+    access_mode: String,
+    approve_mode: String,
+    verification: String,
+    otp_length: String,
+    otp_numeric: bool,
+    direct_ip: bool,
+    direct_port: String,
+    deny_lan: bool,
+    keep_awake_in: bool,
+    permissions: Vec<Preference>,
+
+    // Network
+    server_id: String,
+    server_relay: String,
+    server_api: String,
+    server_key: String,
+    use_websocket: bool,
+    disable_udp: bool,
+    proxy_host: String,
+    proxy_user: String,
+}
+
+impl State {
+    fn has_book_error(&self) -> bool {
+        match &self.book_error {
+            Value::Bool(b) => *b,
+            Value::String(s) => !s.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn has_group_error(&self) -> bool {
+        match &self.group_error {
+            Value::Bool(b) => *b,
+            Value::String(s) => !s.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn is_fixed(&self, key: &str) -> bool {
+        self.fixed.iter().any(|k| k == key)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Connect,
+    Favorites,
+    Lan,
+    Book,
+    Group,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Display,
+    Security,
+    Network,
+    Account,
+    About,
+}
+
+// ---------------------------------------------------------------------------
+// Codex Desktop Palette (Restrained neutral surfaces + proper elevation)
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy)]
+struct Palette {
+    canvas: u32,
+    rail: u32,
+    surface: u32,
+    well: u32,
+    hover: u32,
+    active: u32,
+    ink: u32,
+    ink_soft: u32,
+    muted: u32,
+    hairline: u32,
+    border: u32,
+    border_focus: u32,
+    good: u32,
+    warn: u32,
+    warn_bg: u32,
+    danger: u32,
+    danger_bg: u32,
+    danger_solid: u32,
+    inverse: u32,
+}
+
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            canvas: 0x1e1e1e,
+            rail: 0x171717,
+            surface: 0x262626,
+            well: 0x151515,
+            hover: 0x282828,
+            active: 0x313131,
+            ink: 0xf3f3f3,
+            ink_soft: 0xc8c8c8,
+            muted: 0x8e8e8e,
+            hairline: 0x2a2a2a,
+            border: 0x363636,
+            border_focus: 0x626262,
+            good: 0x34d399,
+            warn: 0xfbbf24,
+            warn_bg: 0x332813,
+            danger: 0xf87171,
+            danger_bg: 0x361c1c,
+            danger_solid: 0xb91c1c,
+            inverse: 0x171717,
+        }
+    } else {
+        Palette {
+            canvas: 0xffffff,
+            rail: 0xf9f9f9,
+            surface: 0xffffff,
+            well: 0xf2f2f2,
+            hover: 0xf4f4f4,
+            active: 0xeaeaea,
+            ink: 0x171717,
+            ink_soft: 0x454545,
+            muted: 0x737373,
+            hairline: 0xededed,
+            border: 0xdfdfdf,
+            border_focus: 0xa3a3a3,
+            good: 0x10a37f,
+            warn: 0xb45309,
+            warn_bg: 0xfef3c7,
+            danger: 0xb91c1c,
+            danger_bg: 0xfee2e2,
+            danger_solid: 0xb91c1c,
+            inverse: 0xffffff,
+        }
+    }
+}
+
+const FONT_UI: &str = "Microsoft YaHei UI";
+const FONT_MONO: &str = "Consolas";
+
+// ---------------------------------------------------------------------------
+// Layout & Formatting Helpers
+// ---------------------------------------------------------------------------
+fn row() -> Div {
+    div().flex().flex_row().items_center()
+}
+fn col() -> Div {
+    div().flex().flex_col()
+}
+fn fill() -> Div {
+    div().flex_1().min_w_0()
+}
+fn icon(name: &'static str, s: f32, color: u32) -> AnyElement {
+    let path = if name.starts_with("burger/") {
+        format!("{name}.svg")
+    } else {
+        format!("icons/{name}.svg")
+    };
+    svg()
+        .path(path)
+        .size(px(s))
+        .flex_none()
+        .text_color(rgb(color))
+        .into_any_element()
+}
+fn label(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
+    div()
+        .text_size(px(size))
+        .text_color(rgb(color))
+        .whitespace_nowrap()
+        .child(text.into())
+}
+fn mono(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
+    div()
+        .font_family(FONT_MONO)
+        .text_size(px(size))
+        .text_color(rgb(color))
+        .whitespace_nowrap()
+        .child(text.into())
+}
+fn fmt_id(id: &str) -> String {
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return id.into();
+    }
+    id.chars()
+        .enumerate()
+        .fold(String::new(), |mut s, (i, ch)| {
+            if i > 0 && (id.len() - i) % 3 == 0 {
+                s.push(' ');
+            }
+            s.push(ch);
+            s
+        })
+}
+fn clean_id(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+fn valid_target(text: &str, local: &str) -> Result<String, &'static str> {
+    let id = clean_id(text);
+    if id.is_empty() {
+        return Err("请输入远程设备 ID");
+    }
+    if id.len() > 256 || id.chars().any(char::is_control) {
+        return Err("设备 ID 格式有误");
+    }
+    if !local.is_empty() && id.trim_end_matches("/r").trim_end_matches("\\r") == clean_id(local) {
+        return Err("不能连接本机");
+    }
+    Ok(id)
+}
+fn mode_info(mode: &str) -> (&'static str, &'static str) {
+    match mode {
+        "file" => ("folder", "文件传输"),
+        "terminal" => ("square-terminal", "终端"),
+        "camera" => ("burger/video", "摄像头"),
+        "tcp" => ("burger/network", "TCP 隧道"),
+        _ => ("burger/monitor", "远程桌面"),
+    }
+}
+fn device_icon(platform: &str) -> &'static str {
+    match platform.to_lowercase().as_str() {
+        "android" | "ios" => "burger/smartphone",
+        "macos" | "mac os" | "darwin" => "burger/laptop",
+        _ => "burger/monitor",
+    }
+}
+fn codec_label(codec: &str) -> &'static str {
+    match codec {
+        "vp8" => "VP8",
+        "vp9" => "VP9",
+        "av1" => "AV1",
+        "h264" => "H.264",
+        "h265" => "H.265",
+        _ => "自动",
+    }
+}
+
+fn match_peers<'a>(peers: &'a [Peer], query: &str) -> Vec<&'a Peer> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let q_id = clean_id(&q);
+    let mut hits: Vec<&Peer> = peers
+        .iter()
+        .filter(|p| {
+            p.alias.to_lowercase().contains(&q)
+                || p.hostname.to_lowercase().contains(&q)
+                || p.name.to_lowercase().contains(&q)
+                || p.id.to_lowercase().contains(&q_id)
+                || p.platform.to_lowercase().contains(&q)
+        })
+        .collect();
+    hits.sort_by_key(|p| {
+        let exact = p.id == q_id;
+        (!exact, !p.favorite, !p.online)
+    });
+    hits.truncate(5);
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Desktop App View
+// ---------------------------------------------------------------------------
+struct Desktop {
+    state: State,
+    page: Page,
+    settings_tab: SettingsTab,
+    mode: String,
+    approval: bool,
+    menu: bool,
+    book_menu: bool,
+
+    // Inputs
+    target: Entity<InputState>,
+    filter: Entity<InputState>,
+    alias: Entity<InputState>,
+    pin_input: Entity<InputState>,
+    perm_pw1: Entity<InputState>,
+    perm_pw2: Entity<InputState>,
+    direct_port: Entity<InputState>,
+    srv_id: Entity<InputState>,
+    srv_relay: Entity<InputState>,
+    srv_api: Entity<InputState>,
+    srv_key: Entity<InputState>,
+    proxy_host: Entity<InputState>,
+    proxy_user: Entity<InputState>,
+    proxy_pass: Entity<InputState>,
+    login_user: Entity<InputState>,
+    login_pass: Entity<InputState>,
+
+    // UI transient state
+    edit: Option<String>,
+    confirm_delete: bool,
+    confirm_logout: bool,
+    perm_pw_open: bool,
+    perms_open: bool,
+    defaults_open: bool,
+    autocomplete_open: bool,
+    update_dismissed: String,
+    network_synced: bool,
+    port_synced: bool,
+
+    // Non-blocking per-operation pending tracking
+    req_seq: u64,
+    pending_ops: HashSet<String>,
+
+    secret: String,
+    message: String,
+    error: bool,
+    stamp: u64,
+    reveal: u64,
+    logo: Arc<Image>,
+    search: bool,
+    rail: bool,
+    system_dark: bool,
+}
+
+impl Desktop {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let make_input = |hint: &'static str,
+                          max: usize,
+                          masked: bool,
+                          window: &mut Window,
+                          cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let st = InputState::new(window, cx)
+                    .placeholder(hint)
+                    .validate(move |s, _| s.chars().count() <= max);
+                if masked { st.masked(true) } else { st }
+            })
+        };
+
+        let target = make_input("输入远程设备 ID、名称或 IP 地址", 256, false, window, cx);
+        let filter = make_input("搜索名称或 ID", 128, false, window, cx);
+        let alias = make_input("输入设备备注", 64, false, window, cx);
+        let pin_input = make_input("输入解锁 PIN 码", 64, true, window, cx);
+        let perm_pw1 = make_input("新固定密码（至少 8 位含大小写与数字）", 128, true, window, cx);
+        let perm_pw2 = make_input("再次输入确认密码", 128, true, window, cx);
+        let direct_port = make_input("21118", 5, false, window, cx);
+        let srv_id = make_input("留空使用内置默认服务器", 256, false, window, cx);
+        let srv_relay = make_input("留空自动匹配中继服务器", 256, false, window, cx);
+        let srv_api = make_input("可选：http(s)://...", 256, false, window, cx);
+        let srv_key = make_input("留空使用内置公钥", 256, false, window, cx);
+        let proxy_host = make_input("例如 socks5://127.0.0.1:1080", 256, false, window, cx);
+        let proxy_user = make_input("可选用户名", 128, false, window, cx);
+        let proxy_pass = make_input("可选密码", 128, true, window, cx);
+        let login_user = make_input("用户名 / 邮箱", 128, false, window, cx);
+        let login_pass = make_input("密码", 128, true, window, cx);
+
+        cx.subscribe_in(&target, window, |this, field, event, _, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                this.autocomplete_open = false;
+                this.connect_with(field.read(cx).value().to_string(), None, None, None, cx);
+            }
+            InputEvent::Change => {
+                this.message.clear();
+                this.autocomplete_open = !field.read(cx).value().trim().is_empty();
+                cx.notify();
+            }
+            InputEvent::Focus => {
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                this.autocomplete_open = false;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe_in(&filter, window, |_, _, _: &InputEvent, _, cx| cx.notify())
+            .detach();
+        cx.subscribe_in(&alias, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.save_alias(cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&login_pass, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_login(cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&pin_input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_unlock(cx);
+            }
+        })
+        .detach();
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.hide_password();
+                this.confirm_delete = false;
+                this.confirm_logout = false;
+                this.menu = false;
+                this.book_menu = false;
+                this.autocomplete_open = false;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let initial_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        cx.observe_window_appearance(window, |this, window, cx| {
+            let dark = matches!(
+                window.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            );
+            this.system_dark = dark;
+            if this.state.theme == "system" || this.state.theme.is_empty() {
+                this.apply_theme(dark, window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let (tx, rx) = async_channel::bounded::<Value>(32);
+        std::thread::spawn(move || {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                if let Ok(msg) = serde_json::from_str::<Value>(&line) {
+                    if tx.send_blocking(msg).is_err() {
+                        return;
+                    }
+                }
+            }
+            std::process::exit(0);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.receive(msg, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.on_next_frame(window, move |this, window, cx| {
+            this.apply_theme(initial_dark, window, cx);
+            this.target.update(cx, |input, cx| input.focus(window, cx));
+            send(json!({"op":"ready"}));
+        });
+
+        Self {
+            state: State::default(),
+            page: Page::Connect,
+            settings_tab: SettingsTab::General,
+            mode: "desktop".into(),
+            approval: false,
+            menu: false,
+            book_menu: false,
+            target,
+            filter,
+            alias,
+            pin_input,
+            perm_pw1,
+            perm_pw2,
+            direct_port,
+            srv_id,
+            srv_relay,
+            srv_api,
+            srv_key,
+            proxy_host,
+            proxy_user,
+            proxy_pass,
+            login_user,
+            login_pass,
+            edit: None,
+            confirm_delete: false,
+            confirm_logout: false,
+            perm_pw_open: false,
+            perms_open: false,
+            defaults_open: false,
+            autocomplete_open: false,
+            update_dismissed: String::new(),
+            network_synced: false,
+            port_synced: false,
+            req_seq: 0,
+            pending_ops: HashSet::new(),
+            secret: String::new(),
+            message: String::new(),
+            error: false,
+            stamp: 0,
+            reveal: 0,
+            search: false,
+            rail: true,
+            system_dark: initial_dark,
+            logo: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../res/64x64.png").to_vec(),
+            )),
+        }
+    }
+
+    fn effective_dark(&self) -> bool {
+        match self.state.theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            "system" => {
+                if self.state.version.is_empty() {
+                    self.system_dark
+                } else {
+                    self.state.dark || self.system_dark
+                }
+            }
+            _ => self.state.dark,
+        }
+    }
+
+    fn p(&self) -> Palette {
+        palette(self.effective_dark())
+    }
+
+    fn apply_theme(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let pal = palette(dark);
+        Theme::change(
+            if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            Some(window),
+            cx,
+        );
+        let theme = Theme::global_mut(cx);
+        theme.font_family = FONT_UI.into();
+        theme.background = rgb(pal.canvas).into();
+        theme.foreground = rgb(pal.ink).into();
+        theme.muted_foreground = rgb(pal.muted).into();
+        theme.border = rgb(pal.border).into();
+        theme.input = rgb(pal.border).into();
+        theme.secondary = rgb(pal.well).into();
+        theme.ring = rgb(pal.border_focus).into();
+    }
+
+    fn hide_password(&mut self) {
+        self.reveal += 1;
+        self.secret.clear();
+    }
+
+    fn sync_network_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = &self.state;
+        let id = s.server_id.clone();
+        let relay = s.server_relay.clone();
+        let api = s.server_api.clone();
+        let key = s.server_key.clone();
+        let ph = s.proxy_host.clone();
+        let pu = s.proxy_user.clone();
+        self.srv_id.update(cx, |i, cx| i.set_value(id, window, cx));
+        self.srv_relay
+            .update(cx, |i, cx| i.set_value(relay, window, cx));
+        self.srv_api
+            .update(cx, |i, cx| i.set_value(api, window, cx));
+        self.srv_key
+            .update(cx, |i, cx| i.set_value(key, window, cx));
+        self.proxy_host
+            .update(cx, |i, cx| i.set_value(ph, window, cx));
+        self.proxy_user
+            .update(cx, |i, cx| i.set_value(pu, window, cx));
+        self.network_synced = true;
+    }
+
+    fn sync_port_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let port = self.state.direct_port.clone();
+        self.direct_port
+            .update(cx, |i, cx| i.set_value(port, window, cx));
+        self.port_synced = true;
+    }
+
+    fn receive(&mut self, msg: Value, window: &mut Window, cx: &mut Context<Self>) {
+        match msg["event"].as_str().unwrap_or("") {
+            "state" => {
+                let Ok(next) = serde_json::from_value::<State>(msg["data"].clone()) else {
+                    return;
+                };
+                let prev_dark = self.effective_dark();
+                let first_load = self.state.version.is_empty();
+                if !next.password || msg["changed"] == true {
+                    self.hide_password();
+                }
+                if (!next.settings && self.page == Page::Settings)
+                    || (self.page == Page::Book
+                        && (!next.account || next.tabs.get(3) != Some(&true)))
+                    || (self.page == Page::Group
+                        && (!next.account || next.tabs.get(4) != Some(&true)))
+                {
+                    self.page = Page::Connect;
+                }
+                if !next.modes.is_empty() && !next.modes.contains(&self.mode) {
+                    self.mode = "desktop".into();
+                }
+                if next.update != self.update_dismissed && next.update.is_empty() {
+                    self.update_dismissed.clear();
+                }
+                self.state = next;
+                let now_dark = self.effective_dark();
+                if now_dark != prev_dark || first_load {
+                    self.apply_theme(now_dark, window, cx);
+                }
+                if !self.network_synced && !self.state.version.is_empty() {
+                    self.sync_network_inputs(window, cx);
+                }
+                if !self.port_synced && !self.state.version.is_empty() {
+                    self.sync_port_input(window, cx);
+                }
+            }
+            "reply" => {
+                let op = msg["op"].as_str().unwrap_or("").to_owned();
+                self.pending_ops.remove(&op);
+                let error = msg["error"] == true;
+                if !error {
+                    match op.as_str() {
+                        "rename" | "remove" => {
+                            self.edit = None;
+                            self.confirm_delete = false;
+                        }
+                        "logout" => {
+                            self.confirm_logout = false;
+                        }
+                        "setPermanentPassword" => {
+                            self.perm_pw_open = false;
+                            self.perm_pw1
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                            self.perm_pw2
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        "unlockSecurity" => {
+                            self.pin_input
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        "login" => {
+                            self.login_pass
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(text) = msg["text"].as_str() {
+                    if !text.is_empty() {
+                        self.notice(text, error, cx);
+                    }
+                }
+                if let Some(pw) = msg["password"].as_str() {
+                    if window.is_window_active() && msg["request"].as_u64() == Some(self.reveal) {
+                        self.secret = pw.to_string();
+                        let token = self.reveal;
+                        cx.spawn(async move |this, cx| {
+                            Timer::after(Duration::from_secs(15)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.reveal == token {
+                                    this.hide_password();
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            }
+            "focus" => window.activate_window(),
+            "quit" => cx.quit(),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn notice(&mut self, text: &str, error: bool, cx: &mut Context<Self>) {
+        self.stamp += 1;
+        self.message = text.to_owned();
+        self.error = error;
+        let stamp = self.stamp;
+        cx.spawn(async move |this, cx| {
+            Timer::after(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.stamp == stamp {
+                    this.message.clear();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn is_pending(&self, op: &str) -> bool {
+        self.pending_ops.contains(op)
+    }
+
+    fn command(&mut self, mut msg: Value, cx: &mut Context<Self>) {
+        let op = msg["op"].as_str().unwrap_or("").to_owned();
+        if op.is_empty() {
+            return;
+        }
+        // Only deduplicate identical in-flight operations; never lock out the whole UI.
+        if matches!(
+            op.as_str(),
+            "check" | "connect" | "login" | "saveNetwork" | "unlockSecurity" | "setPermanentPassword"
+        ) && self.pending_ops.contains(&op)
+        {
+            return;
+        }
+        self.req_seq += 1;
+        let req = self.req_seq;
+        if let Some(obj) = msg.as_object_mut() {
+            obj.insert("req".into(), json!(req));
+        }
+        self.pending_ops.insert(op.clone());
+        send(msg);
+
+        // Safety timeout so no pending indicator can ever get stuck indefinitely.
+        cx.spawn(async move |this, cx| {
+            Timer::after(Duration::from_secs(12)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.pending_ops.remove(&op) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn connect_with(
+        &mut self,
+        id: String,
+        mode_override: Option<&str>,
+        approval_override: Option<bool>,
+        source_override: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.version.is_empty() || self.state.incoming {
+            return;
+        }
+        let mode = mode_override.unwrap_or(&self.mode).to_owned();
+        let approval = approval_override.unwrap_or(self.approval);
+        let source = source_override.unwrap_or(match self.page {
+            Page::Book => "book",
+            Page::Group => "group",
+            _ => "local",
+        });
+        match valid_target(&id, &self.state.id) {
+            Ok(clean) => self.command(
+                json!({
+                    "op": "connect",
+                    "id": clean,
+                    "mode": mode,
+                    "approval": approval,
+                    "source": source,
+                }),
+                cx,
+            ),
+            Err(reason) => self.notice(reason, true, cx),
+        }
+    }
+
+    fn save_alias(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.edit.clone() {
+            self.command(
+                json!({"op":"rename","id":id,"value":self.alias.read(cx).value().trim()}),
+                cx,
+            );
+        }
+    }
+
+    fn submit_unlock(&mut self, cx: &mut Context<Self>) {
+        let pin = self.pin_input.read(cx).value().trim().to_string();
+        self.command(json!({"op":"unlockSecurity","pin":pin}), cx);
+    }
+
+    fn submit_permanent_password(&mut self, clear: bool, cx: &mut Context<Self>) {
+        if clear {
+            self.command(json!({"op":"setPermanentPassword","password":""}), cx);
+            return;
+        }
+        let p1 = self.perm_pw1.read(cx).value().trim().to_string();
+        let p2 = self.perm_pw2.read(cx).value().trim().to_string();
+        if p1.is_empty() {
+            self.notice("请输入新的固定密码", true, cx);
+            return;
+        }
+        if p1 != p2 {
+            self.notice("两次输入的密码不一致", true, cx);
+            return;
+        }
+        self.command(json!({"op":"setPermanentPassword","password":p1}), cx);
+    }
+
+    fn submit_network(&mut self, reset_default: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if reset_default {
+            self.srv_id.update(cx, |i, cx| i.set_value("", window, cx));
+            self.srv_relay
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            self.srv_api.update(cx, |i, cx| i.set_value("", window, cx));
+            self.srv_key.update(cx, |i, cx| i.set_value("", window, cx));
+            self.command(
+                json!({"op":"saveNetwork","id_server":"","relay_server":"","api_server":"","key":""}),
+                cx,
+            );
+            return;
+        }
+        self.command(
+            json!({
+                "op": "saveNetwork",
+                "id_server": self.srv_id.read(cx).value().trim(),
+                "relay_server": self.srv_relay.read(cx).value().trim(),
+                "api_server": self.srv_api.read(cx).value().trim(),
+                "key": self.srv_key.read(cx).value().trim(),
+            }),
+            cx,
+        );
+    }
+
+    fn submit_proxy(&mut self, cx: &mut Context<Self>) {
+        self.command(
+            json!({
+                "op": "saveProxy",
+                "host": self.proxy_host.read(cx).value().trim(),
+                "user": self.proxy_user.read(cx).value().trim(),
+                "pass": self.proxy_pass.read(cx).value().trim(),
+            }),
+            cx,
+        );
+    }
+
+    fn submit_login(&mut self, cx: &mut Context<Self>) {
+        let user = self.login_user.read(cx).value().trim().to_string();
+        let pass = self.login_pass.read(cx).value().to_string();
+        if user.is_empty() || pass.is_empty() {
+            self.notice("请输入用户名和密码", true, cx);
+            return;
+        }
+        self.command(json!({"op":"login","username":user,"password":pass}), cx);
+    }
+
+    fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.menu = false;
+        self.book_menu = false;
+        self.autocomplete_open = false;
+        if page != Page::Connect {
+            self.mode = "desktop".into();
+            self.approval = false;
+        }
+        self.edit = None;
+        self.confirm_delete = false;
+        self.confirm_logout = false;
+        self.search = false;
+        self.hide_password();
+        self.filter.update(cx, |s, cx| s.set_value("", window, cx));
+        if page == Page::Book {
+            self.command(json!({"op":"loadBook"}), cx);
+        } else if page == Page::Group {
+            self.command(json!({"op":"loadGroup"}), cx);
+        } else if page == Page::Lan {
+            self.command(json!({"op":"discover"}), cx);
+        } else if page == Page::Connect {
+            self.target.update(cx, |s, cx| s.focus(window, cx));
+        } else if page == Page::Settings {
+            self.sync_network_inputs(window, cx);
+            self.sync_port_input(window, cx);
+        }
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Base Controls (Convex = Click, Concave = Input, Flat = Read-only)
+    // -----------------------------------------------------------------------
+    fn btn(
+        &self,
+        id: impl Into<ElementId>,
+        hint: impl Into<SharedString>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let pal = self.p();
+        let hint = hint.into();
+        row()
+            .id(id)
+            .flex_none()
+            .h(px(30.))
+            .justify_center()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(pal.hover)))
+            .active(move |s| s.bg(rgb(pal.active)))
+            .when(!hint.is_empty(), |el| {
+                el.tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                action(this, window, cx);
+                cx.notify();
+            }))
+    }
+
+    fn primary_btn(
+        &self,
+        id: impl Into<ElementId>,
+        hint: impl Into<SharedString>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let pal = self.p();
+        self.btn(id, hint, action, cx)
+            .bg(rgb(pal.ink))
+            .text_color(rgb(pal.inverse))
+            .hover(move |s| s.bg(rgb(pal.ink_soft)))
+            .active(move |s| s.bg(rgb(pal.muted)))
+            .px(px(13.))
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+    }
+
+    fn secondary_btn(
+        &self,
+        id: impl Into<ElementId>,
+        hint: impl Into<SharedString>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let pal = self.p();
+        self.btn(id, hint, action, cx)
+            .bg(rgb(pal.surface))
+            .border_1()
+            .border_color(rgb(pal.border))
+            .text_color(rgb(pal.ink))
+            .hover(move |s| s.bg(rgb(pal.hover)))
+            .active(move |s| s.bg(rgb(pal.active)))
+            .px(px(11.))
+            .text_size(px(12.5))
+    }
+
+    fn toggle_switch(&self, enabled: bool, locked: bool) -> Div {
+        let pal = self.p();
+        let track = if enabled {
+            if locked { pal.muted } else { pal.ink }
+        } else {
+            pal.border
+        };
+        let knob = if enabled { pal.inverse } else { pal.surface };
+        row()
+            .w(px(34.))
+            .h(px(19.))
+            .px(px(3.))
+            .rounded_full()
+            .flex_none()
+            .bg(rgb(track))
+            .when(enabled, |el| el.justify_end())
+            .child(div().size(px(13.)).rounded_full().bg(rgb(knob)))
+    }
+
+    fn nav_item(
+        &self,
+        page: Page,
+        glyph: &'static str,
+        title: &'static str,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let pal = self.p();
+        let selected = page == self.page
+            && !(page == Page::Settings && self.settings_tab == SettingsTab::Account);
+        self.btn(
+            ("nav", page as usize),
+            if page == Page::Connect {
+                "连接设备  Ctrl+L"
+            } else {
+                ""
+            },
+            move |this, w, cx| {
+                if page == Page::Settings && this.settings_tab == SettingsTab::Account {
+                    this.settings_tab = SettingsTab::General;
+                }
+                this.navigate(page, w, cx);
+            },
+            cx,
+        )
+        .w_full()
+        .h(px(33.))
+        .justify_start()
+        .px(px(10.))
+        .gap(px(9.))
+        .text_size(px(13.5))
+        .text_color(rgb(if selected { pal.ink } else { pal.ink_soft }))
+        .when(selected, |s| {
+            s.bg(rgb(pal.active)).font_weight(FontWeight::MEDIUM)
+        })
+        .child(icon(glyph, 15., if selected { pal.ink } else { pal.muted }))
+        .child(title)
+    }
+
+    // -----------------------------------------------------------------------
+    // Sidebar (Unified 44px Header + Navigation + Local Device + Settings)
+    // -----------------------------------------------------------------------
+    fn sidebar(&self, width: f32, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let s = &self.state;
+        let loaded = !s.version.is_empty();
+        let (status_text, status_color, abnormal) = match s.status.as_str() {
+            "ready" => ("就绪", pal.good, false),
+            "stopped" => ("服务已暂停", pal.danger, true),
+            "offline" => ("未连接", pal.danger, true),
+            "connecting" => ("连接中", pal.warn, true),
+            _ => ("—", pal.muted, false),
+        };
+        let id_display = if s.id.is_empty() {
+            "—".to_string()
+        } else {
+            fmt_id(&s.id)
+        };
+        let pw_text = if !s.password {
+            if !loaded {
+                "—"
+            } else if s.status == "stopped" {
+                "服务已暂停"
+            } else if s.approve_mode == "click" {
+                "需手动批准"
+            } else if s.verification == "use-permanent-password" {
+                "使用固定密码"
+            } else {
+                "未启用"
+            }
+        } else if self.secret.is_empty() {
+            "••••••"
+        } else {
+            &self.secret
+        };
+
+        col()
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .bg(rgb(pal.rail))
+            .border_r_1()
+            .border_color(rgb(pal.hairline))
+            // Unified 44px Header matching TitleBar height
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(44.))
+                    .px(px(12.))
+                    .gap(px(8.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(img(self.logo.clone()).size(px(20.)).rounded(px(4.)))
+                    .child(
+                        label("Burger Remote", 13.5, pal.ink)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        self.btn(
+                            "collapse-rail",
+                            "收起侧栏",
+                            |this, _, _| this.rail = false,
+                            cx,
+                        )
+                        .size(px(26.))
+                        .child(icon("panel-left-close", 15., pal.muted)),
+                    ),
+            )
+            // Navigation List
+            .child(
+                col()
+                    .id("navigation")
+                    .min_h_0()
+                    .px(px(8.))
+                    .pt(px(6.))
+                    .gap(px(2.))
+                    .overflow_y_scroll()
+                    .child(self.nav_item(
+                        Page::Connect,
+                        if s.incoming { "burger/monitor" } else { "plus" },
+                        if s.incoming { "本机" } else { "新建连接" },
+                        cx,
+                    ))
+                    .when(!s.incoming && s.tabs.get(1) != Some(&false), |el| {
+                        el.child(self.nav_item(Page::Favorites, "star", "收藏", cx))
+                    })
+                    .when(!s.incoming && s.tabs.get(2) != Some(&false), |el| {
+                        el.child(self.nav_item(Page::Lan, "burger/wifi", "局域网", cx))
+                    })
+                    .when(s.account && s.tabs.get(3) == Some(&true), |el| {
+                        el.child(self.nav_item(Page::Book, "book-open", "通讯录", cx))
+                    })
+                    .when(s.account && s.tabs.get(4) == Some(&true), |el| {
+                        el.child(self.nav_item(Page::Group, "building-2", "可访问设备", cx))
+                    }),
+            )
+            .child(fill())
+            // Local Device Panel (clean, direct, tabular ID)
+            .when(!s.outgoing, |el| {
+                el.child(
+                    col()
+                        .mx(px(10.))
+                        .mb(px(8.))
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(rgb(pal.hairline))
+                        .gap(px(2.))
+                        // ID Label + Status
+                        .child(
+                            row()
+                                .h(px(22.))
+                                .px(px(4.))
+                                .gap(px(6.))
+                                .child(label("本机 ID", 11.5, pal.muted))
+                                .child(fill())
+                                .when(abnormal, |el| {
+                                    el.child(
+                                        row()
+                                            .px(px(6.))
+                                            .h(px(18.))
+                                            .rounded(px(4.))
+                                            .gap(px(4.))
+                                            .bg(rgb(if s.status == "connecting" {
+                                                pal.warn_bg
+                                            } else {
+                                                pal.danger_bg
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(5.))
+                                                    .rounded_full()
+                                                    .bg(rgb(status_color)),
+                                            )
+                                            .child(label(status_text, 11., status_color)),
+                                    )
+                                })
+                                .when(!abnormal && loaded, |el| {
+                                    el.child(
+                                        div()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .bg(rgb(status_color))
+                                            .id("ready-dot")
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("服务已就绪").build(w, cx)
+                                            }),
+                                    )
+                                }),
+                        )
+                        // Clickable full-row ID copy
+                        .child(
+                            self.btn(
+                                "copy-id-row",
+                                "点击复制本机 ID",
+                                |this, _, cx| {
+                                    if !this.state.id.is_empty() {
+                                        this.command(json!({"op":"copyId"}), cx);
+                                    }
+                                },
+                                cx,
+                            )
+                            .w_full()
+                            .h(px(30.))
+                            .px(px(4.))
+                            .justify_start()
+                            .gap(px(6.))
+                            .child(
+                                label(id_display.clone(), 16.5, pal.ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .when(!s.id.is_empty(), |el| {
+                                el.child(icon("copy", 13.5, pal.muted))
+                            }),
+                        )
+                        // Password Header + Compact Actions
+                        .child(
+                            row()
+                                .mt(px(8.))
+                                .h(px(22.))
+                                .px(px(4.))
+                                .child(label("一次性密码", 11.5, pal.muted))
+                                .child(fill())
+                                .when(s.password, |el| {
+                                    el.child(
+                                        self.btn(
+                                            "eye",
+                                            if self.secret.is_empty() {
+                                                "显示 15 秒"
+                                            } else {
+                                                "隐藏密码"
+                                            },
+                                            |this, _, cx| {
+                                                if this.secret.is_empty() {
+                                                    this.reveal += 1;
+                                                    this.command(
+                                                        json!({"op":"reveal","request":this.reveal}),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.hide_password();
+                                                }
+                                            },
+                                            cx,
+                                        )
+                                        .size(px(22.))
+                                        .child(icon(
+                                            if self.secret.is_empty() {
+                                                "eye"
+                                            } else {
+                                                "eye-off"
+                                            },
+                                            13.5,
+                                            pal.muted,
+                                        )),
+                                    )
+                                    .child(
+                                        self.btn(
+                                            "copy-password",
+                                            "复制一次性密码",
+                                            |this, _, cx| {
+                                                this.command(json!({"op":"copyPassword"}), cx)
+                                            },
+                                            cx,
+                                        )
+                                        .size(px(22.))
+                                        .child(icon("copy", 13., pal.muted)),
+                                    )
+                                    .child(
+                                        self.btn(
+                                            "refresh-password",
+                                            "刷新一次性密码",
+                                            |this, _, cx| {
+                                                this.hide_password();
+                                                this.command(json!({"op":"refreshPassword"}), cx);
+                                            },
+                                            cx,
+                                        )
+                                        .size(px(22.))
+                                        .child(icon("burger/refresh", 13., pal.muted)),
+                                    )
+                                }),
+                        )
+                        // Password Value
+                        .child(
+                            row().h(px(24.)).px(px(4.)).child(
+                                mono(
+                                    pw_text.to_owned(),
+                                    if self.secret.is_empty() {
+                                        13.5
+                                    } else if width < 210. {
+                                        12.
+                                    } else {
+                                        13.5
+                                    },
+                                    if s.password { pal.ink } else { pal.muted },
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                            ),
+                        )
+                        .when(s.preset, |el| {
+                            el.child(
+                                label("使用预设密码", 11.5, pal.warn)
+                                    .px(px(4.))
+                                    .mt(px(2.)),
+                            )
+                        })
+                        .when(
+                            s.status == "stopped" && s.settings && !s.is_fixed("stop-service"),
+                            |el| {
+                                el.child(
+                                    self.secondary_btn(
+                                        "resume",
+                                        "启动后台服务以接收远控连接",
+                                        |this, _, cx| {
+                                            this.command(
+                                                json!({"op":"serviceToggle","start":true}),
+                                                cx,
+                                            )
+                                        },
+                                        cx,
+                                    )
+                                    .w_full()
+                                    .mt(px(8.))
+                                    .h(px(30.))
+                                    .child("启动服务"),
+                                )
+                            },
+                        ),
+                )
+            })
+            // Bottom Footer Navigation
+            .child(
+                col()
+                    .px(px(8.))
+                    .pb(px(10.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(rgb(pal.hairline))
+                    .gap(px(2.))
+                    .when(s.settings, |el| {
+                        el.child(self.nav_item(Page::Settings, "settings", "设置", cx))
+                    })
+                    .when(s.settings && !s.account_disabled, |el| {
+                        let acct_label = if s.account {
+                            if !s.user_display.is_empty() {
+                                s.user_display.clone()
+                            } else {
+                                s.user_name.clone()
+                            }
+                        } else {
+                            "账户".to_string()
+                        };
+                        let acct_active = self.page == Page::Settings
+                            && self.settings_tab == SettingsTab::Account;
+                        el.child(
+                            self.btn(
+                                "nav-account",
+                                if s.account { "管理账户" } else { "登录账户" },
+                                |this, w, cx| {
+                                    this.settings_tab = SettingsTab::Account;
+                                    this.navigate(Page::Settings, w, cx);
+                                },
+                                cx,
+                            )
+                            .w_full()
+                            .h(px(33.))
+                            .justify_start()
+                            .px(px(10.))
+                            .gap(px(9.))
+                            .text_size(px(13.5))
+                            .text_color(rgb(if acct_active { pal.ink } else { pal.ink_soft }))
+                            .when(acct_active, |s| s.bg(rgb(pal.active)))
+                            .child(icon(
+                                "circle-user",
+                                15.,
+                                if s.account { pal.ink } else { pal.muted },
+                            ))
+                            .child(label(acct_label, 13.5, if acct_active { pal.ink } else { pal.ink_soft }).flex_1().min_w_0().truncate()),
+                        )
+                    })
+                    .when(s.install, |el| {
+                        el.child(
+                            self.btn(
+                                "install-rail",
+                                "将 Burger Remote 安装到此计算机",
+                                |this, _, cx| this.command(json!({"op":"install"}), cx),
+                                cx,
+                            )
+                            .w_full()
+                            .h(px(33.))
+                            .justify_start()
+                            .px(px(10.))
+                            .gap(px(9.))
+                            .text_size(px(13.))
+                            .text_color(rgb(pal.muted))
+                            .child(icon("burger/download", 14., pal.muted))
+                            .child("安装到本机"),
+                        )
+                    }),
+            )
+    }
+
+    // -----------------------------------------------------------------------
+    // Connect Composer (Codex-refined input surface + autocomplete + mode menu)
+    // -----------------------------------------------------------------------
+    fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let active = self.target.focus_handle(cx).is_focused(window);
+        let (mode_glyph, mode_title) = mode_info(&self.mode);
+        let query = self.target.read(cx).value().to_string();
+        let filled = !query.trim().is_empty();
+        let waiting = self.is_pending("connect");
+        let enabled = filled && !waiting && !self.state.version.is_empty();
+        let suggestions = if self.autocomplete_open && !self.menu {
+            match_peers(&self.state.peers, &query)
+        } else {
+            Vec::new()
+        };
+
+        let mode_items = self.state.modes.iter().enumerate().map(|(mi, mode)| {
+            let (glyph, title) = mode_info(mode);
+            let value = mode.clone();
+            let current = self.mode == *mode;
+            self.btn(
+                ("mode-opt", mi),
+                "",
+                move |this, _, _| {
+                    this.mode = value.clone();
+                    this.menu = false;
+                },
+                cx,
+            )
+            .w_full()
+            .h(px(32.))
+            .justify_start()
+            .px(px(9.))
+            .gap(px(9.))
+            .text_size(px(13.))
+            .text_color(rgb(pal.ink))
+            .when(current, |el| el.bg(rgb(pal.hover)))
+            .child(icon(glyph, 14.5, if current { pal.ink } else { pal.muted }))
+            .child(title)
+            .child(fill())
+            .when(current, |el| el.child(icon("check", 14., pal.ink)))
+        });
+
+        col()
+            .flex_none()
+            .gap(px(12.))
+            .child(
+                label("连接设备", 21., pal.ink)
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(
+                col()
+                    .relative()
+                    .bg(rgb(pal.surface))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        pal.border_focus
+                    } else {
+                        pal.border
+                    }))
+                    .when(!self.effective_dark(), |el| el.shadow_sm())
+                    .px(px(10.))
+                    .pt(px(8.))
+                    .pb(px(9.))
+                    .gap(px(6.))
+                    .child(
+                        Input::new(&self.target)
+                            .appearance(false)
+                            .cleanable(true)
+                            .text_size(px(15.5))
+                            .h(px(36.))
+                            .px(px(6.)),
+                    )
+                    .child(
+                        row()
+                            .h(px(32.))
+                            .gap(px(6.))
+                            // Mode Dropdown Trigger (anchored container!)
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(
+                                        self.btn(
+                                            "mode",
+                                            "选择连接方式",
+                                            |this, _, _| {
+                                                this.menu = !this.menu;
+                                                this.autocomplete_open = false;
+                                            },
+                                            cx,
+                                        )
+                                        .h(px(30.))
+                                        .gap(px(6.))
+                                        .px(px(9.))
+                                        .when(self.menu, |el| el.bg(rgb(pal.active)))
+                                        .child(icon(mode_glyph, 14.5, pal.muted))
+                                        .child(label(mode_title, 13., pal.ink))
+                                        .child(icon("chevron-down", 13., pal.muted)),
+                                    )
+                                    .when(self.menu, |el| {
+                                        el.child(
+                                            deferred(
+                                                col()
+                                                    .id("mode-list")
+                                                    .occlude()
+                                                    .absolute()
+                                                    .top(px(36.))
+                                                    .left(px(0.))
+                                                    .w(px(172.))
+                                                    .p(px(4.))
+                                                    .rounded(px(10.))
+                                                    .bg(rgb(pal.surface))
+                                                    .shadow_lg()
+                                                    .border_1()
+                                                    .border_color(rgb(pal.border))
+                                                    .on_mouse_down_out(cx.listener(
+                                                        |this, _, _, cx| {
+                                                            this.menu = false;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .children(mode_items),
+                                            )
+                                            .with_priority(2),
+                                        )
+                                    }),
+                            )
+                            // Request Approval Toggle
+                            .child(
+                                self.btn(
+                                    "approval",
+                                    "连接时请求对方手动批准",
+                                    |this, _, _| this.approval = !this.approval,
+                                    cx,
+                                )
+                                .h(px(30.))
+                                .px(px(9.))
+                                .gap(px(6.))
+                                .when(self.approval, |el| {
+                                    el.bg(rgb(pal.active))
+                                        .border_1()
+                                        .border_color(rgb(pal.border))
+                                })
+                                .child(icon(
+                                    if self.approval {
+                                        "circle-check"
+                                    } else {
+                                        "bell"
+                                    },
+                                    14.,
+                                    if self.approval { pal.ink } else { pal.muted },
+                                ))
+                                .child(label(
+                                    "请求批准",
+                                    12.5,
+                                    if self.approval { pal.ink } else { pal.muted },
+                                )),
+                            )
+                            .child(fill())
+                            // Primary Connect CTA (Clear right-arrow + "连接")
+                            .child(
+                                self.btn(
+                                    "connect",
+                                    "发起连接  Enter",
+                                    |this, _, cx| {
+                                        this.autocomplete_open = false;
+                                        this.connect_with(
+                                            this.target.read(cx).value().to_string(),
+                                            None,
+                                            None,
+                                            None,
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                )
+                                .h(px(32.))
+                                .px(px(13.))
+                                .gap(px(6.))
+                                .rounded(px(9.))
+                                .bg(rgb(if enabled { pal.ink } else { pal.well }))
+                                .hover(move |el| {
+                                    el.bg(rgb(if enabled { pal.ink_soft } else { pal.active }))
+                                })
+                                .child(
+                                    label(
+                                        if waiting { "连接中" } else { "连接" },
+                                        13.,
+                                        if enabled { pal.inverse } else { pal.muted },
+                                    )
+                                    .font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(icon(
+                                    if waiting { "loader-circle" } else { "arrow-right" },
+                                    14.5,
+                                    if enabled { pal.inverse } else { pal.muted },
+                                )),
+                            ),
+                    )
+                    // Inline Autocomplete Popover
+                    .when(!suggestions.is_empty(), |el| {
+                        let items = suggestions.into_iter().enumerate().map(|(i, p)| {
+                            let peer_id = p.id.clone();
+                            let title = p.display_title();
+                            let sub = p.subtitle();
+                            let online = p.online;
+                            let dev = device_icon(&p.platform);
+                            self.btn(
+                                ("auto-peer", i),
+                                "",
+                                move |this, w, cx| {
+                                    this.target.update(cx, |inp, cx| {
+                                        inp.set_value(fmt_id(&peer_id), w, cx);
+                                    });
+                                    this.autocomplete_open = false;
+                                    this.connect_with(peer_id.clone(), None, None, None, cx);
+                                },
+                                cx,
+                            )
+                            .w_full()
+                            .h(px(44.))
+                            .px(px(10.))
+                            .gap(px(10.))
+                            .justify_start()
+                            .child(icon(dev, 15., pal.muted))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        label(title, 13., pal.ink)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate(),
+                                    )
+                                    .when(!sub.is_empty(), |el| {
+                                        el.child(label(sub, 11.5, pal.muted).truncate())
+                                    }),
+                            )
+                            .when(online, |el| {
+                                el.child(div().size(px(6.)).rounded_full().bg(rgb(pal.good)))
+                            })
+                        });
+                        el.child(
+                            deferred(
+                                col()
+                                    .id("autocomplete-list")
+                                    .occlude()
+                                    .absolute()
+                                    .top(px(92.))
+                                    .left(px(0.))
+                                    .right(px(0.))
+                                    .p(px(5.))
+                                    .rounded(px(11.))
+                                    .bg(rgb(pal.surface))
+                                    .shadow_lg()
+                                    .border_1()
+                                    .border_color(rgb(pal.border))
+                                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                        this.autocomplete_open = false;
+                                        cx.notify();
+                                    }))
+                                    .children(items),
+                            )
+                            .with_priority(1),
+                        )
+                    }),
+            )
+    }
+
+    // -----------------------------------------------------------------------
+    // Device Row (54px crisp density + icon online dot + quick modes inline)
+    // -----------------------------------------------------------------------
+    fn peer_row(&self, n: usize, p: &Peer, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let editing = self.edit.as_ref() == Some(&p.id);
+        let id = p.id.clone();
+        let fav_id = id.clone();
+        let edit_id = id.clone();
+        let del_id = id.clone();
+        let copy_id = id.clone();
+        let fav = p.favorite;
+        let title = p.display_title();
+        let sub = p.subtitle();
+        let dev = device_icon(&p.platform);
+        let alias_val = p.effective_alias().to_string();
+        let hint = if title == fmt_id(&id) {
+            id.clone()
+        } else {
+            format!("{}  ({})", title, fmt_id(&id))
+        };
+        let is_directory = matches!(self.page, Page::Book | Page::Group);
+
+        let connect_id = id.clone();
+        let quick_modes: Vec<_> = self
+            .state
+            .modes
+            .iter()
+            .enumerate()
+            .map(|(mi, m)| {
+                let (glyph, m_title) = mode_info(m);
+                let mode_str = m.clone();
+                let pid = id.clone();
+                self.secondary_btn(
+                    ("quick-mode", n * 16 + mi),
+                    format!("以{m_title}方式连接"),
+                    move |this, _, cx| {
+                        this.connect_with(pid.clone(), Some(&mode_str), Some(false), None, cx);
+                    },
+                    cx,
+                )
+                .h(px(26.))
+                .px(px(8.))
+                .gap(px(5.))
+                .text_size(px(12.))
+                .child(icon(glyph, 13., pal.muted))
+                .child(m_title)
+            })
+            .collect();
+
+        col()
+            .flex_none()
+            .w_full()
+            .when(editing, |el| {
+                el.bg(rgb(pal.hover))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(pal.hairline))
+                    .my(px(2.))
+            })
+            .child(
+                self.btn(
+                    ("peer", n),
+                    hint,
+                    move |this, _, cx| this.connect_with(connect_id.clone(), None, None, None, cx),
+                    cx,
+                )
+                .w_full()
+                .h(px(54.))
+                .justify_start()
+                .rounded(px(9.))
+                .px(px(10.))
+                .gap(px(11.))
+                .hover(move |s| s.bg(rgb(pal.hover)))
+                // Device badge with integrated online indicator dot (no floating text!)
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .size(px(32.))
+                        .rounded(px(8.))
+                        .bg(rgb(pal.well))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(dev, 16., pal.ink_soft))
+                        .when(p.online, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(-1.))
+                                    .right(px(-1.))
+                                    .size(px(9.))
+                                    .rounded_full()
+                                    .bg(rgb(pal.good))
+                                    .border_2()
+                                    .border_color(rgb(if editing { pal.hover } else { pal.canvas })),
+                            )
+                        }),
+                )
+                // Title + ID / Hostname / OS
+                .child(
+                    col()
+                        .min_w_0()
+                        .flex_1()
+                        .pr(px(6.))
+                        .gap(px(1.))
+                        .child(
+                            label(title, 13.5, pal.ink)
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate(),
+                        )
+                        .when(!sub.is_empty(), |el| {
+                            el.child(label(sub, 12., pal.muted).truncate())
+                        }),
+                )
+                // Action Buttons (stop propagation handled in self.btn)
+                .when(!is_directory, |el| {
+                    el.child(
+                        self.btn(
+                            ("fav", n),
+                            if fav { "取消收藏" } else { "加入收藏" },
+                            move |this, _, cx| {
+                                this.command(json!({"op":"favorite","id":fav_id,"add":!fav}), cx)
+                            },
+                            cx,
+                        )
+                        .size(px(28.))
+                        .child(if fav {
+                            icon("burger/star-filled", 14.5, pal.ink)
+                        } else {
+                            icon("star", 15., pal.muted)
+                        }),
+                    )
+                })
+                .child(
+                    self.btn(
+                        ("edit", n),
+                        if editing { "收起" } else { "更多操作" },
+                        move |this, w, cx| {
+                            this.confirm_delete = false;
+                            if editing {
+                                this.edit = None;
+                            } else {
+                                this.edit = Some(edit_id.clone());
+                                this.alias.update(cx, |s, cx| {
+                                    s.set_value(alias_val.clone(), w, cx);
+                                    if !is_directory {
+                                        s.focus(w, cx);
+                                    }
+                                });
+                            }
+                        },
+                        cx,
+                    )
+                    .size(px(28.))
+                    .child(icon(
+                        if editing { "close" } else { "ellipsis" },
+                        15.5,
+                        pal.muted,
+                    )),
+                ),
+            )
+            // Expanded Inline Drawer: Quick Connect Modes + Rename + Two-Step Delete
+            .when(editing, |el| {
+                el.child(
+                    col()
+                        .mx(px(10.))
+                        .mb(px(10.))
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(rgb(pal.hairline))
+                        .gap(px(8.))
+                        // Row 1: Quick Mode Launchers & Copy ID
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .children(quick_modes)
+                                .child(
+                                    self.secondary_btn(
+                                        ("quick-approve", n),
+                                        "请求对方手动批准后连接",
+                                        {
+                                            let pid = copy_id.clone();
+                                            move |this, _, cx| {
+                                                this.connect_with(
+                                                    pid.clone(),
+                                                    Some("desktop"),
+                                                    Some(true),
+                                                    None,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                        cx,
+                                    )
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .gap(px(5.))
+                                    .text_size(px(12.))
+                                    .child(icon("bell", 12.5, pal.muted))
+                                    .child("请求批准"),
+                                )
+                                .child(
+                                    self.secondary_btn(
+                                        ("quick-copy", n),
+                                        "复制设备 ID",
+                                        move |this, _, cx| {
+                                            this.command(
+                                                json!({"op":"copyText","text":copy_id,"label":"已复制设备 ID"}),
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    )
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .gap(px(5.))
+                                    .text_size(px(12.))
+                                    .child(icon("copy", 12.5, pal.muted))
+                                    .child("复制 ID"),
+                                ),
+                        )
+                        // Row 2: Inline Alias & Far-Left Two-Step Delete (local devices)
+                        .when(!is_directory, |el| {
+                            el.child(
+                                row()
+                                    .gap(px(8.))
+                                    .when(p.recent, |el| {
+                                        el.child(
+                                            self.btn(
+                                                ("remove", n),
+                                                "删除此设备的连接记录与保存配置",
+                                                move |this, _, cx| {
+                                                    if this.confirm_delete {
+                                                        this.command(
+                                                            json!({"op":"remove","id":del_id}),
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        this.confirm_delete = true;
+                                                    }
+                                                },
+                                                cx,
+                                            )
+                                            .px(px(10.))
+                                            .h(px(30.))
+                                            .text_size(px(12.5))
+                                            .text_color(rgb(if self.confirm_delete {
+                                                0xffffff
+                                            } else {
+                                                pal.danger
+                                            }))
+                                            .bg(rgb(if self.confirm_delete {
+                                                pal.danger_solid
+                                            } else {
+                                                pal.danger_bg
+                                            }))
+                                            .hover(move |e| {
+                                                e.bg(rgb(if self.confirm_delete {
+                                                    0x991b1b
+                                                } else {
+                                                    pal.danger_bg
+                                                }))
+                                            })
+                                            .child(if self.confirm_delete {
+                                                "确认删除"
+                                            } else {
+                                                "删除"
+                                            }),
+                                        )
+                                    })
+                                    .when(self.confirm_delete, |el| {
+                                        el.child(fill()).child(
+                                            self.secondary_btn(
+                                                ("cancel-del", n),
+                                                "",
+                                                |this, _, _| this.confirm_delete = false,
+                                                cx,
+                                            )
+                                            .h(px(30.))
+                                            .child("取消"),
+                                        )
+                                    })
+                                    .when(!self.confirm_delete, |el| {
+                                        el.child(fill().child(Input::new(&self.alias).cleanable(true)))
+                                            .child(
+                                                self.primary_btn(
+                                                    ("save-alias", n),
+                                                    "保存备注名",
+                                                    |this, _, cx| this.save_alias(cx),
+                                                    cx,
+                                                )
+                                                .h(px(30.))
+                                                .child("保存"),
+                                            )
+                                    }),
+                            )
+                        }),
+                )
+            })
+    }
+
+    // -----------------------------------------------------------------------
+    // Device List Container
+    // -----------------------------------------------------------------------
+    fn devices(&self, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let query = self.filter.read(cx).value().trim().to_lowercase();
+        let list = self
+            .state
+            .peers
+            .iter()
+            .filter(|p| {
+                let show = match self.page {
+                    Page::Favorites => p.favorite,
+                    Page::Lan => p.lan,
+                    Page::Book => p.book,
+                    Page::Group => p.group,
+                    _ => p.recent,
+                };
+                show && (query.is_empty()
+                    || p.alias.to_lowercase().contains(&query)
+                    || p.hostname.to_lowercase().contains(&query)
+                    || p.name.to_lowercase().contains(&query)
+                    || p.id.to_lowercase().contains(&clean_id(&query))
+                    || p.platform.to_lowercase().contains(&query))
+            })
+            .collect::<Vec<_>>();
+
+        let (heading, empty) = match self.page {
+            Page::Favorites => ("收藏", "还没有收藏的设备"),
+            Page::Lan => ("局域网", "暂未发现局域网设备"),
+            Page::Book => ("通讯录", "当前通讯录暂无设备"),
+            Page::Group => ("可访问设备", "暂无可访问设备"),
+            _ => ("最近连接", "暂无连接记录"),
+        };
+        let home = self.page == Page::Connect;
+        let fetching = match self.page {
+            Page::Book => self.state.book_busy || self.is_pending("loadBook"),
+            Page::Group => self.state.group_busy || self.is_pending("loadGroup"),
+            _ => !self.state.loaded,
+        };
+        let loaded = !fetching || !list.is_empty();
+        let sync_err = (self.page == Page::Book && self.state.has_book_error())
+            || (self.page == Page::Group && self.state.has_group_error());
+
+        col()
+            .min_h_0()
+            .flex_1()
+            .gap(px(6.))
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(36.))
+                    .gap(px(8.))
+                    .child(
+                        label(
+                            heading,
+                            if home { 13.5 } else { 21. },
+                            if home { pal.muted } else { pal.ink },
+                        )
+                        .font_weight(if home {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::SEMIBOLD
+                        }),
+                    )
+                    // Address Book Selector (when multiple books exist or name is set)
+                    .when(
+                        self.page == Page::Book
+                            && !self.search
+                            && !self.state.book_name.is_empty(),
+                        |el| {
+                            let multi = self.state.books.len() > 1;
+                            let book_label = self.state.book_name.clone();
+                            let book_items = self.state.books.iter().enumerate().map(|(i, b)| {
+                                let bid = b.id.clone();
+                                let bname = b.name.clone();
+                                let active = b.id == self.state.book_id;
+                                self.btn(
+                                    ("book-item", i),
+                                    "",
+                                    move |this, _, cx| {
+                                        this.book_menu = false;
+                                        this.command(json!({"op":"selectBook","name":bid}), cx);
+                                    },
+                                    cx,
+                                )
+                                .w_full()
+                                .h(px(30.))
+                                .px(px(8.))
+                                .justify_start()
+                                .gap(px(6.))
+                                .text_size(px(12.5))
+                                .child(label(bname, 12.5, pal.ink).flex_1().min_w_0().truncate())
+                                .when(active, |el| el.child(icon("check", 13., pal.ink)))
+                            });
+                            el.child(
+                                div()
+                                    .relative()
+                                    .child(
+                                        self.btn(
+                                            "book-picker",
+                                            if multi { "切换通讯录" } else { "" },
+                                            move |this, _, _| {
+                                                if multi {
+                                                    this.book_menu = !this.book_menu;
+                                                }
+                                            },
+                                            cx,
+                                        )
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .gap(px(4.))
+                                        .bg(rgb(pal.well))
+                                        .child(
+                                            label(book_label, 12., pal.ink_soft)
+                                                .max_w(px(150.))
+                                                .truncate(),
+                                        )
+                                        .when(multi, |el| {
+                                            el.child(icon("chevron-down", 12., pal.muted))
+                                        }),
+                                    )
+                                    .when(self.book_menu && multi, |el| {
+                                        el.child(
+                                            deferred(
+                                                col()
+                                                    .id("book-dropdown")
+                                                    .occlude()
+                                                    .absolute()
+                                                    .top(px(30.))
+                                                    .left(px(0.))
+                                                    .w(px(190.))
+                                                    .p(px(4.))
+                                                    .rounded(px(9.))
+                                                    .bg(rgb(pal.surface))
+                                                    .shadow_lg()
+                                                    .border_1()
+                                                    .border_color(rgb(pal.border))
+                                                    .on_mouse_down_out(cx.listener(
+                                                        |this, _, _, cx| {
+                                                            this.book_menu = false;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .children(book_items),
+                                            )
+                                            .with_priority(2),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
+                    .when(sync_err && !self.search, |el| {
+                        el.child(
+                            row()
+                                .px(px(7.))
+                                .h(px(20.))
+                                .rounded(px(5.))
+                                .bg(rgb(pal.danger_bg))
+                                .child(label("同步失败", 11.5, pal.danger)),
+                        )
+                    })
+                    .child(fill())
+                    .when(self.search, |el| {
+                        el.child(
+                            div()
+                                .w(px(190.))
+                                .child(Input::new(&self.filter).cleanable(true)),
+                        )
+                    })
+                    .child(
+                        self.btn(
+                            "search",
+                            "搜索设备  Ctrl+F",
+                            |this, w, cx| {
+                                this.search = !this.search;
+                                this.filter.update(cx, |s, cx| {
+                                    if this.search {
+                                        s.focus(w, cx);
+                                    } else {
+                                        s.set_value("", w, cx);
+                                    }
+                                });
+                            },
+                            cx,
+                        )
+                        .size(px(28.))
+                        .child(icon(
+                            if self.search { "close" } else { "search" },
+                            15.,
+                            pal.muted,
+                        )),
+                    )
+                    .when(
+                        matches!(self.page, Page::Lan | Page::Book | Page::Group),
+                        |el| {
+                            let op = match self.page {
+                                Page::Book => "loadBook",
+                                Page::Group => "loadGroup",
+                                _ => "discover",
+                            };
+                            el.child(
+                                self.btn(
+                                    "refresh-list",
+                                    "刷新列表",
+                                    move |this, _, cx| this.command(json!({"op":op}), cx),
+                                    cx,
+                                )
+                                .size(px(28.))
+                                .child(icon("burger/refresh", 14.5, pal.muted)),
+                            )
+                        },
+                    ),
+            )
+            // Scrollable Peer List with clean bottom padding (zero clipped rows!)
+            .child(
+                col()
+                    .id(("devices", self.page as usize))
+                    .mx(px(-10.))
+                    .px(px(2.))
+                    .pb(px(32.))
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .when(!loaded, |el| {
+                        el.children((0..3).map(|_| {
+                            row()
+                                .flex_none()
+                                .h(px(54.))
+                                .px(px(10.))
+                                .gap(px(11.))
+                                .child(div().size(px(32.)).rounded(px(8.)).bg(rgb(pal.well)))
+                                .child(
+                                    col()
+                                        .gap(px(7.))
+                                        .child(
+                                            div()
+                                                .w(px(130.))
+                                                .h(px(11.))
+                                                .rounded(px(3.))
+                                                .bg(rgb(pal.well)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(95.))
+                                                .h(px(9.))
+                                                .rounded(px(3.))
+                                                .bg(rgb(pal.well)),
+                                        ),
+                                )
+                        }))
+                    })
+                    .when(loaded && list.is_empty(), |el| {
+                        el.child(
+                            col()
+                                .h(px(140.))
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.))
+                                .child(icon(
+                                    if self.search { "search" } else { "inbox" },
+                                    22.,
+                                    pal.muted,
+                                ))
+                                .child(label(
+                                    if query.is_empty() {
+                                        empty
+                                    } else {
+                                        "没有匹配的设备"
+                                    },
+                                    13.,
+                                    pal.muted,
+                                )),
+                        )
+                    })
+                    .when(loaded, |el| {
+                        el.children(
+                            list.into_iter()
+                                .enumerate()
+                                .map(|(n, p)| self.peer_row(n, p, cx)),
+                        )
+                    }),
+            )
+    }
+
+    // -----------------------------------------------------------------------
+    // Settings Building Blocks (Proper Raised Thumb in Both Light & Dark!)
+    // -----------------------------------------------------------------------
+    fn section_heading(&self, title: &'static str) -> Div {
+        let pal = self.p();
+        label(title, 12., pal.muted)
+            .font_weight(FontWeight::MEDIUM)
+            .mt(px(16.))
+            .mb(px(4.))
+    }
+
+    fn segmented_row(
+        &self,
+        title: &'static str,
+        key: &'static str,
+        current: &str,
+        values: &[(&'static str, &'static str)],
+        op: &'static str,
+        disabled: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let pal = self.p();
+        let locked = disabled || self.state.is_fixed(key);
+        row()
+            .min_h(px(52.))
+            .py(px(8.))
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(pal.hairline))
+            .gap(px(12.))
+            .child(label(title, 13.5, pal.ink))
+            .child(fill())
+            .when(self.state.is_fixed(key), |el| {
+                el.child(label("已锁定", 11.5, pal.muted))
+            })
+            .child(
+                row()
+                    .rounded(px(8.))
+                    .bg(rgb(pal.well))
+                    .border_1()
+                    .border_color(rgb(pal.hairline))
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .children(values.iter().enumerate().map(|(i, &(value, text))| {
+                        let selected = current == value;
+                        self.btn(
+                            (key, i),
+                            "",
+                            move |this, _, cx| {
+                                if !selected && !locked {
+                                    this.command(
+                                        json!({"op":op,"key":key,"value":value}),
+                                        cx,
+                                    );
+                                }
+                            },
+                            cx,
+                        )
+                        .h(px(26.))
+                        .min_w(px(44.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .text_size(px(12.5))
+                        .text_color(rgb(if selected { pal.ink } else { pal.muted }))
+                        .when(selected, |el| {
+                            el.bg(rgb(pal.surface))
+                                .font_weight(FontWeight::MEDIUM)
+                                .border_1()
+                                .border_color(rgb(pal.border))
+                                .when(!self.effective_dark(), |e| e.shadow_xs())
+                        })
+                        .when(locked, |el| el.cursor_default())
+                        .child(text)
+                    })),
+            )
+    }
+
+    fn switch_row(
+        &self,
+        id: impl Into<ElementId>,
+        title: impl Into<SharedString>,
+        enabled: bool,
+        disabled: bool,
+        policy_fixed: bool,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let pal = self.p();
+        let title = title.into();
+        let locked = disabled || policy_fixed;
+        self.btn(
+            id,
+            "",
+            move |this, w, cx| {
+                if !locked {
+                    action(this, w, cx);
+                }
+            },
+            cx,
+        )
+        .w_full()
+        .h(px(42.))
+        .px(px(6.))
+        .gap(px(12.))
+        .justify_start()
+        .border_b_1()
+        .border_color(rgb(pal.hairline))
+        .rounded(px(6.))
+        .when(locked, |el| el.cursor_default())
+        .child(
+            label(title, 13.5, if locked { pal.muted } else { pal.ink })
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+        )
+        .when(policy_fixed, |el| el.child(label("已锁定", 11.5, pal.muted)))
+        .child(self.toggle_switch(enabled, locked))
+    }
+
+    fn security_lock_banner(&self, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let unlocking = self.is_pending("unlockSecurity");
+        row()
+            .flex_none()
+            .mt(px(4.))
+            .mb(px(12.))
+            .p(px(10.))
+            .rounded(px(10.))
+            .bg(rgb(pal.well))
+            .border_1()
+            .border_color(rgb(pal.border))
+            .gap(px(10.))
+            .child(icon("burger/lock", 15., pal.muted))
+            .child(
+                label("修改安全与网络设置需要先解锁权限", 13., pal.ink)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+            )
+            .when(self.state.security_pin, |el| {
+                el.child(div().w(px(140.)).child(Input::new(&self.pin_input)))
+            })
+            .child(
+                self.primary_btn(
+                    "unlock-sec",
+                    "验证管理员或 PIN 权限",
+                    |this, _, cx| this.submit_unlock(cx),
+                    cx,
+                )
+                .h(px(28.))
+                .child(if unlocking { "验证中" } else { "解锁" }),
+            )
+    }
+
+    // -----------------------------------------------------------------------
+    // Full Native Settings Workspace (6 Sub-Tabs)
+    // -----------------------------------------------------------------------
+    fn settings(&self, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let s = &self.state;
+        let tabs: Vec<(SettingsTab, &'static str)> = vec![
+            (SettingsTab::General, "常规"),
+            if !s.incoming {
+                (SettingsTab::Display, "显示与串流")
+            } else {
+                (SettingsTab::Display, "")
+            },
+            if !s.outgoing {
+                (SettingsTab::Security, "安全")
+            } else {
+                (SettingsTab::Security, "")
+            },
+            (SettingsTab::Network, "网络"),
+            if !s.account_disabled {
+                (SettingsTab::Account, "账户")
+            } else {
+                (SettingsTab::Account, "")
+            },
+            (SettingsTab::About, "关于"),
+        ]
+        .into_iter()
+        .filter(|(_, t)| !t.is_empty())
+        .collect();
+
+        let active_tab = if tabs.iter().any(|(t, _)| *t == self.settings_tab) {
+            self.settings_tab
+        } else {
+            SettingsTab::General
+        };
+
+        col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                label("设置", 21., pal.ink)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .mb(px(12.)),
+            )
+            // Compact Sub-Tab Strip
+            .child(
+                row()
+                    .flex_none()
+                    .gap(px(4.))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(pal.hairline))
+                    .children(tabs.into_iter().map(|(tab, title)| {
+                        let sel = tab == active_tab;
+                        self.btn(
+                            ("stab", tab as usize),
+                            "",
+                            move |this, w, cx| {
+                                this.settings_tab = tab;
+                                this.confirm_logout = false;
+                                if tab == SettingsTab::Network {
+                                    this.sync_network_inputs(w, cx);
+                                } else if tab == SettingsTab::Security {
+                                    this.sync_port_input(w, cx);
+                                }
+                            },
+                            cx,
+                        )
+                        .h(px(30.))
+                        .px(px(11.))
+                        .rounded(px(7.))
+                        .text_size(px(13.))
+                        .text_color(rgb(if sel { pal.ink } else { pal.muted }))
+                        .when(sel, |el| {
+                            el.bg(rgb(pal.active)).font_weight(FontWeight::MEDIUM)
+                        })
+                        .child(title)
+                    })),
+            )
+            // Scrollable Settings Body with clean bottom breathing room
+            .child(
+                col()
+                    .id(("settings-body", active_tab as usize))
+                    .flex_1()
+                    .min_h_0()
+                    .pt(px(6.))
+                    .pb(px(36.))
+                    .overflow_y_scroll()
+                    .child(match active_tab {
+                        SettingsTab::General => self.settings_general(cx),
+                        SettingsTab::Display => self.settings_display(cx),
+                        SettingsTab::Security => self.settings_security(cx),
+                        SettingsTab::Network => self.settings_network(cx),
+                        SettingsTab::Account => self.settings_account(cx),
+                        SettingsTab::About => self.settings_about(cx),
+                    }),
+            )
+    }
+
+    fn settings_general(&self, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let s = &self.state;
+        let stopped = s.status == "stopped";
+        col()
+            .child(self.segmented_row(
+                "外观",
+                "theme",
+                &s.theme,
+                &[("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")],
+                "setting",
+                false,
+                cx,
+            ))
+            // Background Service Toggle
+            .when(!s.outgoing && !s.is_fixed("stop-service"), |el| {
+                el.child(
+                    row()
+                        .h(px(52.))
+                        .flex_none()
+                        .border_b_1()
+                        .border_color(rgb(pal.hairline))
+                        .gap(px(10.))
+                        .child(label("后台服务", 13.5, pal.ink))
+                        .when(stopped, |el| {
+                            el.child(
+                                row()
+                                    .px(px(6.))
+                                    .h(px(20.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(pal.danger_bg))
+                                    .child(label("已暂停", 11.5, pal.danger)),
+                            )
+                        })
+                        .child(fill())
+                        .child(
+                            self.secondary_btn(
+                                "svc-toggle",
+                                "",
+                                move |this, _, cx| {
+                                    this.command(
+                                        json!({"op":"serviceToggle","start":stopped}),
+                                        cx,
+                                    )
+                                },
+                                cx,
+                            )
+                            .h(px(28.))
+                            .child(if stopped { "启动服务" } else { "停止服务" }),
+                        ),
+                )
+            })
+            // Keyboard Shortcuts Section (Ctrl+Alt+F!)
+            .when(!s.incoming, |el| {
+                let sc_label = if s.fullscreen_shortcut.is_empty() {
+                    "Ctrl + Alt + F".to_string()
+                } else {
+                    s.fullscreen_shortcut.clone()
+                };
+                el.child(self.section_heading("会话快捷键"))
+                    .child(self.switch_row(
+                        "sc-enable",
+                        "在远控会话中启用键盘快捷键",
+                        s.shortcuts_enabled,
+                        false,
+                        false,
+                        |this, _, cx| {
+                            let next = !this.state.shortcuts_enabled;
+                            this.command(
+                                json!({"op":"shortcutOption","kind":"enabled","value":next}),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .when(s.shortcuts_enabled, |el| {
+                        el.child(self.switch_row(
+                            "sc-pass",
+                            "按键透传至远端（临时暂停本地快捷键）",
+                            s.shortcuts_passthrough,
+                            false,
+                            false,
+                            |this, _, cx| {
+                                let next = !this.state.shortcuts_passthrough;
+                                this.command(
+                                    json!({"op":"shortcutOption","kind":"passthrough","value":next}),
+                                    cx,
+                                );
+                            },
+                            cx,
+                        ))
+                        .child(
+                            row()
+                                .h(px(46.))
+                                .px(px(6.))
+                                .border_b_1()
+                                .border_color(rgb(pal.hairline))
+                                .gap(px(8.))
+                                .child(label("切换全屏快捷键", 13.5, pal.ink))
+                                .child(fill())
+                                .child(
+                                    row()
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(pal.well))
+                                        .border_1()
+                                        .border_color(rgb(pal.border))
+                                        .child(mono(sc_label, 12., pal.ink)),
+                                )
+                                .child(
+                                    self.secondary_btn(
+                                        "sc-reset",
+                                        "恢复默认快捷键 Ctrl + Alt + F",
+                                        |this, _, cx| {
+                                            this.command(
+                                                json!({"op":"shortcutOption","kind":"reset"}),
+                                                cx,
+                                            )
+                                        },
+                                        cx,
+                                    )
+                                    .h(px(26.))
+                                    .px(px(9.))
+                                    .text_size(px(12.))
+                                    .child("重置"),
+                                )
+                                .child(
+                                    self.secondary_btn(
+                                        "sc-edit",
+                                        "打开快捷键录制器自定义任意组合键",
+                                        |this, _, cx| {
+                                            this.command(
+                                                json!({"op":"shortcutOption","kind":"configure"}),
+                                                cx,
+                                            )
+                                        },
+                                        cx,
+                                    )
+                                    .h(px(26.))
+                                    .px(px(9.))
+                                    .text_size(px(12.))
+                                    .gap(px(4.))
+                                    .child("自定义")
+                                    .child(icon("external-link", 11.5, pal.muted)),
+                                ),
+                        )
+                    })
+            })
+            // General Engine / Network / Render Toggles
+            .when(!s.general.is_empty(), |el| {
+                el.child(self.section_heading("性能与行为")).children(
+                    s.general.iter().enumerate().map(|(i, pref)| {
+                        let key = pref.key.clone();
+                        let enabled = pref.enabled;
+                        let locked = pref.locked;
+                        self.switch_row(
+                            ("gen", i),
+                            pref.label.clone(),
+                            enabled,
+                            false,
+                            locked,
+                            move |this, _, cx| {
+                                this.command(
+                                    json!({"op":"generalToggle","key":key,"enabled":!enabled}),
+                                    cx,
+                                );
+                            },
+                            cx,
+                        )
+                    }),
+                )
+            })
+    }
+
+    fn settings_display(&self, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let s = &self.state;
+        let codecs: Vec<&str> = if s.codecs.is_empty() {
+            vec!["auto", "vp8", "vp9", "av1"]
+        } else {
+            s.codecs.iter().map(String::as_str).collect()
+        };
+        let codec_locked = s.is_fixed("codec-preference");
+
+        col()
+            .child(self.segmented_row(
+                "默认帧率 (Hz)",
+                "custom-fps",
+                &s.fps,
+                &[("30", "30"), ("60", "60"), ("120", "120"), ("144", "144")],
+                "setting",
+                false,
+                cx,
+            ))
+            .child(self.segmented_row(
+                "默认画质",
+                "image_quality",
+                &s.quality,
+                &[
+                    ("low", "流畅"),
+                    ("balanced", "均衡"),
+                    ("best", "高清"),
+                    ("custom", "自定义"),
+                ],
+                "setting",
+                false,
+                cx,
+            ))
+            .when(s.quality == "custom", |el| {
+                let locked = s.is_fixed("custom_image_quality");
+                el.child(
+                    row()
+                        .flex_none()
+                        .h(px(48.))
+                        .px(px(6.))
+                        .border_b_1()
+                        .border_color(rgb(pal.hairline))
+                        .gap(px(8.))
+                        .child(label("自定义码率比例", 13., pal.ink_soft))
+                        .child(fill())
+                        .when(!locked, |el| {
+                            el.child(
+                                self.secondary_btn(
+                                    "rate-less",
+                                    "降低码率",
+                                    |this, _, cx| {
+                                        let v = this.state.bitrate;
+                                        let next =
+                                            (v - if v > 100 { 10 } else { 5 }).clamp(10, 2000);
+                                        this.command(
+                                            json!({"op":"bitrate","value":next.to_string()}),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                )
+                                .size(px(28.))
+                                .px(px(0.))
+                                .child(icon("minus", 13., pal.ink)),
+                            )
+                        })
+                        .child(
+                            row()
+                                .w(px(58.))
+                                .justify_center()
+                                .child(mono(format!("{}%", s.bitrate), 13.5, pal.ink)),
+                        )
+                        .when(!locked, |el| {
+                            el.child(
+                                self.secondary_btn(
+                                    "rate-more",
+                                    "提高码率",
+                                    |this, _, cx| {
+                                        let v = this.state.bitrate;
+                                        let next =
+                                            (v + if v >= 100 { 10 } else { 5 }).clamp(10, 2000);
+                                        this.command(
+                                            json!({"op":"bitrate","value":next.to_string()}),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                )
+                                .size(px(28.))
+                                .px(px(0.))
+                                .child(icon("plus", 13., pal.ink)),
+                            )
+                        }),
+                )
+            })
+            // Codec Selector (supports Auto/VP8/VP9/AV1/H.264/H.265)
+            .child(
+                row()
+                    .min_h(px(52.))
+                    .py(px(8.))
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(rgb(pal.hairline))
+                    .gap(px(12.))
+                    .child(label("默认编解码器", 13.5, pal.ink))
+                    .child(fill())
+                    .child(
+                        row()
+                            .rounded(px(8.))
+                            .bg(rgb(pal.well))
+                            .border_1()
+                            .border_color(rgb(pal.hairline))
+                            .p(px(2.))
+                            .gap(px(2.))
+                            .children(codecs.into_iter().enumerate().map(|(i, val)| {
+                                let selected = s.codec == val;
+                                let owned = val.to_string();
+                                self.btn(
+                                    ("codec", i),
+                                    "",
+                                    move |this, _, cx| {
+                                        if !selected && !codec_locked {
+                                            this.command(
+                                                json!({"op":"setting","key":"codec-preference","value":owned}),
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                    cx,
+                                )
+                                .h(px(26.))
+                                .px(px(9.))
+                                .rounded(px(6.))
+                                .text_size(px(12.))
+                                .text_color(rgb(if selected { pal.ink } else { pal.muted }))
+                                .when(selected, |el| {
+                                    el.bg(rgb(pal.surface))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .border_1()
+                                        .border_color(rgb(pal.border))
+                                })
+                                .child(codec_label(val))
+                            })),
+                    ),
+            )
+            .child(self.segmented_row(
+                "画面缩放",
+                "view_style",
+                &s.view,
+                &[("original", "原始大小"), ("adaptive", "自适应")],
+                "setting",
+                false,
+                cx,
+            ))
+            .child(self.segmented_row(
+                "滚动方式",
+                "scroll_style",
+                &s.scroll,
+                &[
+                    ("scrollauto", "自动"),
+                    ("scrollbar", "滚动条"),
+                    ("scrolledge", "边缘"),
+                ],
+                "setting",
+                false,
+                cx,
+            ))
+            .child(self.segmented_row(
+                "键盘模式",
+                "keyboard_mode",
+                &s.keyboard,
+                &[("map", "映射"), ("translate", "翻译"), ("legacy", "兼容")],
+                "setting",
+                false,
+                cx,
+            ))
+            // Collapsible Session Defaults
+            .when(!s.defaults.is_empty(), |el| {
+                el.child(
+                    self.btn(
+                        "defaults-expand",
+                        "",
+                        |this, _, _| this.defaults_open = !this.defaults_open,
+                        cx,
+                    )
+                    .w_full()
+                    .h(px(46.))
+                    .px(px(6.))
+                    .justify_start()
+                    .border_b_1()
+                    .border_color(rgb(pal.hairline))
+                    .child(
+                        label("会话默认选项", 13.5, pal.ink)
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(fill())
+                    .child(label(
+                        format!("{} 项", s.defaults.len()),
+                        12.,
+                        pal.muted,
+                    ))
+                    .child(
+                        icon(
+                            if self.defaults_open {
+                                "chevron-up"
+                            } else {
+                                "chevron-down"
+                            },
+                            15.,
+                            pal.muted,
+                        )
+                        .into_any_element(),
+                    ),
+                )
+                .when(self.defaults_open, |el| {
+                    el.children(s.defaults.iter().enumerate().map(|(i, pref)| {
+                        let key = pref.key.clone();
+                        let enabled = pref.enabled;
+                        let locked = pref.locked;
+                        self.switch_row(
+                            ("def", i),
+                            pref.label.clone(),
+                            enabled,
+                            false,
+                            locked,
+                            move |this, _, cx| {
+                                this.command(
+                                    json!({"op":"toggle","key":key,"enabled":!enabled}),
+                                    cx,
+                                );
+                            },
+                            cx,
+                        )
+                    }))
+                })
+            })
+    }
+
+    fn settings_security(&self, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let s = &self.state;
+        let locked = s.security_locked;
+        let access_cur = match s.access_mode.as_str() {
+            "full" => "full",
+            "view" => "view",
+            _ => "",
+        };
+        let approve_cur = match s.approve_mode.as_str() {
+            "password" => "password",
+            "click" => "click",
+            _ => "",
+        };
+        let verify_cur = match s.verification.as_str() {
+            "use-temporary-password" => "use-temporary-password",
+            "use-permanent-password" => "use-permanent-password",
+            _ => "use-both-passwords",
+        };
+        let otp_cur = match s.otp_length.as_str() {
+            "8" => "8",
+            "10" => "10",
+            _ => "6",
+        };
+
+        col()
+            .when(locked, |el| el.child(self.security_lock_banner(cx)))
+            .child(self.segmented_row(
+                "访问权限模式",
+                "access-mode",
+                access_cur,
+                &[("full", "完全访问"), ("view", "仅观看"), ("", "自定义")],
+                "securityOption",
+                locked,
+                cx,
+            ))
+            .when(!s.permissions.is_empty() && access_cur.is_empty(), |el| {
+                el.child(
+                    self.btn(
+                        "perms-toggle",
+                        "",
+                        |this, _, _| this.perms_open = !this.perms_open,
+                        cx,
+                    )
+                    .w_full()
+                    .h(px(42.))
+                    .px(px(6.))
+                    .justify_start()
+                    .border_b_1()
+                    .border_color(rgb(pal.hairline))
+                    .child(label("细分权限项", 13., pal.ink_soft))
+                    .child(fill())
+                    .child(icon(
+                        if self.perms_open {
+                            "chevron-up"
+                        } else {
+                            "chevron-down"
+                        },
+                        15.,
+                        pal.muted,
+                    )),
+                )
+                .when(self.perms_open, |el| {
+                    el.children(s.permissions.iter().enumerate().map(|(i, p)| {
+                        let key = p.key.clone();
+                        let enabled = p.enabled;
+                        let policy_fixed = p.locked;
+                        self.switch_row(
+                            ("perm", i),
+                            p.label.clone(),
+                            enabled,
+                            locked,
+                            policy_fixed,
+                            move |this, _, cx| {
+                                this.command(
+                                    json!({"op":"securityOption","key":key,"value":if !enabled {"Y"} else {"N"}}),
+                                    cx,
+                                );
+                            },
+                            cx,
+                        )
+                    }))
+                })
+            })
+            .child(self.section_heading("密码与批准"))
+            .child(self.segmented_row(
+                "连接批准方式",
+                "approve-mode",
+                approve_cur,
+                &[("password", "密码"), ("click", "点击批准"), ("", "两者")],
+                "securityOption",
+                locked,
+                cx,
+            ))
+            .when(approve_cur != "click", |el| {
+                el.child(self.segmented_row(
+                    "密码验证策略",
+                    "verification-method",
+                    verify_cur,
+                    &[
+                        ("use-temporary-password", "一次性"),
+                        ("use-permanent-password", "固定"),
+                        ("use-both-passwords", "两者"),
+                    ],
+                    "securityOption",
+                    locked,
+                    cx,
+                ))
+                .when(verify_cur != "use-permanent-password", |el| {
+                    el.child(self.segmented_row(
+                        "一次性密码长度",
+                        "temporary-password-length",
+                        otp_cur,
+                        &[("6", "6 位"), ("8", "8 位"), ("10", "10 位")],
+                        "securityOption",
+                        locked,
+                        cx,
+                    ))
+                    .child(self.switch_row(
+                        "otp-numeric",
+                        "仅使用数字一次性密码",
+                        s.otp_numeric,
+                        locked,
+                        s.is_fixed("allow-numeric-one-time-password"),
+                        |this, _, cx| {
+                            let next = !this.state.otp_numeric;
+                            this.command(
+                                json!({"op":"securityOption","key":"allow-numeric-one-time-password","value":if next {"Y"} else {"N"}}),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                })
+                // Inline Set Permanent Password Row
+                .child(
+                    col()
+                        .border_b_1()
+                        .border_color(rgb(pal.hairline))
+                        .child(
+                            row()
+                                .h(px(48.))
+                                .px(px(6.))
+                                .gap(px(8.))
+                                .child(label("固定密码", 13.5, pal.ink))
+                                .when(s.permanent_password_set, |el| {
+                                    el.child(label("已设置", 12., pal.muted))
+                                })
+                                .child(fill())
+                                .child(
+                                    self.secondary_btn(
+                                        "toggle-perm-pw",
+                                        "",
+                                        move |this, w, cx| {
+                                            if locked {
+                                                this.notice("请先解锁安全设置", true, cx);
+                                                return;
+                                            }
+                                            this.perm_pw_open = !this.perm_pw_open;
+                                            if this.perm_pw_open {
+                                                this.perm_pw1.update(cx, |i, cx| i.focus(w, cx));
+                                            }
+                                        },
+                                        cx,
+                                    )
+                                    .h(px(28.))
+                                    .child(if self.perm_pw_open {
+                                        "收起"
+                                    } else if s.permanent_password_set {
+                                        "修改固定密码"
+                                    } else {
+                                        "设置固定密码"
+                                    }),
+                                ),
+                        )
+                        .when(self.perm_pw_open && !locked, |el| {
+                            el.child(
+                                col()
+                                    .mx(px(4.))
+                                    .mb(px(12.))
+                                    .p(px(12.))
+                                    .rounded(px(10.))
+                                    .bg(rgb(pal.well))
+                                    .border_1()
+                                    .border_color(rgb(pal.hairline))
+                                    .gap(px(8.))
+                                    .child(Input::new(&self.perm_pw1).mask_toggle())
+                                    .child(Input::new(&self.perm_pw2).mask_toggle())
+                                    .child(
+                                        row()
+                                            .gap(px(8.))
+                                            .when(s.permanent_password_set, |el| {
+                                                el.child(
+                                                    self.btn(
+                                                        "clear-perm-pw",
+                                                        "清除已设置的固定密码",
+                                                        |this, _, cx| {
+                                                            this.submit_permanent_password(
+                                                                true, cx,
+                                                            )
+                                                        },
+                                                        cx,
+                                                    )
+                                                    .px(px(10.))
+                                                    .h(px(28.))
+                                                    .text_size(px(12.5))
+                                                    .text_color(rgb(pal.danger))
+                                                    .bg(rgb(pal.danger_bg))
+                                                    .child("清除固定密码"),
+                                                )
+                                            })
+                                            .child(fill())
+                                            .child(
+                                                self.primary_btn(
+                                                    "save-perm-pw",
+                                                    "",
+                                                    |this, _, cx| {
+                                                        this.submit_permanent_password(false, cx)
+                                                    },
+                                                    cx,
+                                                )
+                                                .h(px(28.))
+                                                .child("保存密码"),
+                                            ),
+                                    ),
+                            )
+                        }),
+                )
+            })
+            .child(self.section_heading("连接防护"))
+            .child(self.switch_row(
+                "deny-lan",
+                "禁止局域网发现本机",
+                s.deny_lan,
+                locked,
+                s.is_fixed("enable-lan-discovery"),
+                |this, _, cx| {
+                    let next = !this.state.deny_lan;
+                    this.command(
+                        json!({"op":"securityOption","key":"enable-lan-discovery","value":if next {"Y"} else {"N"}}),
+                        cx,
+                    );
+                },
+                cx,
+            ))
+            .child(self.switch_row(
+                "direct-ip",
+                "允许直接 IP 访问",
+                s.direct_ip,
+                locked,
+                s.is_fixed("direct-server"),
+                |this, _, cx| {
+                    let next = !this.state.direct_ip;
+                    this.command(
+                        json!({"op":"securityOption","key":"direct-server","value":if next {"Y"} else {"N"}}),
+                        cx,
+                    );
+                },
+                cx,
+            ))
+            .when(s.direct_ip, |el| {
+                el.child(
+                    row()
+                        .h(px(46.))
+                        .px(px(6.))
+                        .border_b_1()
+                        .border_color(rgb(pal.hairline))
+                        .gap(px(8.))
+                        .child(label("直连监听端口", 13., pal.ink_soft))
+                        .child(fill())
+                        .child(div().w(px(90.)).child(Input::new(&self.direct_port)))
+                        .child(
+                            self.secondary_btn(
+                                "save-port",
+                                "",
+                                move |this, _, cx| {
+                                    if !locked {
+                                        let v = this.direct_port.read(cx).value().trim().to_string();
+                                        this.command(
+                                            json!({"op":"securityOption","key":"direct-access-port","value":v}),
+                                            cx,
+                                        );
+                                    }
+                                },
+                                cx,
+                            )
+                            .h(px(28.))
+                            .child("应用"),
+                        ),
+                )
+            })
+            .child(self.switch_row(
+                "keep-awake-in",
+                "被控期间保持屏幕常亮",
+                s.keep_awake_in,
+                locked,
+                s.is_fixed("keep-awake-during-incoming-sessions"),
+                |this, _, cx| {
+                    let next = !this.state.keep_awake_in;
+                    this.command(
+                        json!({"op":"securityOption","key":"keep-awake-during-incoming-sessions","value":if next {"Y"} else {"N"}}),
+                        cx,
+                    );
+                },
+                cx,
+            ))
+    }
+
+    fn settings_network(&self, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let s = &self.state;
+        let locked = s.security_locked;
+        let saving = self.is_pending("saveNetwork");
+
+        let field_row = |lbl: &'static str, input: &Entity<InputState>| {
+            row()
+                .h(px(42.))
+                .gap(px(12.))
+                .child(label(lbl, 13., pal.ink_soft).w(px(96.)).flex_none())
+                .child(fill().child(Input::new(input).cleanable(true)))
+        };
+
+        col()
+            .when(locked, |el| el.child(self.security_lock_banner(cx)))
+            .child(self.section_heading("ID / 中继服务器"))
+            .child(
+                col()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(rgb(pal.well))
+                    .border_1()
+                    .border_color(rgb(pal.hairline))
+                    .gap(px(6.))
+                    .child(field_row("ID 服务器", &self.srv_id))
+                    .child(field_row("中继服务器", &self.srv_relay))
+                    .child(field_row("API 服务器", &self.srv_api))
+                    .child(field_row("公钥 Key", &self.srv_key))
+                    .child(
+                        row()
+                            .mt(px(6.))
+                            .gap(px(8.))
+                            .child(
+                                self.secondary_btn(
+                                    "net-reset",
+                                    "清空自定义配置，使用内置服务器",
+                                    move |this, w, cx| {
+                                        if locked {
+                                            this.notice("请先解锁网络设置", true, cx);
+                                        } else {
+                                            this.submit_network(true, w, cx);
+                                        }
+                                    },
+                                    cx,
+                                )
+                                .h(px(28.))
+                                .child("恢复默认"),
+                            )
+                            .child(fill())
+                            .child(
+                                self.primary_btn(
+                                    "net-save",
+                                    "",
+                                    move |this, w, cx| {
+                                        if locked {
+                                            this.notice("请先解锁网络设置", true, cx);
+                                        } else {
+                                            this.submit_network(false, w, cx);
+                                        }
+                                    },
+                                    cx,
+                                )
+                                .h(px(28.))
+                                .child(if saving { "保存中" } else { "保存配置" }),
+                            ),
+                    ),
+            )
+            .child(self.section_heading("传输协议"))
+            .child(self.switch_row(
+                "net-ws",
+                "使用 WebSocket 传输",
+                s.use_websocket,
+                locked,
+                s.is_fixed("allow-websocket"),
+                |this, _, cx| {
+                    let next = !this.state.use_websocket;
+                    this.command(
+                        json!({"op":"networkToggle","key":"allow-websocket","enabled":next}),
+                        cx,
+                    );
+                },
+                cx,
+            ))
+            .when(!s.outgoing, |el| {
+                el.child(self.switch_row(
+                    "net-udp",
+                    "禁用 UDP（仅使用 TCP）",
+                    s.disable_udp,
+                    locked,
+                    s.is_fixed("disable-udp"),
+                    |this, _, cx| {
+                        let next = !this.state.disable_udp;
+                        this.command(
+                            json!({"op":"networkToggle","key":"disable-udp","enabled":next}),
+                            cx,
+                        );
+                    },
+                    cx,
+                ))
+            })
+            .child(self.section_heading("代理服务器"))
+            .child(
+                col()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(rgb(pal.well))
+                    .border_1()
+                    .border_color(rgb(pal.hairline))
+                    .gap(px(6.))
+                    .child(field_row("代理地址", &self.proxy_host))
+                    .child(field_row("用户名", &self.proxy_user))
+                    .child(
+                        row()
+                            .h(px(42.))
+                            .gap(px(12.))
+                            .child(label("密码", 13., pal.ink_soft).w(px(96.)).flex_none())
+                            .child(fill().child(Input::new(&self.proxy_pass).mask_toggle())),
+                    )
+                    .child(
+                        row()
+                            .mt(px(6.))
+                            .child(fill())
+                            .child(
+                                self.primary_btn(
+                                    "proxy-save",
+                                    "",
+                                    move |this, _, cx| {
+                                        if locked {
+                                            this.notice("请先解锁网络设置", true, cx);
+                                        } else {
+                                            this.submit_proxy(cx);
+                                        }
+                                    },
+                                    cx,
+                                )
+                                .h(px(28.))
+                                .child("保存代理"),
+                            ),
+                    ),
+            )
+    }
+
+    fn settings_account(&self, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let s = &self.state;
+        if s.account {
+            let display = if !s.user_display.is_empty() {
+                s.user_display.clone()
+            } else {
+                s.user_name.clone()
+            };
+            col().mt(px(8.)).child(
+                row()
+                    .p(px(14.))
+                    .rounded(px(11.))
+                    .bg(rgb(pal.well))
+                    .border_1()
+                    .border_color(rgb(pal.hairline))
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .size(px(38.))
+                            .rounded_full()
+                            .bg(rgb(pal.active))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("user", 18., pal.ink)),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                label(display, 14.5, pal.ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            )
+                            .child(label(format!("@{}", s.user_name), 12.5, pal.muted).truncate()),
+                    )
+                    .when(self.confirm_logout, |el| {
+                        el.child(
+                            self.secondary_btn(
+                                "cancel-logout",
+                                "",
+                                |this, _, _| this.confirm_logout = false,
+                                cx,
+                            )
+                            .h(px(28.))
+                            .child("取消"),
+                        )
+                    })
+                    .child(
+                        self.btn(
+                            "logout-btn",
+                            "",
+                            |this, _, cx| {
+                                if this.confirm_logout {
+                                    this.command(json!({"op":"logout"}), cx);
+                                } else {
+                                    this.confirm_logout = true;
+                                }
+                            },
+                            cx,
+                        )
+                        .h(px(28.))
+                        .px(px(10.))
+                        .gap(px(5.))
+                        .text_size(px(12.5))
+                        .text_color(rgb(if self.confirm_logout {
+                            0xffffff
+                        } else {
+                            pal.danger
+                        }))
+                        .bg(rgb(if self.confirm_logout {
+                            pal.danger_solid
+                        } else {
+                            pal.danger_bg
+                        }))
+                        .child(icon(
+                            "burger/log-out",
+                            13.,
+                            if self.confirm_logout {
+                                0xffffff
+                            } else {
+                                pal.danger
+                            },
+                        ))
+                        .child(if self.confirm_logout {
+                            "确认退出"
+                        } else {
+                            "退出登录"
+                        }),
+                    ),
+            )
+        } else {
+            let logging_in = self.is_pending("login");
+            col()
+                .mt(px(8.))
+                .max_w(px(420.))
+                .p(px(14.))
+                .rounded(px(11.))
+                .bg(rgb(pal.well))
+                .border_1()
+                .border_color(rgb(pal.hairline))
+                .gap(px(10.))
+                .child(
+                    label("登录服务端账户", 14., pal.ink)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(Input::new(&self.login_user).cleanable(true))
+                .child(Input::new(&self.login_pass).mask_toggle())
+                .child(
+                    row()
+                        .mt(px(2.))
+                        .gap(px(8.))
+                        .child(
+                            self.secondary_btn(
+                                "sso-login",
+                                "打开完整登录窗口（含第三方 OIDC / 二次验证）",
+                                |this, _, cx| {
+                                    this.command(
+                                        json!({"op":"advanced","tab":"account"}),
+                                        cx,
+                                    )
+                                },
+                                cx,
+                            )
+                            .h(px(30.))
+                            .gap(px(5.))
+                            .child("第三方登录")
+                            .child(icon("external-link", 12., pal.muted)),
+                        )
+                        .child(fill())
+                        .child(
+                            self.primary_btn(
+                                "submit-login",
+                                "",
+                                |this, _, cx| this.submit_login(cx),
+                                cx,
+                            )
+                            .h(px(30.))
+                            .child(if logging_in { "登录中" } else { "登录" }),
+                        ),
+                )
+        }
+    }
+
+    fn settings_about(&self, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let s = &self.state;
+        let checking = self.is_pending("check");
+
+        let meta_row = |title: &'static str, val: String, copy_id: Option<&'static str>| {
+            let copy_val = val.clone();
+            row()
+                .h(px(42.))
+                .px(px(6.))
+                .border_b_1()
+                .border_color(rgb(pal.hairline))
+                .gap(px(10.))
+                .child(label(title, 13., pal.muted).w(px(88.)).flex_none())
+                .child(mono(val, 12.5, pal.ink).flex_1().min_w_0().truncate())
+                .when_some(copy_id, |el, cid| {
+                    el.when(!copy_val.is_empty() && copy_val != "—", |el| {
+                        el.child(
+                            self.btn(
+                                cid,
+                                "复制",
+                                move |this, _, cx| {
+                                    this.command(
+                                        json!({"op":"copyText","text":copy_val,"label":"已复制"}),
+                                        cx,
+                                    )
+                                },
+                                cx,
+                            )
+                            .size(px(26.))
+                            .child(icon("copy", 13.5, pal.muted)),
+                        )
+                    })
+                })
+        };
+
+        col()
+            .mt(px(8.))
+            .child(
+                row()
+                    .p(px(14.))
+                    .mb(px(8.))
+                    .rounded(px(11.))
+                    .bg(rgb(pal.well))
+                    .border_1()
+                    .border_color(rgb(pal.hairline))
+                    .gap(px(12.))
+                    .child(img(self.logo.clone()).size(px(36.)).rounded(px(8.)))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                label("Burger Remote", 15., pal.ink)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(label(
+                                format!("版本 {}", if s.version.is_empty() { "—" } else { &s.version }),
+                                12.5,
+                                pal.muted,
+                            )),
+                    )
+                    .when(!s.update.is_empty(), |el| {
+                        el.child(
+                            self.primary_btn(
+                                "about-update",
+                                "",
+                                |this, _, cx| this.command(json!({"op":"update"}), cx),
+                                cx,
+                            )
+                            .h(px(30.))
+                            .child(format!("升级至 {}", s.update)),
+                        )
+                    })
+                    .child(
+                        self.secondary_btn(
+                            "about-check",
+                            "",
+                            |this, _, cx| this.command(json!({"op":"check"}), cx),
+                            cx,
+                        )
+                        .h(px(30.))
+                        .min_w(px(84.))
+                        .child(if checking { "检查中" } else { "检查更新" }),
+                    ),
+            )
+            .child(meta_row(
+                "本机 ID",
+                if s.id.is_empty() {
+                    "—".into()
+                } else {
+                    fmt_id(&s.id)
+                },
+                Some("copy-about-id"),
+            ))
+            .child(meta_row(
+                "构建日期",
+                if s.build_date.is_empty() {
+                    "—".into()
+                } else {
+                    s.build_date.clone()
+                },
+                None,
+            ))
+            .child(meta_row(
+                "设备指纹",
+                if s.fingerprint.is_empty() {
+                    "—".into()
+                } else {
+                    s.fingerprint.clone()
+                },
+                Some("copy-fp"),
+            ))
+            .child(meta_row(
+                "开源协议",
+                if s.license.is_empty() {
+                    "AGPL-3.0".into()
+                } else {
+                    s.license.clone()
+                },
+                None,
+            ))
+            // Quiet legacy tools row (remote printer driver / 2FA QR / full Flutter fallback)
+            .child(
+                row()
+                    .mt(px(14.))
+                    .px(px(6.))
+                    .gap(px(8.))
+                    .child(
+                        self.secondary_btn(
+                            "open-printer",
+                            "远程打印机驱动与打印任务配置",
+                            |this, _, cx| {
+                                this.command(json!({"op":"advanced","tab":"printer"}), cx)
+                            },
+                            cx,
+                        )
+                        .h(px(28.))
+                        .gap(px(5.))
+                        .child("远程打印机")
+                        .child(icon("external-link", 12., pal.muted)),
+                    )
+                    .child(
+                        self.secondary_btn(
+                            "open-legacy",
+                            "打开经典完整设置窗口（2FA / 音频输入 / 录像目录）",
+                            |this, _, cx| {
+                                this.command(json!({"op":"advanced","tab":"general"}), cx)
+                            },
+                            cx,
+                        )
+                        .h(px(28.))
+                        .gap(px(5.))
+                        .child("更多经典选项")
+                        .child(icon("external-link", 12., pal.muted)),
+                    ),
+            )
+    }
+}
+
+impl Render for Desktop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.p();
+        let size = window.viewport_size();
+        let compact = size.width < px(860.);
+        let width = if compact { 198. } else { 228. };
+        let inset = if compact { 20. } else { 36. };
+        let short = size.height < px(560.);
+        let home = self.page == Page::Connect;
+        let show_update = !self.state.update.is_empty()
+            && self.state.update != self.update_dismissed;
+
+        row()
+            .size_full()
+            .bg(rgb(pal.canvas))
+            .text_color(rgb(pal.ink))
+            .text_size(px(13.5))
+            .font_family(FONT_UI)
+            .line_height(px(19.))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
+                let key = &ev.keystroke;
+                if key.modifiers.control && key.key == "l" && !this.state.incoming {
+                    this.navigate(Page::Connect, w, cx);
+                } else if key.modifiers.control
+                    && key.key == "f"
+                    && this.page != Page::Settings
+                    && !this.state.incoming
+                {
+                    this.search = true;
+                    this.filter.update(cx, |s, cx| s.focus(w, cx));
+                } else if key.key == "escape" {
+                    if this.menu {
+                        this.menu = false;
+                    } else if this.book_menu {
+                        this.book_menu = false;
+                    } else if this.autocomplete_open {
+                        this.autocomplete_open = false;
+                    } else if this.confirm_delete {
+                        this.confirm_delete = false;
+                    } else if this.confirm_logout {
+                        this.confirm_logout = false;
+                    } else if this.edit.is_some() {
+                        this.edit = None;
+                    } else if this.search {
+                        this.search = false;
+                        this.filter.update(cx, |s, cx| s.set_value("", w, cx));
+                    } else if !this.message.is_empty() {
+                        this.message.clear();
+                    } else {
+                        this.hide_password();
+                    }
+                } else {
+                    return;
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .when(self.rail, |el| el.child(self.sidebar(width, cx)))
+            .child(
+                col()
+                    .relative()
+                    .min_w_0()
+                    .flex_1()
+                    .h_full()
+                    // Unified 44px TitleBar aligned with Sidebar Header
+                    .child(
+                        TitleBar::new()
+                            .h(px(44.))
+                            .bg(rgb(pal.canvas))
+                            .border_b_0()
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .when(!self.rail, |el| {
+                                        el.child(
+                                            self.btn(
+                                                "expand-rail",
+                                                "展开侧栏",
+                                                |this, _, _| this.rail = true,
+                                                cx,
+                                            )
+                                            .size(px(28.))
+                                            .child(icon("panel-left-open", 15.5, pal.muted)),
+                                        )
+                                        .child(
+                                            img(self.logo.clone())
+                                                .size(px(18.))
+                                                .rounded(px(4.)),
+                                        )
+                                        .child(
+                                            label("Burger Remote", 13., pal.ink)
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        )
+                                    }),
+                            ),
+                    )
+                    // Main Workspace Area
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_h_0()
+                            .items_center()
+                            .px(px(inset))
+                            .pt(px(if short { 6. } else { 18. }))
+                            .child(
+                                col()
+                                    .w_full()
+                                    .max_w(px(if self.page == Page::Settings {
+                                        760.
+                                    } else {
+                                        700.
+                                    }))
+                                    .flex_1()
+                                    .min_h_0()
+                                    // Dismissible Update Banner (gui-craft rule: clean x dismiss)
+                                    .when(show_update, |el| {
+                                        let ver = self.state.update.clone();
+                                        let dismiss_ver = ver.clone();
+                                        el.child(
+                                            row()
+                                                .flex_none()
+                                                .mb(px(14.))
+                                                .px(px(11.))
+                                                .h(px(36.))
+                                                .rounded(px(9.))
+                                                .bg(rgb(pal.well))
+                                                .border_1()
+                                                .border_color(rgb(pal.border))
+                                                .gap(px(8.))
+                                                .child(icon("info", 14.5, pal.ink_soft))
+                                                .child(
+                                                    label(
+                                                        format!("发现新版本 {ver}"),
+                                                        13.,
+                                                        pal.ink,
+                                                    )
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate(),
+                                                )
+                                                .child(
+                                                    self.primary_btn(
+                                                        "banner-update",
+                                                        "",
+                                                        |this, _, cx| {
+                                                            this.command(json!({"op":"update"}), cx)
+                                                        },
+                                                        cx,
+                                                    )
+                                                    .h(px(24.))
+                                                    .px(px(10.))
+                                                    .text_size(px(12.))
+                                                    .child("更新"),
+                                                )
+                                                .child(
+                                                    self.btn(
+                                                        "banner-dismiss",
+                                                        "忽略提示",
+                                                        move |this, _, _| {
+                                                            this.update_dismissed =
+                                                                dismiss_ver.clone();
+                                                        },
+                                                        cx,
+                                                    )
+                                                    .size(px(24.))
+                                                    .child(icon("close", 13., pal.muted)),
+                                                ),
+                                        )
+                                    })
+                                    .when(home && !self.state.incoming, |el| {
+                                        el.child(self.composer(window, cx))
+                                    })
+                                    .when(home && self.state.incoming, |el| {
+                                        el.child(
+                                            col()
+                                                .gap(px(8.))
+                                                .child(label("本机 ID", 14., pal.muted))
+                                                .child(
+                                                    mono(fmt_id(&self.state.id), 30., pal.ink)
+                                                        .font_weight(FontWeight::SEMIBOLD),
+                                                ),
+                                        )
+                                    })
+                                    .when(home, |el| {
+                                        el.child(div().flex_none().h(px(if short {
+                                            14.
+                                        } else {
+                                            24.
+                                        })))
+                                    })
+                                    .when(self.page == Page::Settings, |el| {
+                                        el.child(self.settings(cx))
+                                    })
+                                    .when(
+                                        self.page != Page::Settings
+                                            && !self.state.incoming
+                                            && (!home || self.state.tabs.first() != Some(&false)),
+                                        |el| el.child(self.devices(cx)),
+                                    ),
+                            ),
+                    )
+                    // Floating Contextual Toast Pill (never shifts layout or clips lists!)
+                    .when(!self.message.is_empty(), |el| {
+                        let is_err = self.error;
+                        el.child(
+                            deferred(
+                                row()
+                                    .id("toast-pill")
+                                    .occlude()
+                                    .absolute()
+                                    .bottom(px(16.))
+                                    .right(px(20.))
+                                    .max_w(px(380.))
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .rounded(px(9.))
+                                    .bg(rgb(if is_err {
+                                        pal.danger_bg
+                                    } else {
+                                        pal.surface
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if is_err {
+                                        pal.danger
+                                    } else {
+                                        pal.border
+                                    }))
+                                    .shadow_md()
+                                    .gap(px(8.))
+                                    .child(icon(
+                                        if is_err {
+                                            "triangle-alert"
+                                        } else {
+                                            "circle-check"
+                                        },
+                                        14.,
+                                        if is_err { pal.danger } else { pal.good },
+                                    ))
+                                    .child(
+                                        label(
+                                            self.message.clone(),
+                                            12.5,
+                                            if is_err { pal.danger } else { pal.ink },
+                                        )
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate(),
+                                    )
+                                    .child(
+                                        self.btn(
+                                            "toast-close",
+                                            "",
+                                            |this, _, _| this.message.clear(),
+                                            cx,
+                                        )
+                                        .size(px(20.))
+                                        .child(icon(
+                                            "close",
+                                            12.,
+                                            if is_err { pal.danger } else { pal.muted },
+                                        )),
+                                    ),
+                            )
+                            .with_priority(3),
+                        )
+                    }),
+            )
+    }
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() != Some("--hosted") {
+        return;
+    }
+    Application::new().with_assets(BurgerAssets).run(|cx| {
+        gpui_component::init(cx);
+        let bounds = Bounds::centered(None, size(px(1020.), px(680.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(720.), px(480.))),
+            titlebar: Some(TitleBar::title_bar_options()),
+            ..Default::default()
+        };
+        cx.on_window_closed(|cx| {
+            send(json!({"op":"closed"}));
+            cx.quit();
+        })
+        .detach();
+        if cx
+            .open_window(options, |window, cx| {
+                window.set_window_title("Burger Remote");
+                let view = cx.new(|cx| Desktop::new(window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .is_err()
+        {
+            std::process::exit(1);
+        }
+        cx.activate(true);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Peer, State, fmt_id, match_peers, valid_target};
+    use serde_json::json;
+
+    #[test]
+    fn parses_host_and_preserves_missing_state() {
+        let state: State = serde_json::from_value(json!({
+            "peers": [{"id": "987654321", "alias": "工作室", "hostname": "PC-01", "book": true}],
+            "account": true,
+            "tabs": [true, true, true, true, false],
+            "defaults": [{"label": "静音", "key": "disable_audio", "enabled": true, "locked": true}]
+        }))
+        .unwrap();
+        assert!(state.peers[0].book && !state.peers[0].recent);
+        assert_eq!(state.peers[0].display_title(), "工作室");
+        assert!(state.peers[0].subtitle().contains("PC-01"));
+        assert!(!state.loaded && !state.password && !state.settings);
+        assert!(state.defaults[0].locked && state.defaults[0].enabled);
+    }
+
+    #[test]
+    fn handles_pasted_ids_and_addresses() {
+        assert_eq!(
+            valid_target(" 12 345\u{a0}678\n", "1"),
+            Ok("12345678".into())
+        );
+        assert_eq!(
+            valid_target("10.0.0.1:21118", "1"),
+            Ok("10.0.0.1:21118".into())
+        );
+        assert_eq!(fmt_id("1234567890"), "1 234 567 890");
+        assert_eq!(fmt_id("lab/r"), "lab/r");
+        assert!(valid_target("\n", "123").is_err());
+        assert!(valid_target("12 3/r", "123").is_err());
+        assert!(valid_target("x\0", "123").is_err());
+    }
+
+    #[test]
+    fn ranks_autocomplete_matches_and_preserves_empty_alias() {
+        let peers = vec![
+            Peer {
+                id: "803512674".into(),
+                hostname: "WORKSTATION".into(),
+                platform: "Windows".into(),
+                online: true,
+                ..Default::default()
+            },
+            Peer {
+                id: "593216078".into(),
+                alias: "主力机".into(),
+                hostname: "MBP".into(),
+                platform: "macOS".into(),
+                favorite: true,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(peers[0].effective_alias(), "");
+        assert_eq!(peers[0].display_title(), "WORKSTATION");
+        let hits = match_peers(&peers, "803 512");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "803512674");
+    }
+}
+'''
+
+
+GPUI_HOST = r'''part of 'main.dart';
+
+// Only the Windows main window owns this native GPUI shell. Other engines
+// (--cm, --install, service, remote session subwindows, and Android) stay on
+// their existing proven paths.
+final burgerDesktop = _BurgerDesktop();
+
+class _BurgerDesktop {
+  static const String _updateBaseUrl = '@UPDATE_BASE_URL@';
+
+  Process? _process;
+  Timer? _timer;
+  Timer? _debounce;
+  bool _enabled = false;
+  bool _starting = false;
+  bool _auxiliary = false;
+  bool _loading = false;
+  bool _loaded = false;
+  bool _closed = false;
+  bool _listenersAttached = false;
+  bool _securityUnlocked = false;
+  String _lastFrame = '';
+  String _lastPassword = '';
+  String _cachedBuildDate = '';
+  String _cachedFingerprint = '';
+  String _cachedLicense = '';
+  int _tick = 0;
+  final List<Worker> _rxWorkers = [];
+
+  bool get active => _process != null && !_closed;
+
+  bool get _canRunNative =>
+      isWindows && Platform.environment['BURGER_FLUTTER_HOME'] != '1';
+
+  Future<bool> start() async {
+    if (!_canRunNative) {
+      return false;
+    }
+    if (active) {
+      _write({'event': 'focus'});
+      return true;
+    }
+    if (_starting) {
+      return false;
+    }
+    final dir = File(Platform.resolvedExecutable).parent.path;
+    final exe = '$dir${Platform.pathSeparator}burger-gpui.exe';
+    if (!await File(exe).exists()) {
+      return false;
+    }
+    _starting = true;
+    final ready = Completer<bool>();
+    Process? child;
+    try {
+      child = await Process.start(exe, ['--hosted'], runInShell: false);
+      final process = child;
+      _process = process;
+      _closed = false;
+      _auxiliary = false;
+      _lastFrame = '';
+      _lastPassword = '';
+      _securityUnlocked = !bind.mainIsInstalled();
+      process.stdin.done.catchError((_) {});
+      process.stderr.drain<void>().catchError((_) {});
+      process.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen((line) {
+        if (_process != process || line.length > 16384) {
+          return;
+        }
+        try {
+          final msg = jsonDecode(line) as Map<String, dynamic>;
+          final op = msg['op'];
+          if (op == 'ready') {
+            if (!ready.isCompleted) {
+              ready.complete(true);
+            }
+          } else if (op == 'closed') {
+            _closed = true;
+          } else if (ready.isCompleted && active) {
+            _handle(process, msg);
+          }
+        } catch (_) {
+          // Ignore unexpected lines. Never log credentials or raw frames.
+        }
+      }, onError: (_) {
+        process.kill();
+      }, onDone: () async {
+        if (_process != process) {
+          return;
+        }
+        _timer?.cancel();
+        _timer = null;
+        _debounce?.cancel();
+        _debounce = null;
+        _detachListeners();
+        _process = null;
+        _lastFrame = '';
+        _lastPassword = '';
+        if (!ready.isCompleted) {
+          ready.complete(false);
+        } else if (!_closed) {
+          // GPU/driver crash fallback: surface the Flutter home window safely.
+          _enabled = false;
+          await windowOnTop(null);
+        } else if (!_auxiliary) {
+          // Keep RustDesk's active-window policy: exits if no remote sessions
+          // remain open, or hides to keep active remote sessions alive.
+          await windowManager.close();
+        }
+      });
+
+      final ok = await ready.future.timeout(
+        const Duration(seconds: 12),
+        onTimeout: () => false,
+      );
+      if (!ok || !active) {
+        child.kill();
+        if (_process == child) {
+          _process = null;
+        }
+        return false;
+      }
+
+      _enabled = true;
+      _attachListeners();
+      bind.mainLoadRecentPeers();
+      bind.mainLoadFavPeers();
+      if (_lanEnabled) {
+        bind.mainLoadLanPeers();
+      }
+      _timer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
+      unawaited(_refresh());
+      return true;
+    } catch (_) {
+      _process = null;
+      child?.kill();
+      return false;
+    } finally {
+      _starting = false;
+    }
+  }
+
+  void _attachListeners() {
+    if (_listenersAttached) {
+      return;
+    }
+    _listenersAttached = true;
+    gFFI.recentPeersModel.addListener(_onRecentPeersChanged);
+    gFFI.favoritePeersModel.addListener(_scheduleRefresh);
+    gFFI.lanPeersModel.addListener(_scheduleRefresh);
+    gFFI.serverModel.addListener(_scheduleRefresh);
+    _rxWorkers.addAll([
+      ever<SvcStatus>(stateGlobal.svcStatus, (_) => _scheduleRefresh()),
+      ever<String>(stateGlobal.updateUrl, (_) => _scheduleRefresh()),
+      ever<String>(gFFI.userModel.userName, (_) => _scheduleRefresh()),
+      ever<String>(gFFI.userModel.displayName, (_) => _scheduleRefresh()),
+      ever<String>(gFFI.abModel.currentName, (_) => _scheduleRefresh()),
+      ever<bool>(gFFI.abModel.currentAbLoading, (_) => _scheduleRefresh()),
+      ever<bool>(gFFI.groupModel.groupLoading, (_) => _scheduleRefresh()),
+    ]);
+  }
+
+  void _detachListeners() {
+    if (!_listenersAttached) {
+      return;
+    }
+    _listenersAttached = false;
+    gFFI.recentPeersModel.removeListener(_onRecentPeersChanged);
+    gFFI.favoritePeersModel.removeListener(_scheduleRefresh);
+    gFFI.lanPeersModel.removeListener(_scheduleRefresh);
+    gFFI.serverModel.removeListener(_scheduleRefresh);
+    for (final w in _rxWorkers) {
+      w.dispose();
+    }
+    _rxWorkers.clear();
+  }
+
+  void _onRecentPeersChanged() {
+    _loaded = true;
+    _scheduleRefresh();
+  }
+
+  void _scheduleRefresh() {
+    if (!active) {
+      return;
+    }
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 60), () {
+      if (active) {
+        unawaited(_refresh());
+      }
+    });
+  }
+
+  void _write(Map<String, dynamic> data) {
+    if (active) {
+      _process!.stdin.add(utf8.encode('${jsonEncode(data)}\n'));
+    }
+  }
+
+  Future<bool> showOrRestart() async {
+    if (!_canRunNative || !_enabled) {
+      return false;
+    }
+    if (active) {
+      if (_auxiliary) {
+        _auxiliary = false;
+        await windowManager.hide();
+      }
+      _write({'event': 'focus'});
+      return true;
+    }
+    final restarted = await start();
+    if (restarted) {
+      await windowManager.hide();
+    }
+    return restarted;
+  }
+
+  // Fallback when Windows activates the hidden Flutter HWND (e.g., if GPUI had
+  // been closed while a remote session stayed open and user clicked tray/icon).
+  void onFocus() {
+    if (!_canRunNative || !_enabled || _auxiliary) {
+      return;
+    }
+    if (active) {
+      windowManager.hide();
+      _write({'event': 'focus'});
+    } else if (!_starting) {
+      windowManager.hide();
+      unawaited(start().then((ok) async {
+        if (ok) {
+          await rustDeskWinManager.registerActiveWindow(kWindowMainId);
+        } else {
+          await windowOnTop(null);
+        }
+      }));
+    }
+  }
+
+  bool closeAuxiliary() {
+    if (!active) {
+      return false;
+    }
+    _auxiliary = false;
+    windowManager.hide();
+    _write({'event': 'focus'});
+    _scheduleRefresh();
+    return true;
+  }
+
+  bool get _lanEnabled =>
+      !bind.isIncomingOnly() && gFFI.peerTabModel.isVisibleEnabled[2];
+  bool get _canChange => !bind.isDisableSettings();
+  bool get _passwordAllowed =>
+      !bind.isOutgoingOnly() &&
+      !mainGetBoolOptionSync(kOptionStopService) &&
+      bind.mainGetOptionSync(key: kOptionApproveMode) != 'click' &&
+      bind.mainGetOptionSync(key: kOptionVerificationMethod) !=
+          'use-permanent-password';
+
+  List<String> get _modes => [
+        'desktop',
+        'file',
+        if (!isTerminalMenuHidden()) 'terminal',
+        if (!isViewCameraMenuHidden()) 'camera',
+        if (!isTcpTunnelingMenuHidden()) 'tcp',
+      ];
+
+  static const Map<String, List<String>> choices = {
+    kCommConfKeyTheme: ['system', 'light', 'dark'],
+    kOptionKeyboardMode: [kKeyMapMode, kKeyTranslateMode, kKeyLegacyMode],
+    'custom-fps': ['30', '60', '120', '144'],
+    kOptionImageQuality: ['low', 'balanced', 'best', 'custom'],
+    kOptionViewStyle: ['original', 'adaptive'],
+    kOptionScrollStyle: [
+      kRemoteScrollStyleAuto,
+      kRemoteScrollStyleBar,
+      kRemoteScrollStyleEdge,
+    ],
+    kOptionCodecPreference: ['auto', 'vp8', 'vp9', 'av1', 'h264', 'h265'],
+  };
+
+  static const List<(String key, String label, bool server)> _generalToggles = [
+    (kOptionEnableHwcodec, '启用硬件编解码', true),
+    (kOptionDirectxCapture, '使用 DirectX 屏幕采集', true),
+    (kOptionEnableAbr, '自适应码率 (ABR)', true),
+    (kOptionTextureRender, '使用纹理渲染', false),
+    (kOptionD3DRender, '使用 D3D 硬件渲染', false),
+    (kOptionEnableTcpPunch, '启用 TCP 打洞直连', false),
+    (kOptionEnableUdpPunch, '启用 UDP 打洞直连', false),
+    (kOptionEnableIpv6Punch, '启用 IPv6 P2P 直连', false),
+    (kOptionEnableWebrtc, '启用 WebRTC P2P 直连', false),
+    (kOptionOpenNewConnInTabs, '在新标签页打开连接', false),
+    (kOptionEnableConfirmClosingTabs, '关闭多个标签页前确认', false),
+    (kOptionAllowUnicodeInput, '启用 Unicode 输入', false),
+    (kOptionAllowSyncClipboardBetweenSessions, '多会话间同步剪贴板', false),
+    (kOptionKeepAwakeDuringOutgoingSessions, '发起远控时保持屏幕常亮', false),
+    (kOptionEnableCheckUpdate, '启动时检查更新', false),
+    (kOptionAllowAutoUpdate, '自动安装更新', true),
+  ];
+
+  static const List<(String key, String label)> _permissionToggles = [
+    (kOptionEnableKeyboard, '允许键鼠控制'),
+    (kOptionEnableClipboard, '允许同步剪贴板'),
+    (kOptionEnableFileTransfer, '允许文件传输'),
+    (kOptionEnableAudio, '允许音频传输'),
+    (kOptionEnableCamera, '允许访问摄像头'),
+    (kOptionEnableTerminal, '允许远程终端'),
+    (kOptionEnableTunnel, '允许 TCP 隧道'),
+    (kOptionEnableRemoteRestart, '允许远程重启'),
+    (kOptionEnableRecordSession, '允许录制会话'),
+    (kOptionEnableBlockInput, '允许阻止本机键鼠输入'),
+    (kOptionAllowRemoteConfigModification, '允许远程修改本机配置'),
+  ];
+
+  String _normalizeOption(String raw, List<String> allowed, String fallback) {
+    final trimmed = raw.trim();
+    if (allowed.contains(trimmed)) {
+      return trimmed;
+    }
+    return fallback;
+  }
+
+  List<String> _availableCodecs() {
+    final list = <String>['auto', 'vp8', 'vp9', 'av1'];
+    try {
+      final raw = bind.mainSupportedHwdecodings();
+      if (raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          if (decoded['h264'] == true) {
+            list.add('h264');
+          }
+          if (decoded['h265'] == true) {
+            list.add('h265');
+          }
+        }
+      }
+    } catch (_) {}
+    return list;
+  }
+
+  String _formatFullscreenShortcut() {
+    final bindings = gpui_shortcuts.ShortcutModel.readBindings();
+    for (final b in bindings) {
+      if (b['action'] == gpui_sc_const.kShortcutActionToggleFullscreen) {
+        final mods = (b['mods'] is List)
+            ? (b['mods'] as List).whereType<String>().toList()
+            : <String>[];
+        final key = (b['key'] as String? ?? '').toUpperCase();
+        if (key.isEmpty) {
+          return '未绑定';
+        }
+        final parts = <String>[
+          for (final m in mods)
+            if (m == 'primary' || m == 'ctrl')
+              'Ctrl'
+            else if (m == 'alt')
+              'Alt'
+            else if (m == 'shift')
+              'Shift',
+          key.replaceFirst('DIGIT', ''),
+        ];
+        return parts.join(' + ');
+      }
+    }
+    return '未绑定';
+  }
+
+  Future<void> _refresh() async {
+    if (_loading || !active) {
+      return;
+    }
+    _loading = true;
+    try {
+      final model = gFFI.serverModel;
+      final stopped = mainGetBoolOptionSync(kOptionStopService);
+      SvcStatus status = stateGlobal.svcStatus.value;
+      try {
+        final rawStatus =
+            jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
+        final numVal = rawStatus['status_num'] as int? ?? -1;
+        status = numVal == 1
+            ? SvcStatus.ready
+            : numVal == 0
+                ? SvcStatus.connecting
+                : SvcStatus.notReady;
+        if (stateGlobal.svcStatus.value != status) {
+          stateGlobal.svcStatus.value = status;
+        }
+      } catch (_) {}
+
+      final localId = model.serverId.text;
+      final password = _passwordAllowed ? model.serverPasswd.text : '';
+      final changed = _lastPassword != password;
+      _lastPassword = password;
+
+      final favs = (await bind.mainGetFav()).toSet();
+      final peers = <String, Map<String, dynamic>>{};
+      void collect(List<gpui_peer.Peer> list, String source) {
+        for (final p in list) {
+          if (p.id.isEmpty || p.id == '...') {
+            continue;
+          }
+          final item = peers.putIfAbsent(
+            p.id,
+            () => <String, dynamic>{
+              'id': p.id,
+              'alias': p.alias,
+              'hostname': p.hostname,
+              'username': p.username,
+              'platform': p.platform,
+              'favorite': favs.contains(p.id),
+            },
+          );
+          if ((item['alias'] as String? ?? '').isEmpty && p.alias.isNotEmpty) {
+            item['alias'] = p.alias;
+          }
+          if ((item['hostname'] as String? ?? '').isEmpty &&
+              p.hostname.isNotEmpty) {
+            item['hostname'] = p.hostname;
+          }
+          if ((item['username'] as String? ?? '').isEmpty &&
+              p.username.isNotEmpty) {
+            item['username'] = p.username;
+          }
+          if ((item['platform'] as String? ?? '').isEmpty &&
+              p.platform.isNotEmpty) {
+            item['platform'] = p.platform;
+          }
+          item[source] = true;
+          if (p.online) {
+            item['online'] = true;
+          }
+        }
+      }
+
+      if (!bind.isIncomingOnly()) {
+        collect(gFFI.recentPeersModel.peers, 'recent');
+        collect(gFFI.favoritePeersModel.peers, 'saved');
+        if (_lanEnabled) {
+          collect(gFFI.lanPeersModel.peers, 'lan');
+        }
+        for (final id in favs) {
+          peers.putIfAbsent(
+            id,
+            () => <String, dynamic>{
+              'id': id,
+              'alias': '',
+              'hostname': '',
+              'username': '',
+              'platform': '',
+              'favorite': true,
+            },
+          );
+        }
+      }
+
+      final tabs = gFFI.peerTabModel.isVisibleEnabled;
+      final signedIn = !bind.isIncomingOnly() && gFFI.userModel.isLogin;
+      if (signedIn && tabs[3]) {
+        collect(gFFI.abModel.currentAbPeers, 'book');
+      }
+      if (signedIn && tabs[4]) {
+        collect(gFFI.groupModel.peers, 'group');
+      }
+      if (_tick % 10 == 1 && peers.isNotEmpty) {
+        bind.queryOnlines(ids: peers.keys.take(100).toList(growable: false));
+      }
+
+      if (_cachedBuildDate.isEmpty) {
+        _cachedBuildDate = await bind.mainGetBuildDate();
+      }
+      if (_cachedFingerprint.isEmpty) {
+        _cachedFingerprint = await bind.mainGetFingerprint();
+      }
+      if (_cachedLicense.isEmpty) {
+        _cachedLicense = await bind.mainGetLicense();
+      }
+
+      final installed = bind.mainIsInstalled();
+      final incomingOnly = bind.isIncomingOnly();
+      final outgoingOnly = bind.isOutgoingOnly();
+      final hwcodecAvailable = bind.mainHasHwcodec() || bind.mainHasVram();
+
+      final generalList = <Map<String, dynamic>>[];
+      for (final item in _generalToggles) {
+        final key = item.$1;
+        final label = item.$2;
+        final isServer = item.$3;
+        if (key == kOptionEnableHwcodec && !hwcodecAvailable) {
+          continue;
+        }
+        if (key == kOptionAllowAutoUpdate && !installed) {
+          continue;
+        }
+        if (outgoingOnly &&
+            (key == kOptionEnableAbr || key == kOptionDirectxCapture)) {
+          continue;
+        }
+        if (incomingOnly &&
+            (key == kOptionTextureRender ||
+                key == kOptionD3DRender ||
+                key == kOptionEnableTcpPunch ||
+                key == kOptionEnableUdpPunch ||
+                key == kOptionEnableIpv6Punch ||
+                key == kOptionEnableWebrtc ||
+                key == kOptionOpenNewConnInTabs ||
+                key == kOptionEnableConfirmClosingTabs ||
+                key == kOptionAllowUnicodeInput ||
+                key == kOptionAllowSyncClipboardBetweenSessions ||
+                key == kOptionKeepAwakeDuringOutgoingSessions)) {
+          continue;
+        }
+        final enabled = key == kOptionTextureRender
+            ? bind.mainGetUseTextureRender()
+            : isServer
+                ? mainGetBoolOptionSync(key)
+                : mainGetLocalBoolOptionSync(key);
+        generalList.add({
+          'key': key,
+          'label': label,
+          'enabled': enabled,
+          'locked': isOptionFixed(key),
+        });
+      }
+
+      final permList = <Map<String, dynamic>>[
+        for (final p in _permissionToggles)
+          {
+            'key': p.$1,
+            'label': p.$2,
+            'enabled': mainGetBoolOptionSync(p.$1),
+            'locked': isOptionFixed(p.$1),
+          },
+      ];
+
+      Map<String, dynamic> serverOpts = {};
+      try {
+        serverOpts = jsonDecode(await bind.mainGetOptions()) as Map<String, dynamic>;
+      } catch (_) {}
+      final srvCfg = ServerConfig.fromOptions(serverOpts);
+      final socks = await bind.mainGetSocks();
+      final proxyHost = socks.isNotEmpty ? socks[0] : '';
+      final proxyUser = socks.length >= 2 ? socks[1] : '';
+
+      final books = <Map<String, String>>[];
+      if (signedIn && tabs[3]) {
+        for (final name in gFFI.abModel.addressbooks.keys) {
+          books.add({
+            'id': name,
+            'name': gFFI.abModel.translatedName(name),
+          });
+        }
+      }
+
+      final rawFps = bind.mainGetUserDefaultOption(key: 'custom-fps');
+      final fpsInt = double.tryParse(rawFps)?.round().toString() ?? '60';
+      final fpsNorm = _normalizeOption(fpsInt, choices['custom-fps']!, '60');
+      final qualityNorm = _normalizeOption(
+        bind.mainGetUserDefaultOption(key: kOptionImageQuality),
+        choices[kOptionImageQuality]!,
+        'balanced',
+      );
+      final codecs = _availableCodecs();
+      final codecNorm = _normalizeOption(
+        bind.mainGetUserDefaultOption(key: kOptionCodecPreference),
+        codecs,
+        'auto',
+      );
+      final viewNorm = _normalizeOption(
+        bind.mainGetUserDefaultOption(key: kOptionViewStyle),
+        choices[kOptionViewStyle]!,
+        'original',
+      );
+      final scrollNorm = _normalizeOption(
+        bind.mainGetUserDefaultOption(key: kOptionScrollStyle),
+        choices[kOptionScrollStyle]!,
+        kRemoteScrollStyleAuto,
+      );
+      final keyboardNorm = _normalizeOption(
+        bind.mainGetUserDefaultOption(key: kOptionKeyboardMode),
+        choices[kOptionKeyboardMode]!,
+        kKeyMapMode,
+      );
+
+      final data = <String, dynamic>{
+        'id': outgoingOnly || localId == translate('Generating ...')
+            ? ''
+            : localId.replaceAll(RegExp(r'\s'), ''),
+        'status': stopped
+            ? 'stopped'
+            : status == SvcStatus.ready
+                ? 'ready'
+                : status == SvcStatus.connecting
+                    ? 'connecting'
+                    : 'offline',
+        'password': password.isNotEmpty &&
+            password != '-' &&
+            password != translate('Generating ...'),
+        'preset': !outgoingOnly && await bind.isPresetPassword(),
+        'permanent_password_set': !outgoingOnly &&
+            (await bind.mainGetCommon(key: 'permanent-password-set')) == 'true',
+        'incoming': incomingOnly,
+        'outgoing': outgoingOnly,
+        'settings': _canChange,
+        'install': !bind.isDisableInstallation() && !installed,
+        'installed': installed,
+        'version': await bind.mainGetVersion(),
+        'build_date': _cachedBuildDate,
+        'fingerprint': _cachedFingerprint,
+        'license': _cachedLicense,
+        'update':
+            stateGlobal.updateUrl.value.isEmpty ? '' : bind.mainGetNewVersion(),
+        'theme': MyTheme.getThemeModePreference().name,
+        'dark': MyTheme.currentThemeMode() == ThemeMode.dark,
+        'modes': _modes,
+        'tabs': tabs,
+        'account_disabled': bind.isDisableAccount(),
+        'account': signedIn,
+        'user_name': signedIn ? gFFI.userModel.userName.value : '',
+        'user_display': signedIn ? gFFI.userModel.displayNameOrUserName : '',
+        'book_name': signedIn && tabs[3]
+            ? gFFI.abModel.translatedName(gFFI.abModel.currentName.value)
+            : '',
+        'book_id': signedIn && tabs[3] ? gFFI.abModel.currentName.value : '',
+        'books': books,
+        'book_busy': signedIn && tabs[3] && gFFI.abModel.currentAbLoading.value,
+        'group_busy': signedIn && tabs[4] && gFFI.groupModel.groupLoading.value,
+        'book_error': signedIn && tabs[3]
+            ? (gFFI.abModel.abPullError.value.isNotEmpty
+                ? gFFI.abModel.abPullError.value
+                : gFFI.userModel.networkError.value)
+            : '',
+        'group_error': signedIn && tabs[4]
+            ? (gFFI.groupModel.groupLoadError.value.isNotEmpty
+                ? gFFI.groupModel.groupLoadError.value
+                : gFFI.userModel.networkError.value)
+            : '',
+        'peers': peers.values.toList(),
+        'loaded': _loaded || incomingOnly,
+        'quality': qualityNorm,
+        'bitrate': double.tryParse(
+                    bind.mainGetUserDefaultOption(key: 'custom_image_quality'))
+                ?.round() ??
+            50,
+        'codec': codecNorm,
+        'codecs': codecs,
+        'keyboard': keyboardNorm,
+        'fps': fpsNorm,
+        'view': viewNorm,
+        'scroll': scrollNorm,
+        'defaults': [
+          for (final option in gpui_defaults.otherDefaultSettings())
+            {
+              'key': option.$2,
+              'label': translate(option.$1),
+              'enabled':
+                  gpui_defaults.getOtherDefaultSettingOption(option.$2) == 'Y',
+              'locked': gpui_defaults.isOtherDefaultSettingReadOnly(option.$2),
+            },
+        ],
+        'general': generalList,
+        'shortcuts_enabled': gpui_shortcuts.ShortcutModel.isEnabled(),
+        'shortcuts_passthrough': gpui_shortcuts.ShortcutModel.isPassThrough(),
+        'fullscreen_shortcut': _formatFullscreenShortcut(),
+        'security_locked': installed && !_securityUnlocked,
+        'security_pin': installed &&
+            !isUnlockPinDisabled() &&
+            bind.mainGetUnlockPin().isNotEmpty,
+        'access_mode': bind.mainGetOptionSync(key: kOptionAccessMode),
+        'approve_mode': model.approveMode,
+        'verification': model.verificationMethod,
+        'otp_length': model.temporaryPasswordLength,
+        'otp_numeric': model.allowNumericOneTimePassword,
+        'direct_ip': mainGetBoolOptionSync(kOptionDirectServer),
+        'direct_port': bind.mainGetOptionSync(key: kOptionDirectAccessPort),
+        'deny_lan': !mainGetBoolOptionSync(kOptionEnableLanDiscovery),
+        'keep_awake_in':
+            mainGetBoolOptionSync(kOptionKeepAwakeDuringIncomingSessions),
+        'permissions': permList,
+        'server_id': srvCfg.idServer,
+        'server_relay': srvCfg.relayServer,
+        'server_api': srvCfg.apiServer,
+        'server_key': srvCfg.key,
+        'use_websocket': mainGetBoolOptionSync(kOptionAllowWebSocket),
+        'disable_udp': bind.mainGetOptionSync(key: kOptionDisableUdp) == 'Y',
+        'proxy_host': proxyHost,
+        'proxy_user': proxyUser,
+        'fixed': [
+          ...choices.keys,
+          kOptionStopService,
+          'custom_image_quality',
+          kOptionAccessMode,
+          kOptionApproveMode,
+          kOptionVerificationMethod,
+          kOptionAllowNumericOneTimePassword,
+          kOptionDirectServer,
+          kOptionDirectAccessPort,
+          kOptionEnableLanDiscovery,
+          kOptionKeepAwakeDuringIncomingSessions,
+          kOptionAllowWebSocket,
+          kOptionDisableUdp,
+        ].where((k) => isOptionFixed(k)).toList(),
+      };
+      final frame = jsonEncode(data);
+      if (frame != _lastFrame || changed) {
+        _write({'event': 'state', 'data': data, 'changed': changed});
+        _lastFrame = frame;
+      }
+      if ((_tick++ % 15 == 1) && !_loaded) {
+        bind.mainLoadRecentPeers();
+      }
+    } catch (_) {
+      if (_lastFrame.isEmpty) {
+        _process?.kill();
+      }
+    } finally {
+      _loading = false;
+    }
+  }
+
+  Future<bool> _allowed() async {
+    if (!await canBeBlocked()) {
+      return true;
+    }
+    final start = DateTime.now().millisecondsSinceEpoch;
+    await bind.mainCheckMouseTime();
+    await Future.delayed(const Duration(milliseconds: 120));
+    return start - await bind.mainGetMouseTime() >= 120;
+  }
+
+  Future<void> _handle(Process sender, Map<String, dynamic> msg) async {
+    final op = msg['op'];
+    final reply = <String, dynamic>{
+      'event': 'reply',
+      'op': op,
+      if (msg['req'] != null) 'req': msg['req'],
+    };
+    try {
+      final isReadOnly = op == 'discover' ||
+          op == 'loadBook' ||
+          op == 'selectBook' ||
+          op == 'loadGroup' ||
+          op == 'check' ||
+          op == 'copyId' ||
+          op == 'copyText';
+      if (!isReadOnly && !await _allowed()) {
+        reply.addAll({'error': true, 'text': '当前远程会话无权操作本机设置'});
+        return;
+      }
+      if (_process != sender || !active) {
+        return;
+      }
+      final id = (msg['id'] as String? ?? '').replaceAll(RegExp(r'\s'), '');
+      final value = (msg['value'] as String? ?? '').trim();
+      final key = msg['key'] as String? ?? '';
+      final mode = msg['mode'] as String? ?? '';
+      final known = id.isNotEmpty &&
+          [gFFI.recentPeersModel, gFFI.favoritePeersModel, gFFI.lanPeersModel]
+              .any((m) => m.peers.any((p) => p.id == id));
+
+      switch (op) {
+        case 'connect':
+          if (bind.isIncomingOnly() ||
+              !_modes.contains(mode) ||
+              id.isEmpty ||
+              id.length > 256 ||
+              id.contains(RegExp(r'[\x00-\x1f]'))) {
+            throw StateError('id');
+          }
+          final source = msg['source'];
+          if (source == 'book' || source == 'group') {
+            final book = source == 'book';
+            if (!gFFI.userModel.isLogin ||
+                !gFFI.peerTabModel.isVisibleEnabled[book ? 3 : 4]) {
+              throw StateError('disabled');
+            }
+            final list =
+                book ? gFFI.abModel.currentAbPeers : gFFI.groupModel.peers;
+            final peer = list.firstWhere((p) => p.id == id);
+            gpui_cards.connectInPeerTab(
+              Get.context!,
+              peer,
+              book ? gpui_tabs.PeerTabIndex.ab : gpui_tabs.PeerTabIndex.group,
+              isFileTransfer: mode == 'file',
+              isTerminal: mode == 'terminal',
+              isTcpTunneling: mode == 'tcp',
+              isViewCamera: mode == 'camera',
+              loginMethod: msg['approval'] == true ? 'request-approval' : '',
+            );
+            break;
+          }
+          await connect(
+            Get.context!,
+            id,
+            isFileTransfer: mode == 'file',
+            isTerminal: mode == 'terminal',
+            isViewCamera: mode == 'camera',
+            isTcpTunneling: mode == 'tcp',
+            loginMethod: msg['approval'] == true ? 'request-approval' : '',
+          );
+          break;
+        case 'loadBook':
+        case 'loadGroup':
+          final book = op == 'loadBook';
+          if (bind.isIncomingOnly() ||
+              !gFFI.userModel.isLogin ||
+              !gFFI.peerTabModel.isVisibleEnabled[book ? 3 : 4]) {
+            throw StateError('disabled');
+          }
+          if (book) {
+            await gFFI.abModel.pullAb(force: null, quiet: true);
+          } else {
+            await gFFI.groupModel.pull(force: false, quiet: true);
+          }
+          break;
+        case 'selectBook':
+          if (bind.isIncomingOnly() ||
+              !gFFI.userModel.isLogin ||
+              !gFFI.peerTabModel.isVisibleEnabled[3]) {
+            throw StateError('disabled');
+          }
+          final name = msg['name'] as String? ?? '';
+          if (name.isEmpty) {
+            throw StateError('name');
+          }
+          await gFFI.abModel.setCurrentName(name);
+          break;
+        case 'discover':
+          if (!_lanEnabled) {
+            throw StateError('lan');
+          }
+          await bind.mainLoadLanPeers();
+          await bind.mainDiscover();
+          break;
+        case 'favorite':
+          final favs = (await bind.mainGetFav()).toList();
+          if (msg['add'] == true) {
+            if (!known) {
+              throw StateError('unknown');
+            }
+            if (!favs.contains(id)) {
+              favs.add(id);
+            }
+          } else {
+            favs.remove(id);
+          }
+          await bind.mainStoreFav(favs: favs);
+          await bind.mainLoadFavPeers();
+          break;
+        case 'rename':
+          if (!known || value.length > 128) {
+            throw StateError('alias');
+          }
+          await bind.mainSetPeerAlias(id: id, alias: value);
+          await bind.mainLoadRecentPeers();
+          await bind.mainLoadFavPeers();
+          reply['text'] = value.isEmpty ? '已清除备注' : '已保存备注';
+          break;
+        case 'remove':
+          if (!gFFI.recentPeersModel.peers.any((p) => p.id == id)) {
+            throw StateError('missing');
+          }
+          await bind.mainRemovePeer(id: id);
+          await bind.mainLoadRecentPeers();
+          await bind.mainLoadFavPeers();
+          reply['text'] = '已删除设备记录';
+          break;
+        case 'copyId':
+          if (bind.isOutgoingOnly()) {
+            throw StateError('outgoing');
+          }
+          final myId = await bind.mainGetMyId();
+          if (myId.isEmpty) {
+            throw StateError('empty');
+          }
+          await Clipboard.setData(ClipboardData(text: myId));
+          reply['text'] = '已复制本机 ID';
+          break;
+        case 'copyText':
+          final text = msg['text'] as String? ?? '';
+          final label = msg['label'] as String? ?? '已复制';
+          if (text.isEmpty || text.length > 512) {
+            throw StateError('copy');
+          }
+          await Clipboard.setData(ClipboardData(text: text));
+          reply['text'] = label;
+          break;
+        case 'copyPassword':
+        case 'reveal':
+        case 'refreshPassword':
+          if (!_passwordAllowed) {
+            throw StateError('disabled');
+          }
+          if (op == 'refreshPassword') {
+            await bind.mainUpdateTemporaryPassword();
+            reply['text'] = '已刷新一次性密码';
+          } else {
+            final pass = await bind.mainGetTemporaryPassword();
+            if (!_passwordAllowed || pass.isEmpty || pass == '-') {
+              throw StateError('unavailable');
+            }
+            if (op == 'copyPassword') {
+              await Clipboard.setData(ClipboardData(text: pass));
+              reply['text'] = '已复制一次性密码';
+            } else {
+              reply['password'] = pass;
+              reply['request'] = msg['request'];
+            }
+          }
+          break;
+        case 'resume':
+        case 'serviceToggle':
+          if (!_canChange ||
+              isOptionFixed(kOptionStopService) ||
+              bind.isOutgoingOnly()) {
+            throw StateError('disabled');
+          }
+          final startSvc = op == 'resume' ? true : (msg['start'] == true);
+          await start_service(startSvc);
+          reply['text'] = startSvc ? '正在启动服务' : '已请求停止服务';
+          break;
+        case 'toggle':
+          if (!_canChange ||
+              bind.isIncomingOnly() ||
+              !gpui_defaults
+                  .otherDefaultSettings()
+                  .any((item) => item.$2 == key) ||
+              gpui_defaults.isOtherDefaultSettingReadOnly(key) ||
+              msg['enabled'] is! bool) {
+            throw StateError('toggle');
+          }
+          await gpui_defaults.setOtherDefaultSettingOption(
+            key,
+            msg['enabled'] == true
+                ? 'Y'
+                : key == kOptionEnableFileCopyPaste
+                    ? 'N'
+                    : defaultOptionNo,
+          );
+          break;
+        case 'generalToggle':
+          if (!_canChange || msg['enabled'] is! bool || isOptionFixed(key)) {
+            throw StateError('generalToggle');
+          }
+          final match =
+              _generalToggles.where((e) => e.$1 == key).toList(growable: false);
+          if (match.isEmpty) {
+            throw StateError('generalToggle');
+          }
+          final enabled = msg['enabled'] as bool;
+          final isServer = match.first.$3;
+          if (key == kOptionTextureRender) {
+            await bind.mainSetLocalOption(
+              key: key,
+              value: enabled ? 'Y' : 'N',
+            );
+          } else if (isServer) {
+            await mainSetBoolOption(key, enabled);
+            if (key == kOptionEnableHwcodec && enabled) {
+              bind.mainCheckHwcodec();
+            }
+          } else {
+            await mainSetLocalBoolOption(key, enabled);
+          }
+          break;
+        case 'shortcutOption':
+          if (!_canChange || bind.isIncomingOnly()) {
+            throw StateError('shortcut');
+          }
+          final kind = msg['kind'] as String? ?? '';
+          if (kind == 'enabled' && msg['value'] is bool) {
+            await gpui_shortcuts.ShortcutModel.setEnabled(msg['value'] as bool);
+          } else if (kind == 'passthrough' && msg['value'] is bool) {
+            await gpui_shortcuts.ShortcutModel.setPassThrough(
+              msg['value'] as bool,
+            );
+          } else if (kind == 'reset') {
+            final raw = bind.mainGetLocalOption(
+              key: gpui_sc_const.kShortcutLocalConfigKey,
+            );
+            Map<String, dynamic> obj = {};
+            if (raw.isNotEmpty) {
+              try {
+                obj = jsonDecode(raw) as Map<String, dynamic>;
+              } catch (_) {
+                obj = {};
+              }
+            }
+            obj['enabled'] = true;
+            obj['bindings'] = gpui_sc_utils.filterDefaultBindingsForPlatform(
+              jsonDecode(bind.mainGetDefaultKeyboardShortcuts()) as List,
+              gpui_shortcuts.ShortcutModel.currentPlatformCapabilities(),
+            );
+            await bind.mainSetLocalOption(
+              key: gpui_sc_const.kShortcutLocalConfigKey,
+              value: jsonEncode(obj),
+            );
+            bind.mainReloadKeyboardShortcuts();
+            reply['text'] = '快捷键已恢复默认 (Ctrl + Alt + F)';
+          } else if (kind == 'configure') {
+            _auxiliary = true;
+            gpui_settings.DesktopSettingPage.switch2page(
+              gpui_settings.SettingsTabKey.general,
+            );
+            await windowOnTop(null);
+          } else {
+            throw StateError('shortcut');
+          }
+          break;
+        case 'unlockSecurity':
+          if (!_canChange) {
+            throw StateError('disabled');
+          }
+          if (!bind.mainIsInstalled() || _securityUnlocked) {
+            _securityUnlocked = true;
+            break;
+          }
+          final unlockPin = bind.mainGetUnlockPin();
+          if (unlockPin.isEmpty || isUnlockPinDisabled()) {
+            final ok = await callMainCheckSuperUserPermission();
+            if (ok) {
+              _securityUnlocked = true;
+              reply['text'] = '已解锁安全与网络设置';
+            } else {
+              reply.addAll({'error': true, 'text': '未通过管理员权限验证'});
+            }
+          } else {
+            final entered = (msg['pin'] as String? ?? '').trim();
+            if (entered.isNotEmpty && entered == unlockPin) {
+              _securityUnlocked = true;
+              reply['text'] = '已解锁安全与网络设置';
+            } else {
+              reply.addAll({'error': true, 'text': 'PIN 码验证失败'});
+            }
+          }
+          break;
+        case 'securityOption':
+          if (!_canChange ||
+              bind.isOutgoingOnly() ||
+              (bind.mainIsInstalled() && !_securityUnlocked)) {
+            throw StateError('locked');
+          }
+          if (key == kOptionAccessMode) {
+            if (!['', 'full', 'view'].contains(value) || isOptionFixed(key)) {
+              throw StateError('access_mode');
+            }
+            await bind.mainSetOption(key: kOptionAccessMode, value: value);
+          } else if (key == kOptionApproveMode) {
+            if (!['password', 'click', defaultOptionApproveMode]
+                    .contains(value) ||
+                isOptionFixed(key)) {
+              throw StateError('approve_mode');
+            }
+            await gFFI.serverModel.setApproveMode(value);
+            await gFFI.serverModel.updatePasswordModel();
+          } else if (key == kOptionVerificationMethod) {
+            if (![
+                  gpui_server.kUseTemporaryPassword,
+                  gpui_server.kUsePermanentPassword,
+                  gpui_server.kUseBothPasswords,
+                ].contains(value) ||
+                isOptionFixed(key)) {
+              throw StateError('verification');
+            }
+            await gFFI.serverModel.setVerificationMethod(value);
+            await gFFI.serverModel.updatePasswordModel();
+          } else if (key == 'temporary-password-length') {
+            if (!['6', '8', '10'].contains(value)) {
+              throw StateError('otp_length');
+            }
+            await gFFI.serverModel.setTemporaryPasswordLength(value);
+            await gFFI.serverModel.updatePasswordModel();
+          } else if (key == kOptionAllowNumericOneTimePassword) {
+            if (isOptionFixed(key)) {
+              throw StateError('fixed');
+            }
+            await mainSetBoolOption(key, value == 'Y');
+            await gFFI.serverModel.updatePasswordModel();
+          } else if (key == kOptionDirectServer ||
+              key == kOptionKeepAwakeDuringIncomingSessions) {
+            if (isOptionFixed(key)) {
+              throw StateError('fixed');
+            }
+            await mainSetBoolOption(key, value == 'Y');
+          } else if (key == kOptionEnableLanDiscovery) {
+            if (isOptionFixed(key)) {
+              throw StateError('fixed');
+            }
+            // UI sends deny_lan = true -> enable-lan-discovery = false
+            await mainSetBoolOption(key, value != 'Y');
+          } else if (key == kOptionDirectAccessPort) {
+            if (isOptionFixed(key)) {
+              throw StateError('fixed');
+            }
+            final port = int.tryParse(value);
+            if (value.isNotEmpty &&
+                (port == null || port < 1 || port > 65535)) {
+              reply.addAll({'error': true, 'text': '端口号须在 1–65535 之间'});
+              return;
+            }
+            await bind.mainSetOption(key: key, value: value);
+            reply['text'] = '已保存直连端口';
+          } else if (_permissionToggles.any((p) => p.$1 == key)) {
+            if (isOptionFixed(key)) {
+              throw StateError('fixed');
+            }
+            await mainSetBoolOption(key, value == 'Y');
+          } else {
+            throw StateError('securityOption');
+          }
+          break;
+        case 'setPermanentPassword':
+          if (!_canChange ||
+              bind.isOutgoingOnly() ||
+              isChangePermanentPasswordDisabled() ||
+              (bind.mainIsInstalled() && !_securityUnlocked)) {
+            throw StateError('locked');
+          }
+          final pass = (msg['password'] as String? ?? '').trim();
+          if (pass.isNotEmpty) {
+            final hasUpper = RegExp(r'[A-Z]').hasMatch(pass);
+            final hasLower = RegExp(r'[a-z]').hasMatch(pass);
+            final hasDigit = RegExp(r'[0-9]').hasMatch(pass);
+            if (pass.length < 8 || !hasUpper || !hasLower || !hasDigit) {
+              reply.addAll({
+                'error': true,
+                'text': '固定密码需至少 8 位，且包含大小写字母与数字',
+              });
+              return;
+            }
+          }
+          final ok =
+              await bind.mainSetPermanentPasswordWithResult(password: pass);
+          if (!ok) {
+            reply.addAll({'error': true, 'text': '设置固定密码失败'});
+            return;
+          }
+          await gFFI.serverModel.updatePasswordModel();
+          reply['text'] = pass.isEmpty ? '已清除固定密码' : '固定密码已更新';
+          break;
+        case 'saveNetwork':
+          if (!_canChange || (bind.mainIsInstalled() && !_securityUnlocked)) {
+            throw StateError('locked');
+          }
+          final idSrv = (msg['id_server'] as String? ?? '').trim();
+          final relaySrv = (msg['relay_server'] as String? ?? '').trim();
+          final apiSrv = (msg['api_server'] as String? ?? '').trim();
+          final srvKey = (msg['key'] as String? ?? '').trim();
+          final errs = [RxString(''), RxString(''), RxString('')];
+          final ok = await setServerConfig(
+            null,
+            errs,
+            ServerConfig(
+              idServer: idSrv,
+              relayServer: relaySrv,
+              apiServer: apiSrv,
+              key: srvKey,
+            ),
+          );
+          if (!ok) {
+            final firstErr = errs
+                .map((e) => e.value.trim())
+                .firstWhere((e) => e.isNotEmpty, orElse: () => '服务器配置无效');
+            reply.addAll({'error': true, 'text': firstErr});
+            return;
+          }
+          reply['text'] = idSrv.isEmpty && relaySrv.isEmpty && srvKey.isEmpty
+              ? '已恢复默认服务器配置'
+              : '网络服务器配置已保存';
+          break;
+        case 'networkToggle':
+          if (!_canChange ||
+              (bind.mainIsInstalled() && !_securityUnlocked) ||
+              msg['enabled'] is! bool ||
+              isOptionFixed(key)) {
+            throw StateError('networkToggle');
+          }
+          final enabled = msg['enabled'] as bool;
+          if (key == kOptionAllowWebSocket) {
+            await mainSetBoolOption(key, enabled);
+          } else if (key == kOptionDisableUdp) {
+            await bind.mainSetOption(key: key, value: enabled ? 'Y' : 'N');
+          } else {
+            throw StateError('networkToggle');
+          }
+          break;
+        case 'saveProxy':
+          if (!_canChange || (bind.mainIsInstalled() && !_securityUnlocked)) {
+            throw StateError('locked');
+          }
+          final host = (msg['host'] as String? ?? '').trim();
+          final user = (msg['user'] as String? ?? '').trim();
+          final pass = (msg['pass'] as String? ?? '').trim();
+          if (host.isNotEmpty) {
+            final domainPort =
+                host.contains('://') ? host.split('://')[1] : host;
+            final err = await bind.mainTestIfValidServer(
+              server: domainPort,
+              testWithProxy: false,
+            );
+            if (err.isNotEmpty) {
+              reply.addAll({'error': true, 'text': translate(err)});
+              return;
+            }
+          }
+          await bind.mainSetSocks(proxy: host, username: user, password: pass);
+          reply['text'] = host.isEmpty ? '已清除代理设置' : '代理设置已保存';
+          break;
+        case 'login':
+          if (bind.isDisableAccount()) {
+            throw StateError('disabled');
+          }
+          final username = (msg['username'] as String? ?? '').trim();
+          final pass = msg['password'] as String? ?? '';
+          if (username.isEmpty || pass.isEmpty) {
+            reply.addAll({'error': true, 'text': '请输入用户名和密码'});
+            return;
+          }
+          final apiUrl = await bind.mainGetApiServer();
+          if (apiUrl.trim().isEmpty) {
+            reply.addAll({'error': true, 'text': '请先在网络设置中配置 API 服务器'});
+            return;
+          }
+          final req = gpui_hbbs.LoginRequest(
+            username: username,
+            password: pass,
+            id: await bind.mainGetMyId(),
+            uuid: await bind.mainGetUuid(),
+            autoLogin: true,
+            type: gpui_hbbs.HttpType.kAuthReqTypeAccount,
+          );
+          final resp = await gFFI.userModel.login(req);
+          if (resp.type == gpui_hbbs.HttpType.kAuthResTypeToken &&
+              resp.access_token != null) {
+            await bind.mainSetLocalOption(
+              key: 'access_token',
+              value: resp.access_token!,
+            );
+            gFFI.userModel.refreshCurrentUser();
+            reply['text'] = '登录成功';
+          } else {
+            // 2FA or email verification required: open full login dialog cleanly
+            _auxiliary = true;
+            await windowOnTop(null);
+            unawaited(gpui_login.loginDialog());
+            reply['text'] = '请在验证窗口完成二次验证';
+          }
+          break;
+        case 'logout':
+          if (!gFFI.userModel.isLogin) {
+            break;
+          }
+          await gFFI.userModel.logOut();
+          reply['text'] = '已退出登录';
+          break;
+        case 'bitrate':
+          final amount = int.tryParse(value);
+          if (!_canChange ||
+              bind.isIncomingOnly() ||
+              isOptionFixed('custom_image_quality') ||
+              amount == null ||
+              amount < kMinQuality ||
+              amount > kMaxMoreQuality) {
+            throw StateError('quality');
+          }
+          await bind.mainSetUserDefaultOption(
+            key: 'custom_image_quality',
+            value: amount.toString(),
+          );
+          break;
+        case 'setting':
+          if (!_canChange ||
+              choices[key]?.contains(value) != true ||
+              isOptionFixed(key)) {
+            throw StateError('setting');
+          }
+          if (key == kCommConfKeyTheme) {
+            await MyTheme.changeDarkMode(ThemeMode.values.byName(value));
+          } else {
+            if (bind.isIncomingOnly()) {
+              throw StateError('incoming');
+            }
+            await bind.mainSetUserDefaultOption(key: key, value: value);
+          }
+          break;
+        case 'check':
+          final result = await triggerManualUpdateCheck();
+          reply['error'] = result == null;
+          reply['text'] = result == null
+              ? '检查更新超时'
+              : result.isEmpty
+                  ? '已是最新版本'
+                  : '发现新版本 ${bind.mainGetNewVersion()}';
+          break;
+        case 'update':
+          if (stateGlobal.updateUrl.value.isEmpty) {
+            reply['text'] = '已是最新版本';
+            break;
+          }
+          if (bind.mainIsInstalled()) {
+            _auxiliary = true;
+            Get.find<gpui_tab.DesktopTabController>()
+                .jumpToByKey(kTabLabelHomePage);
+            await windowOnTop(null);
+            await gpui_update.handleUpdate(stateGlobal.updateUrl.value);
+          } else {
+            final ver = bind.mainGetNewVersion();
+            final uri = Uri.parse(
+              '$_updateBaseUrl/releases/download/$ver/BurgerRemote-$ver-windows-x86_64.exe',
+            );
+            await gpui_url.launchUrl(uri);
+            reply['text'] = '已打开新版本下载链接';
+          }
+          break;
+        case 'advanced':
+        case 'more':
+          if (op == 'advanced' && !_canChange) {
+            throw StateError('disabled');
+          }
+          _auxiliary = true;
+          if (op == 'advanced') {
+            final tabName = msg['tab'] as String? ?? '';
+            final target = switch (tabName) {
+              'safety' => gpui_settings.SettingsTabKey.safety,
+              'network' => gpui_settings.SettingsTabKey.network,
+              'display' => gpui_settings.SettingsTabKey.display,
+              'account' => gpui_settings.SettingsTabKey.account,
+              'printer' => gpui_settings.SettingsTabKey.printer,
+              'about' => gpui_settings.SettingsTabKey.about,
+              _ => gpui_settings.DesktopSettingPage.tabKeys.first,
+            };
+            gpui_settings.DesktopSettingPage.switch2page(target);
+          } else {
+            Get.find<gpui_tab.DesktopTabController>()
+                .jumpToByKey(kTabLabelHomePage);
+          }
+          await windowOnTop(null);
+          break;
+        case 'install':
+          if (bind.isDisableInstallation() || bind.mainIsInstalled()) {
+            throw StateError('disabled');
+          }
+          await rustDeskWinManager.closeAllSubWindows();
+          if (!bind.mainGotoInstall()) {
+            throw StateError('install');
+          }
+          break;
+        default:
+          throw StateError('unsupported');
+      }
+    } on gpui_hbbs.RequestException catch (e) {
+      reply.addAll({
+        'error': true,
+        'text': e.cause.isNotEmpty ? e.cause : '请求失败 (${e.statusCode})',
+      });
+    } catch (_) {
+      reply.addAll({'error': true, 'text': '操作未完成，请重试'});
+    } finally {
+      if (_process == sender && active) {
+        _write(reply);
+        unawaited(_refresh());
+      }
+    }
+  }
+}
+'''
+
+
+# Cargo-generated dependency lock, UTF-8 / zlib / base64. Update only via Cargo.
+GPUI_CARGO_LOCK = (
+    "eNrMvdtuY8mSJfieXxHIfqzDKL9fBmiggEY/9EsPMDOYl8KB4O5mLvEERSpJKm5fP8s2SYkiuSlF5GZhsupkiqQu293NzdZyN1v2"
+    "3z79Pw/zzac+X/An/Lc8b1ePZTtvZbH48ek/7nnJ67Jl+lR/fPofZX2/+vzHf/v0v7byrcsV/rPc8pLwcV+tPz2W5XNZfGKab+fL"
+    "+89/fOX1Zr5afvrvn9wff/znfz6V9qXc8z//+ceyPDLe/bMQrc1ivuQ/j773T/XZuM/mzz82q+d1G75vzffzzXb9498ettunzf/x"
+    "7/9+P98+PNfPbfX47+vnzXa2KMv7f2/yoJvP89Vsjkf6/ucf7YHbl83zo/wK6pVNjOxDsTEopVKMKisqCS+Dqs6ZWAp5q9gqk8g5"
+    "VrV3dj3lopv+8w/iJxnqss15g9/4n398+vN+/riY//mPP/45NrwFr82bsZnP6rOeeGjWKK2zj7m3QrkZnZLrvrkUNOmgoyPFKhgv"
+    "/zMhdK86h5STdapU7uXPkafnzcmypM9u4kevOuQeSyAXnTE2FFWUat7pmpzPWZMqzVn2LiSrS9fG5ehtqa7ZUmxRF1el9fvZvGNZ"
+    "8OX86YHXuy+fnjuX7fMaw5LXP3m9mv/kK6v3UDYPZzOgpzZMX7TvOuZGQTXnk6uppOZzyINBNhcMDLebVqJqClapos7BlWhriSX6"
+    "d6dgtcRzrMuSVo/DG6tl47vGi8Xwaj+8u+GRXiamrZ5+XJuZ1ayt1mUzx48cT5D+rD/biecncVBkncW/SsgupkIqZ9t1NjaRoZ5j"
+    "8yoqlYs31Tat4FUaxR5qq1mHi/PzyI/tYX1lhIv5/ZJp9pXbiQWEyfcAtZSVTa6loEy3NqcY4FGTsi1HeCSTOz41pZaMQdmMQVIt"
+    "ikhHHUOuFwfIfz2X7eraCJcE+6fZ9ieVbTkZpJ7cR3HGP9jWxrputdVVqdq0bcaQCgx77z2aQLoGq1NpkavB2HKstbrOXf15dRR3"
+    "mx+bLT/ePa1XT7zezs88l/7spzZLnTkanamS08rZ0kzMVcOrqm64Y02j9sEhwsROgQssMYqfjswBY7wcTxbz2q4t2Y+H1beTDac+"
+    "5zy1U1YhuqKJmFuNSucYk+bsPLGrtqbea9C9ZIsd57FErbvklY0SSK1Wo2u1rvPtuqx/nIzATW5seHKjsEuUCYgZtvugK5Hq2jN1"
+    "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"
+)
+# END GPUI DESKTOP
 
 
 if __name__ == "__main__":
