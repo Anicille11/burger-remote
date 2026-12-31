@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Apply Burger Remote v1.5.9 customizations to RustDesk 1.5.5 before building:
-1. Bump version to 1.5.9 (Cargo.toml, Cargo.lock, pubspec.yaml, portable) for clean semver auto-updates.
+"""Apply Burger Remote v1.5.10 customizations to RustDesk 1.5.5 before building:
+1. Bump version to 1.5.10 (Cargo.toml, Cargo.lock, pubspec.yaml, portable) for clean semver auto-updates.
 2. Hardcode self-hosted Rendezvous server and public key in hbb_common.
 3. Raise FPS cap to 144 Hz, out-of-the-box default 60 Hz, 30/60/120/144 segmented selector
    on Windows & Android, preserve last user FPS across all image quality presets and sessions,
@@ -16,8 +16,12 @@
    Start Menu / Desktop shortcuts, Windows Service display name, portable EXE metadata,
    and MSI installer ("Burger Remote Setup") while preserving ID/password/auto-update compatibility.
 8. Fix Windows fullscreen (handle maximized-before-fullscreen WS_MAXIMIZE quirk + 1-click topbar &
-   display menu buttons) and add native Win32 WM_INPUT 250Hz 3D FPS mouse + 1x1 ClipCursor lock +
+   display menu buttons) and add native Win32 WM_INPUT 3D FPS mouse + 1x1 ClipCursor lock +
    Parsec-style automatic 3D game relative mouse mode + simultaneous multi-button chords.
+9. Gaming high-bitrate & anti-stutter overhaul (10–25+ Mbps bitrate tiers, 60Hz HW encoder VBV
+   calibration, fast ABR recovery, Windows 1ms timeBeginPeriod frame pacing, persistent video
+   Tokio runtime, 2MB TCP buffers, smooth client auto-FPS, multi-thread decode) + out-of-the-box
+   configurable Ctrl+Alt+F fullscreen shortcut editable in Settings -> Keyboard Shortcuts.
 """
 
 import math
@@ -3557,8 +3561,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.9").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "77").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.10").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "78").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -4982,6 +4986,11 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_3d_game_raw_mouse_engine()
 
     # =========================================================================
+    # 8b. Gaming high-bitrate / anti-stutter streaming pipeline & Ctrl+Alt+F shortcut
+    # =========================================================================
+    apply_high_bitrate_low_stutter_and_shortcut_fixes()
+
+    # =========================================================================
     # 9. Complete Burger Remote rebranding (UI i18n, Windows shortcuts/ARP/service, EXE & MSI)
     # =========================================================================
     apply_full_burger_rebranding(version, update_base_url)
@@ -6077,7 +6086,7 @@ mod native_raw_mouse {
                                     }
                                 }
                             }
-                            std::thread::sleep(Duration::from_millis(4));
+                            std::thread::sleep(Duration::from_millis(7));
                         }
                         PENDING_DX.store(0, Ordering::Release);
                         PENDING_DY.store(0, Ordering::Release);
@@ -7094,6 +7103,550 @@ pub fn stop_native_raw_mouse(session_id: &crate::flutter_ffi::SessionID) {
       },
       inputModel: _ffi.inputModel,""",
         "desktop_remote_pointer_down_reengage_auto_3d_mouse",
+    )
+
+
+def apply_high_bitrate_low_stutter_and_shortcut_fixes() -> None:
+    """Fix low bitrate (~2 Mbps cap), Windows 60Hz sleep quantization, client auto-FPS sawtooth
+    stuttering, HW encoder 30fps VBV miscalibration, small TCP buffers, and enable out-of-the-box
+    configurable Ctrl+Alt+F fullscreen shortcut (editable in Settings -> Keyboard Shortcuts).
+    """
+    # 1. Raise bitrate tiers & multi-thread decode floor in libs/scrap/src/common/codec.rs
+    codec_rs = pathlib.Path("libs/scrap/src/common/codec.rs")
+    replace_exact(
+        codec_rs,
+        """pub const BR_BEST: f32 = 1.5;
+pub const BR_BALANCED: f32 = 0.67;
+pub const BR_SPEED: f32 = 0.5;""",
+        """pub const BR_BEST: f32 = 2.6;
+pub const BR_BALANCED: f32 = 1.35;
+pub const BR_SPEED: f32 = 0.65;""",
+        "codec_gaming_bitrate_ratios",
+    )
+    replace_exact(
+        codec_rs,
+        """    const RESOLUTION_PRESETS: &[(u32, u32, u32)] = &[
+        (640, 480, 400),     // VGA, 307k pixels
+        (800, 600, 500),     // SVGA, 480k pixels
+        (1024, 768, 800),    // XGA, 786k pixels
+        (1280, 720, 1000),   // 720p, 921k pixels
+        (1366, 768, 1100),   // HD, 1049k pixels
+        (1440, 900, 1300),   // WXGA+, 1296k pixels
+        (1600, 900, 1500),   // HD+, 1440k pixels
+        (1920, 1080, 2073),  // 1080p, 2073k pixels
+        (2048, 1080, 2200),  // 2K DCI, 2211k pixels
+        (2560, 1440, 3000),  // 2K QHD, 3686k pixels
+        (3440, 1440, 4000),  // UWQHD, 4953k pixels
+        (3840, 2160, 5000),  // 4K UHD, 8294k pixels
+        (7680, 4320, 12000), // 8K UHD, 33177k pixels
+    ];""",
+        """    const RESOLUTION_PRESETS: &[(u32, u32, u32)] = &[
+        (640, 480, 1200),    // VGA, 307k pixels
+        (800, 600, 1600),    // SVGA, 480k pixels
+        (1024, 768, 2400),   // XGA, 786k pixels
+        (1280, 720, 3600),   // 720p, 921k pixels
+        (1366, 768, 4000),   // HD, 1049k pixels
+        (1440, 900, 4800),   // WXGA+, 1296k pixels
+        (1600, 900, 5600),   // HD+, 1440k pixels
+        (1920, 1080, 7500),  // 1080p, 2073k pixels (~10.7 Mbps Balanced / ~20 Mbps Best)
+        (2048, 1080, 8200),  // 2K DCI, 2211k pixels
+        (2560, 1440, 12000), // 2K QHD, 3686k pixels (~16.6 Mbps Balanced / ~31.7 Mbps Best)
+        (3440, 1440, 15000), // UWQHD, 4953k pixels
+        (3840, 2160, 22000), // 4K UHD, 8294k pixels
+        (7680, 4320, 48000), // 8K UHD, 33177k pixels
+    ];""",
+        "codec_gaming_base_bitrate_presets",
+    )
+    replace_exact(
+        codec_rs,
+        '        .unwrap_or(((1920 * 1080) as u32, &2073)); // default 1080p',
+        '        .unwrap_or(((1920 * 1080) as u32, &7500)); // default 1080p',
+        "codec_gaming_base_bitrate_fallback",
+    )
+    replace_exact(
+        codec_rs,
+        "    res = std::cmp::min(res, max / 2);\n    res = std::cmp::min(res, memory as usize / 2);",
+        "    res = std::cmp::min(res, max / 2);\n    res = std::cmp::min(res, std::cmp::max(memory as usize / 2, 4));",
+        "codec_thread_num_min_4_threads",
+    )
+
+    # 2. Calibrate HW encoder VBV framerate to 60 FPS (fixes 30fps rate-controller overshoot/drops)
+    replace_exact(
+        pathlib.Path("libs/scrap/src/common/vram.rs"),
+        """                        kbitrate: bitrate as _,
+                        framerate: 30,
+                        gop,""",
+        """                        kbitrate: bitrate as _,
+                        framerate: 60,
+                        gop,""",
+        "vram_encoder_60fps_vbv",
+    )
+    replace_exact(
+        pathlib.Path("libs/scrap/src/common/hwcodec.rs"),
+        "pub const DEFAULT_FPS: i32 = 30;",
+        "pub const DEFAULT_FPS: i32 = 60;",
+        "hwram_encoder_60fps_vbv",
+    )
+
+    # 3. Fast ABR ramp-up & higher bitrate floor in src/server/video_qos.rs
+    qos_rs = pathlib.Path("src/server/video_qos.rs")
+    replace_exact(
+        qos_rs,
+        "const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds",
+        "const ADJUST_RATIO_INTERVAL: usize = 2; // Adjust quality ratio every 2 seconds",
+        "video_qos_faster_interval",
+    )
+    replace_exact(
+        qos_rs,
+        """        let ratio_1mbps = if current_bitrate > 0 {
+            Some((self.ratio * 1000.0 / current_bitrate as f32).max(BR_MIN_HIGH_RESOLUTION))
+        } else {
+            None
+        };""",
+        """        let ratio_1mbps = if current_bitrate > 0 {
+            Some((self.ratio * 2000.0 / current_bitrate as f32).max(BR_MIN_HIGH_RESOLUTION))
+        } else {
+            None
+        };""",
+        "video_qos_higher_floor_2mbps",
+    )
+    replace_exact(
+        qos_rs,
+        """        // Calculate ratio for adding 150kbps bandwidth
+        let ratio_add_150kbps = if current_bitrate > 0 {
+            Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
+        } else {
+            None
+        };""",
+        """        // Allow smooth fast recovery (+2500kbps per interval) for high-bitrate gaming
+        let ratio_add_150kbps = if current_bitrate > 0 {
+            Some((current_bitrate + 2500) as f32 * current_ratio / current_bitrate as f32)
+        } else {
+            None
+        };""",
+        "video_qos_fast_bitrate_recovery_cap",
+    )
+    replace_exact(
+        qos_rs,
+        """        if let Some(factor) = reduction {
+            v = current_ratio * factor;
+        } else if max_delay < 50 {
+            if dynamic_screen {
+                v = current_ratio * 1.15;
+            }
+        } else if max_delay < 100 {
+            if dynamic_screen {
+                v = current_ratio * 1.1;
+            }
+        } else if dynamic_screen {
+            v = current_ratio * 1.05;
+        }""",
+        """        if let Some(factor) = reduction {
+            v = current_ratio * factor;
+        } else if max_delay < 50 {
+            if dynamic_screen {
+                v = current_ratio * 1.25;
+            }
+        } else if max_delay < 100 {
+            if dynamic_screen {
+                v = current_ratio * 1.15;
+            }
+        } else if dynamic_screen {
+            v = current_ratio * 1.08;
+        }""",
+        "video_qos_fast_ratio_step",
+    )
+
+    # 4. Host video_service.rs: persistent Tokio runtime in VideoFrameController (stop creating
+    #    144 runtimes/sec) + Windows 1ms timeBeginPeriod guard + precise 120/144Hz frame pacing.
+    video_srv = pathlib.Path("src/server/video_service.rs")
+    replace_exact(
+        video_srv,
+        """struct VideoFrameController {
+    display_idx: usize,
+    cur: Instant,
+    send_conn_ids: HashSet<i32>,
+}
+
+impl VideoFrameController {
+    fn new(display_idx: usize) -> Self {
+        Self {
+            display_idx,
+            cur: Instant::now(),
+            send_conn_ids: HashSet::new(),
+        }
+    }""",
+        """#[cfg(windows)]
+struct WinTimerPeriodGuard(u32);
+
+#[cfg(windows)]
+impl WinTimerPeriodGuard {
+    fn new(ms: u32) -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            timeBeginPeriod(ms);
+        }
+        Self(ms)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinTimerPeriodGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            timeEndPeriod(self.0);
+        }
+    }
+}
+
+struct VideoFrameController {
+    display_idx: usize,
+    cur: Instant,
+    send_conn_ids: HashSet<i32>,
+    rt: hbb_common::tokio::runtime::Runtime,
+}
+
+impl VideoFrameController {
+    fn new(display_idx: usize) -> Self {
+        let rt = hbb_common::tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("Failed to build video frame controller runtime");
+        Self {
+            display_idx,
+            cur: Instant::now(),
+            send_conn_ids: HashSet::new(),
+            rt,
+        }
+    }""",
+        "video_service_timer_guard_and_persistent_rt",
+    )
+    replace_exact(
+        video_srv,
+        """    #[tokio::main(flavor = "current_thread")]
+    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+        if self.send_conn_ids.is_empty() {
+            return;
+        }
+
+        let timeout_dur = Duration::from_millis(timeout_millis as u64);
+        let receiver = {
+            match FRAME_FETCHED_NOTIFIERS
+                .lock()
+                .unwrap()
+                .get(&self.display_idx)
+            {
+                Some(notifier) => notifier.1.clone(),
+                None => {
+                    return;
+                }
+            }
+        };
+        let mut receiver_guard = receiver.lock().await;
+        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
+            Err(_) => {
+                // break if timeout
+                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
+            }
+            Ok(Some((id, instant))) => {
+                if let Some(tm) = instant {
+                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                }
+                fetched_conn_ids.insert(id);
+            }
+            Ok(None) => {
+                // this branch would never be reached
+            }
+        }
+        while !receiver_guard.is_empty() {
+            if let Some((id, instant)) = receiver_guard.recv().await {
+                if let Some(tm) = instant {
+                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                }
+                fetched_conn_ids.insert(id);
+            }
+        }
+    }""",
+        """    fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+        if self.send_conn_ids.is_empty() {
+            return;
+        }
+
+        let timeout_dur = Duration::from_millis(timeout_millis as u64);
+        let receiver = {
+            match FRAME_FETCHED_NOTIFIERS
+                .lock()
+                .unwrap()
+                .get(&self.display_idx)
+            {
+                Some(notifier) => notifier.1.clone(),
+                None => {
+                    return;
+                }
+            }
+        };
+        self.rt.block_on(async {
+            let mut receiver_guard = receiver.lock().await;
+            match hbb_common::tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
+                Err(_) => {}
+                Ok(Some((id, instant))) => {
+                    if let Some(tm) = instant {
+                        log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                    }
+                    fetched_conn_ids.insert(id);
+                }
+                Ok(None) => {}
+            }
+            while !receiver_guard.is_empty() {
+                if let Some((id, instant)) = receiver_guard.recv().await {
+                    if let Some(tm) = instant {
+                        log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                    }
+                    fetched_conn_ids.insert(id);
+                }
+            }
+        });
+    }""",
+        "video_service_reuse_runtime_per_frame",
+    )
+    replace_exact(
+        video_srv,
+        "    let mut frame_controller = VideoFrameController::new(display_idx);",
+        "    #[cfg(windows)]\n    let _win_timer_guard = WinTimerPeriodGuard::new(1);\n    let mut frame_controller = VideoFrameController::new(display_idx);",
+        "video_service_enable_win_1ms_timer",
+    )
+    replace_exact(
+        video_srv,
+        """        if elapsed < spf {
+            std::thread::sleep(spf - elapsed);
+        }""",
+        """        if elapsed < spf {
+            let remaining = spf - elapsed;
+            if remaining > Duration::from_millis(2) {
+                std::thread::sleep(remaining - Duration::from_millis(1));
+            }
+            while now.elapsed() < spf {
+                std::thread::yield_now();
+            }
+        }""",
+        "video_service_precise_144hz_pacing",
+    )
+
+    # 5. Client io_loop.rs: stop aggressive auto-FPS sawtooth on normal 2-4 frame TCP bursts
+    io_loop_rs = pathlib.Path("src/client/io_loop.rs")
+    replace_exact(
+        io_loop_rs,
+        """        let mut limited_fps = if direct {
+            min_decode_fps * 9 / 10 // 30 got 27
+        } else {
+            min_decode_fps * 4 / 5 // 30 got 24
+        };""",
+        """        let mut limited_fps = if direct {
+            min_decode_fps
+        } else {
+            min_decode_fps * 9 / 10
+        };""",
+        "io_loop_no_direct_10pct_fps_tax",
+    )
+    replace_exact(
+        io_loop_rs,
+        """            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+                ctl.idle_counter = 0;
+                return Some(false);
+            }
+            if len <= 1 {
+                ctl.idle_counter += 1;
+                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
+                    return Some(true);
+                }
+            }
+            if len > 1 {
+                ctl.idle_counter = 0;
+            }""",
+        """            if len > 4 && last_auto_fps > limited_fps || len > std::cmp::max(4, decode_fps / 2) {
+                ctl.idle_counter = 0;
+                return Some(false);
+            }
+            if len <= 2 {
+                ctl.idle_counter += 1;
+                if ctl.idle_counter >= 2 && last_auto_fps + 2 <= limited_fps {
+                    return Some(true);
+                }
+            }
+            if len > 2 {
+                ctl.idle_counter = 0;
+            }""",
+        "io_loop_smooth_burst_tolerance",
+    )
+
+    # 6. Increase TCP socket send/recv buffers to 2 MB for high-bitrate IDR keyframes
+    replace_exact(
+        pathlib.Path("libs/hbb_common/src/tcp.rs"),
+        """    socket.bind(addr)?;
+    Ok(socket)""",
+        """    socket.set_send_buffer_size(2 * 1024 * 1024).ok();
+    socket.set_recv_buffer_size(2 * 1024 * 1024).ok();
+    socket.bind(addr)?;
+    Ok(socket)""",
+        "tcp_2mb_socket_buffers",
+    )
+
+    # 7. Default configurable Ctrl+Alt+F fullscreen shortcut (enabled out of the box, editable in Settings)
+    shortcuts_rs = pathlib.Path("src/keyboard/shortcuts.rs")
+    replace_exact(
+        shortcuts_rs,
+        '        Binding { action: action_id::TOGGLE_FULLSCREEN.into(),         mods: prefix(), key: "enter".into() },',
+        '        Binding { action: action_id::TOGGLE_FULLSCREEN.into(),         mods: vec![Modifier::Primary, Modifier::Alt], key: "f".into() },',
+        "rust_shortcut_default_ctrl_alt_f",
+    )
+    replace_exact(
+        shortcuts_rs,
+        """    let mut parsed: Bindings = if raw.is_empty() {
+        Bindings::default()
+    } else {""",
+        """    let mut parsed: Bindings = if raw.is_empty() {
+        Bindings {
+            enabled: true,
+            pass_through: false,
+            bindings: default_bindings(),
+        }
+    } else {""",
+        "rust_shortcut_enable_defaults_out_of_box",
+    )
+
+    replace_exact(
+        pathlib.Path("flutter/lib/common/widgets/keyboard_shortcuts/shortcut_constants.dart"),
+        """final List<Map<String, Object>> kDefaultShortcutBindings = [
+  for (final entry in <List<Object>>[
+    [kShortcutActionSendCtrlAltDel,         'delete'],
+    [kShortcutActionToggleFullscreen,       'enter'],
+    [kShortcutActionSwitchDisplayNext,      'arrow_right'],
+    [kShortcutActionSwitchDisplayPrev,      'arrow_left'],
+    [kShortcutActionScreenshot,             'p'],
+    [kShortcutActionToggleShowRemoteCursor, 'm'],
+    // The tested iPad/Bluetooth keyboard setup did not deliver the complete
+    // Cmd+Option+Shift+S chord, also in Safari. Other physical keyboards are
+    // unverified; Mute can be rebound to a chord that reaches the app.
+    [kShortcutActionToggleMute,             's'],
+    [kShortcutActionToggleBlockInput,       'i'],
+    [kShortcutActionToggleChat,             'c'],
+  ])
+    {
+      'action': entry[0],
+      'mods': const ['primary', 'alt', 'shift'],
+      'key': entry[1],
+    },
+];""",
+        """final List<Map<String, Object>> kDefaultShortcutBindings = [
+  {
+    'action': kShortcutActionToggleFullscreen,
+    'mods': const ['primary', 'alt'],
+    'key': 'f',
+  },
+  for (final entry in <List<Object>>[
+    [kShortcutActionSendCtrlAltDel,         'delete'],
+    [kShortcutActionSwitchDisplayNext,      'arrow_right'],
+    [kShortcutActionSwitchDisplayPrev,      'arrow_left'],
+    [kShortcutActionScreenshot,             'p'],
+    [kShortcutActionToggleShowRemoteCursor, 'm'],
+    // The tested iPad/Bluetooth keyboard setup did not deliver the complete
+    // Cmd+Option+Shift+S chord, also in Safari. Other physical keyboards are
+    // unverified; Mute can be rebound to a chord that reaches the app.
+    [kShortcutActionToggleMute,             's'],
+    [kShortcutActionToggleBlockInput,       'i'],
+    [kShortcutActionToggleChat,             'c'],
+  ])
+    {
+      'action': entry[0],
+      'mods': const ['primary', 'alt', 'shift'],
+      'key': entry[1],
+    },
+];""",
+        "flutter_shortcut_default_ctrl_alt_f",
+    )
+
+    shortcut_model = pathlib.Path("flutter/lib/models/shortcut_model.dart")
+    replace_exact(
+        shortcut_model,
+        "import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';",
+        "import '../common/widgets/keyboard_shortcuts/shortcut_constants.dart';\nimport '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';",
+        "shortcut_model_import_constants",
+    )
+    replace_exact(
+        shortcut_model,
+        """  static String _configRaw = '';
+  static ShortcutConfig _config = ShortcutConfig.parse('');
+  static ShortcutConfig _activeConfig = _config;""",
+        """  static String? _configRaw;
+  static ShortcutConfig _config = ShortcutConfig.parse('');
+  static ShortcutConfig _activeConfig = _config;""",
+        "shortcut_model_force_initial_platform_filter",
+    )
+    replace_exact(
+        shortcut_model,
+        """    if (raw.isNotEmpty) {
+      try {
+        json = jsonDecode(raw) as Map<String, dynamic>;
+      } catch (_) {
+        json = {};
+      }
+    }
+    json['pass_through'] = v;""",
+        """    if (raw.isNotEmpty) {
+      try {
+        json = jsonDecode(raw) as Map<String, dynamic>;
+      } catch (_) {
+        json = {};
+      }
+    } else {
+      json = {
+        'enabled': true,
+        'bindings': filterDefaultBindingsForPlatform(
+          jsonDecode(bind.mainGetDefaultKeyboardShortcuts()) as List,
+          currentPlatformCapabilities(),
+        ),
+      };
+    }
+    json['pass_through'] = v;""",
+        "shortcut_model_passthrough_seed_defaults",
+    )
+    replace_exact(
+        shortcut_model,
+        """    if (raw.isEmpty) return const ShortcutConfig._(false, false, []);""",
+        """    if (raw.isEmpty) {
+      return ShortcutConfig._(
+        true,
+        false,
+        List.unmodifiable(kDefaultShortcutBindings),
+      );
+    }""",
+        "shortcut_model_parse_empty_enabled_defaults",
+    )
+
+    replace_exact(
+        pathlib.Path("flutter/lib/common/widgets/keyboard_shortcuts/page_body.dart"),
+        """  Map<String, dynamic> _readJson() {
+    final raw = bind.mainGetLocalOption(key: kShortcutLocalConfigKey);
+    if (raw.isEmpty) return {'enabled': false, 'bindings': <dynamic>[]};""",
+        """  Map<String, dynamic> _readJson() {
+    final raw = bind.mainGetLocalOption(key: kShortcutLocalConfigKey);
+    if (raw.isEmpty) {
+      return {
+        'enabled': true,
+        'bindings': filterDefaultBindingsForPlatform(
+          jsonDecode(bind.mainGetDefaultKeyboardShortcuts()) as List,
+          ShortcutModel.currentPlatformCapabilities(),
+        ),
+      };
+    }""",
+        "shortcut_settings_ui_default_enabled_ctrl_alt_f",
     )
 
 
