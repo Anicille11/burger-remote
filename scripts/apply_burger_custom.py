@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.22").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "90").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.23").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "91").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -10979,23 +10979,7 @@ class _AuxiliaryContent extends StatelessWidget {
       valueListenable: burgerDesktop.launchFailed,
       builder: (context, failed, _) {
         if (failed) {
-          return Center(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Text('Burger Remote 主窗口未能启动'),
-                const SizedBox(height: 16),
-                FilledButton(
-                  onPressed: () async {
-                    if (await burgerDesktop.showOrRestart()) {
-                      await rustDeskWinManager.registerActiveWindow(kWindowMainId);
-                    }
-                  },
-                  child: const Text('重新打开'),
-                ),
-              ],
-            ),
-          );
+          return burgerDesktop.recoveryHome();
         }
         return ValueListenableBuilder<SettingsTabKey?>(
           valueListenable: DesktopTabPage._settings,
@@ -15880,6 +15864,9 @@ class _BurgerDesktop {
   Timer? _timer;
   Timer? _debounce;
   final launchFailed = ValueNotifier<bool>(false);
+  final _failure = ValueNotifier<String>('');
+  bool _preferSoftware = false;
+  Widget recoveryHome() => const _BurgerRecoveryHome();
   Future<bool>? _starting;
   DateTime? _lastRecovery;
   bool _auxiliary = false;
@@ -16109,7 +16096,7 @@ class _BurgerDesktop {
   }
 
   Future<bool> _openNative() async {
-    if (await _launchShell(software: false)) return true;
+    if (!_preferSoftware && await _launchShell(software: false)) return true;
     return _launchShell(software: true);
   }
 
@@ -16119,9 +16106,17 @@ class _BurgerDesktop {
     try {
       final dir = File(Platform.resolvedExecutable).parent.path;
       final exe = '$dir${Platform.pathSeparator}burger-gpui.exe';
-      if (!await File(exe).exists()) return false;
-      _portableLauncher =
-          await bind.mainGetCommon(key: 'burger-portable-launch') == 'true';
+      if (!await File(exe).exists()) {
+        _failure.value = '缺少 burger-gpui.exe，请重新安装';
+        return false;
+      }
+      // A delayed updater query must not prevent the home window from starting.
+      try {
+        _portableLauncher = await bind.mainGetCommon(key: 'burger-portable-launch')
+            .timeout(const Duration(seconds: 2)) == 'true';
+      } catch (_) {
+        _portableLauncher = false;
+      }
       // Software rendering is scoped to this shell. Keep the remote video
       // decoder and the user's GPU settings unchanged.
       child = await Process.start(exe, ['--hosted'], runInShell: false,
@@ -16131,6 +16126,13 @@ class _BurgerDesktop {
           } : null);
       final process = child;
       _process = process;
+      _failure.value = software ? '软件渲染启动失败' : '图形界面启动失败';
+      // Record only a numeric status. Never persist stderr, IPC or credentials.
+      unawaited(process.exitCode.then((code) {
+        if (_process == process && !_closed && code != 0) {
+          _failure.value = '界面进程退出 0x${code.toUnsigned(32).toRadixString(16).padLeft(8, '0').toUpperCase()}';
+        }
+      }));
       _closed = false;
       _auxiliary = false;
       _lastFrame = '';
@@ -16182,6 +16184,12 @@ class _BurgerDesktop {
         _debounce = null;
         _detachListeners();
         final installing = _updatePhase == 'installing';
+        if (!_closed) {
+          final code = await process.exitCode.timeout(const Duration(milliseconds: 400), onTimeout: () => 0);
+          if (_process != process) return;
+          if (code == 0) _failure.value = '界面进程已断开';
+          if (!software) _preferSoftware = true;
+        }
         _process = null;
         _resetUpdate();
         if (_updateJob != null) {
@@ -16198,7 +16206,12 @@ class _BurgerDesktop {
           return;
         } else if (!_closed) {
           // Recover once after an unexpected exit. Never spin on a bad driver.
-          if (_starting != null || _auxiliary) return;
+          if (_auxiliary) return;
+          final pending = _starting;
+          if (pending != null) {
+            await pending;
+            if (active || launchFailed.value || _auxiliary) return;
+          }
           final now = DateTime.now();
           if (_lastRecovery == null ||
               now.difference(_lastRecovery!) > const Duration(minutes: 1)) {
@@ -16216,7 +16229,10 @@ class _BurgerDesktop {
 
       final ok = await ready.future.timeout(
         const Duration(seconds: 12),
-        onTimeout: () => false,
+        onTimeout: () {
+          _failure.value = '界面启动超时';
+          return false;
+        },
       );
       if (!ok || !active) {
         child.kill();
@@ -16238,9 +16254,13 @@ class _BurgerDesktop {
       });
       unawaited(_refresh());
       return true;
-    } catch (_) {
+    } catch (error) {
+      _failure.value = error is ProcessException
+          ? '无法启动界面 · Windows ${error.errorCode}'
+          : '界面初始化失败 · ${error.runtimeType}';
       _process = null;
       child?.kill();
+      _detachListeners();
       return false;
     }
   }
@@ -17488,6 +17508,171 @@ class _BurgerDesktop {
         if (op != 'connect') unawaited(_refresh());
       }
     }
+  }
+}
+
+// The Flutter host already has an active engine when the separate shell fails.
+// Keep the same access checks as GPUI, including the local-input check.
+class _BurgerRecoveryHome extends StatefulWidget {
+  const _BurgerRecoveryHome();
+  @override
+  State<_BurgerRecoveryHome> createState() => _BurgerRecoveryHomeState();
+}
+
+class _BurgerRecoveryHomeState extends State<_BurgerRecoveryHome> with WindowListener {
+  final _peer = TextEditingController();
+  Timer? _hide;
+  Timer? _poll;
+  String _password = '';
+  String _notice = '';
+  bool _busy = false;
+  bool _canReveal = false;
+  int _epoch = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    windowManager.addListener(this);
+    _canReveal = burgerDesktop._passwordAllowed;
+    _poll = Timer.periodic(const Duration(seconds: 1), (_) {
+      final allowed = burgerDesktop._passwordAllowed;
+      if (allowed != _canReveal) {
+        _conceal();
+        setState(() => _canReveal = allowed);
+      }
+    });
+  }
+
+  void _conceal() {
+    ++_epoch;
+    _hide?.cancel();
+    if (mounted && _password.isNotEmpty) setState(() => _password = '');
+  }
+
+  @override
+  void onWindowBlur() => _conceal();
+
+  @override
+  void dispose() {
+    ++_epoch;
+    windowManager.removeListener(this);
+    _hide?.cancel();
+    _poll?.cancel();
+    _peer.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(Future<void> Function() action, {bool check = true}) async {
+    if (_busy) return;
+    _conceal();
+    setState(() { _busy = true; _notice = ''; });
+    try {
+      if (check && !await burgerDesktop._allowed()) {
+        if (mounted) setState(() => _notice = '请在本机操作');
+        return;
+      }
+      if (mounted && burgerDesktop.launchFailed.value) await action();
+    } catch (_) {
+      if (mounted) setState(() => _notice = '操作未完成，请重试');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _reveal() {
+    if (_password.isNotEmpty) { _conceal(); return; }
+    _run(() async {
+      final request = _epoch;
+      if (!burgerDesktop._passwordAllowed) return;
+      final value = await bind.mainGetTemporaryPassword();
+      if (!mounted || request != _epoch || !burgerDesktop._passwordAllowed) return;
+      if (value.isEmpty || value == '-') {
+        setState(() => _notice = '一次性密码暂不可用');
+        return;
+      }
+      setState(() => _password = value);
+      _hide = Timer(const Duration(seconds: 15), _conceal);
+    });
+  }
+
+  void _connect() {
+    final id = _peer.text.trim().replaceAll(' ', '');
+    if (id.isEmpty || id.length > 256 || id.contains(RegExp(r'[\x00-\x1f]'))) {
+      setState(() => _notice = '请输入远程设备 ID');
+      return;
+    }
+    _run(() async {
+      if (!bind.isIncomingOnly()) await connect(context, id);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final label = theme.textTheme.bodySmall;
+    return Center(child: SingleChildScrollView(
+      padding: const EdgeInsets.all(24),
+      child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 440),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            Expanded(child: Text('Burger Remote', style: theme.textTheme.titleLarge)),
+            Text('兼容模式', style: label),
+          ]),
+          if (!bind.isOutgoingOnly()) ...[
+            const SizedBox(height: 24),
+            Text('本机 ID', style: label),
+            Row(children: [
+              Expanded(child: ValueListenableBuilder<TextEditingValue>(
+                valueListenable: gFFI.serverModel.serverId,
+                builder: (_, value, __) => SelectableText(value.text,
+                    style: theme.textTheme.headlineSmall),
+              )),
+              IconButton(tooltip: '复制本机 ID', icon: const Icon(Icons.copy, size: 19),
+                onPressed: _busy ? null : () => _run(() async {
+                  final id = await bind.mainGetMyId();
+                  if (id.isEmpty || bind.isOutgoingOnly()) return;
+                  await Clipboard.setData(ClipboardData(text: id));
+                  if (mounted) setState(() => _notice = '已复制本机 ID');
+                }, check: false)),
+            ]),
+            if (_canReveal) Row(children: [
+              Text('一次性密码', style: label),
+              const SizedBox(width: 12),
+              Expanded(child: Text(_password.isEmpty ? '••••••' : _password)),
+              TextButton(onPressed: _busy ? null : _reveal,
+                  child: Text(_password.isEmpty ? '显示' : '隐藏')),
+            ]),
+            Obx(() => Get.find<RxBool>(tag: 'stop-service').value
+                ? const Text('远控服务已停止') : const SizedBox.shrink()),
+          ],
+          if (!bind.isIncomingOnly()) ...[
+            const SizedBox(height: 20),
+            Row(children: [
+              Expanded(child: TextField(controller: _peer, onSubmitted: (_) => _connect(),
+                  decoration: const InputDecoration(hintText: '远程设备 ID',
+                      border: OutlineInputBorder(), isDense: true))),
+              const SizedBox(width: 10),
+              FilledButton(onPressed: _busy ? null : _connect, child: const Text('连接')),
+            ]),
+          ],
+          if (_notice.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_notice)),
+          const SizedBox(height: 22),
+          const Divider(),
+          Row(children: [
+            Expanded(child: ValueListenableBuilder<String>(
+              valueListenable: burgerDesktop._failure,
+              builder: (_, value, __) => Text(value, style: label),
+            )),
+            TextButton(onPressed: _busy ? null : () => _run(() async {
+              burgerDesktop._preferSoftware = false;
+              if (await burgerDesktop.showOrRestart()) {
+                await rustDeskWinManager.registerActiveWindow(kWindowMainId);
+              }
+            }, check: false), child: Text(_busy ? '请稍候' : '重试主界面')),
+          ]),
+        ]),
+      ),
+    ));
   }
 }
 '''
