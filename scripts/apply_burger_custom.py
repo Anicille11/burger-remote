@@ -1284,1622 +1284,7 @@ const backgroundEndColor = Color(0xFF1B1B23);""",
     )
 
     # -------------------------------------------------------------------------
-    # D. Desktop Home Left Rail (gui-craft: zero left stripes, cut prose walls,
-    #    1:1 skeleton placeholders, full-row click-to-copy, soft dismissible alert)
-    # -------------------------------------------------------------------------
-    desktop_home = pathlib.Path("flutter/lib/desktop/pages/desktop_home_page.dart")
-    replace_exact(
-        desktop_home,
-        "import 'dart:async';",
-        "import 'dart:async';\nimport 'dart:ui' show FontFeature;",
-        "desktop_home_import_font_feature",
-    )
-    replace_exact(
-        desktop_home,
-        "const borderColor = Color(0xFF2F65BA);",
-        "const borderColor = MyTheme.accent;",
-        "desktop_home_border_color",
-    )
-    replace_exact(
-        desktop_home,
-        """      Align(
-        alignment: Alignment.center,
-        child: loadLogo(),
-      ),
-      buildTip(context),""",
-        """      buildBrandHeader(context),
-      Align(
-        alignment: Alignment.center,
-        child: loadLogo(),
-      ),
-      buildTip(context),""",
-        "desktop_home_insert_brand_header",
-    )
-    replace_exact(
-        desktop_home,
-        """      child: Container(
-        width: isIncomingOnly ? 280.0 : 200.0,
-        color: Theme.of(context).colorScheme.background,
-        child: Stack(
-          children: [
-            Column(
-              children: [
-                SingleChildScrollView(
-                  controller: _leftPaneScrollController,
-                  child: Column(
-                    key: _childKey,
-                    children: children,
-                  ),
-                ),
-                Expanded(child: Container())
-              ],
-            ),""",
-        """      child: Container(
-        width: isIncomingOnly ? 280.0 : 240.0,
-        color: Theme.of(context).colorScheme.background,
-        child: Stack(
-          children: [
-            Column(
-              children: [
-                Expanded(
-                  child: SingleChildScrollView(
-                    controller: _leftPaneScrollController,
-                    child: Column(
-                      key: _childKey,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: children,
-                    ),
-                  ),
-                ),
-                if (!isIncomingOnly) buildLeftFooter(context),
-              ],
-            ),""",
-        "desktop_home_left_rail_structure",
-    )
-
-    replace_exact(
-        desktop_home,
-        """  buildIDBoard(BuildContext context) {
-    final model = gFFI.serverModel;
-    return Container(
-      margin: const EdgeInsets.only(left: 20, right: 11),
-      height: 57,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.baseline,
-        textBaseline: TextBaseline.alphabetic,
-        children: [
-          Container(
-            width: 2,
-            decoration: const BoxDecoration(color: MyTheme.accent),
-          ).marginOnly(top: 5),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.only(left: 7),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    height: 25,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          translate("ID"),
-                          style: TextStyle(
-                              fontSize: 14,
-                              color: Theme.of(context)
-                                  .textTheme
-                                  .titleLarge
-                                  ?.color
-                                  ?.withOpacity(0.5)),
-                        ).marginOnly(top: 5),
-                        buildPopupMenu(context)
-                      ],
-                    ),
-                  ),
-                  Flexible(
-                    child: GestureDetector(
-                      onDoubleTap: () {
-                        Clipboard.setData(
-                            ClipboardData(text: model.serverId.text));
-                        showToast(translate("Copied"));
-                      },
-                      child: TextFormField(
-                        controller: model.serverId,
-                        readOnly: true,
-                        decoration: InputDecoration(
-                          border: InputBorder.none,
-                          contentPadding: EdgeInsets.only(top: 10, bottom: 10),
-                        ),
-                        style: TextStyle(
-                          fontSize: 22,
-                        ),
-                      ).workaroundFreezeLinuxMint(),
-                    ),
-                  )
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }""",
-        """  Widget buildBrandHeader(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final hairline = isDark ? const Color(0xFF282834) : const Color(0xFFE2DAD0);
-    final accentColor = isDark ? MyTheme.accent : MyTheme.accentLight;
-    final fgColor = isDark ? const Color(0xFFF5F4FB) : const Color(0xFF1C1A22);
-    return Container(
-      height: 54,
-      padding: const EdgeInsets.symmetric(horizontal: 14),
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: hairline, width: 1)),
-      ),
-      child: Row(
-        children: [
-          loadIcon(24),
-          const SizedBox(width: 9),
-          Expanded(
-            child: RichText(
-              overflow: TextOverflow.ellipsis,
-              text: TextSpan(
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 0.6,
-                  color: fgColor,
-                ),
-                children: [
-                  const TextSpan(text: 'BURGER '),
-                  TextSpan(
-                    text: 'REMOTE',
-                    style: TextStyle(color: accentColor),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          if (!bind.isDisableSettings()) buildPopupMenu(context),
-        ],
-      ),
-    );
-  }
-
-  Widget buildLeftFooter(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final hairline = isDark ? const Color(0xFF282834) : const Color(0xFFE2DAD0);
-    final muted = isDark ? const Color(0xFF7B7A8C) : const Color(0xFF8A8596);
-    final accentColor = isDark ? MyTheme.accent : MyTheme.accentLight;
-    return Container(
-      height: 36,
-      padding: const EdgeInsets.symmetric(horizontal: 14),
-      decoration: BoxDecoration(
-        border: Border(top: BorderSide(color: hairline, width: 1)),
-      ),
-      child: Row(
-        children: [
-          Text(
-            'v""" + version + """',
-            style: TextStyle(
-              fontSize: 12,
-              color: muted,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-          const Spacer(),
-          InkWell(
-            borderRadius: BorderRadius.circular(6),
-            onTap: () async {
-              final url = await triggerManualUpdateCheck();
-              if (url != null && url.isNotEmpty && mounted) {
-                setState(() {
-                  isCardClosed = false;
-                });
-              }
-            },
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-              child: Text(
-                '检查更新',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: accentColor,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  buildIDBoard(BuildContext context) {
-    final model = gFFI.serverModel;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final wellBg = isDark ? const Color(0xFF121218) : const Color(0xFFFAF8F5);
-    final wellBorder =
-        isDark ? const Color(0xFF2C2C38) : const Color(0xFFE2DAD0);
-    final labelColor =
-        isDark ? const Color(0xFF8F8E9F) : const Color(0xFF736F80);
-    final valueColor =
-        isDark ? const Color(0xFFF5F4FB) : const Color(0xFF1C1A22);
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 14, 14, 0),
-      child: ValueListenableBuilder<TextEditingValue>(
-        valueListenable: model.serverId,
-        builder: (context, val, _) {
-          final idText = val.text.trim();
-          final hasId = idText.isNotEmpty;
-          return Material(
-            color: wellBg,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: wellBorder, width: 1),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: hasId
-                  ? () {
-                      Clipboard.setData(ClipboardData(text: idText));
-                      showToast(translate("Copied"));
-                    }
-                  : null,
-              child: Container(
-                height: 76,
-                padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      children: [
-                        Tooltip(
-                          message: translate("desk_tip"),
-                          child: Text(
-                            translate("ID"),
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              color: labelColor,
-                            ),
-                          ),
-                        ),
-                        const Spacer(),
-                        Icon(
-                          Icons.copy_rounded,
-                          size: 14,
-                          color: hasId ? labelColor : labelColor.withOpacity(0.35),
-                        ),
-                      ],
-                    ),
-                    Text(
-                      hasId ? idText : '—',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.0,
-                        color: hasId ? valueColor : labelColor,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }""",
-        "desktop_home_id_board_gui_craft",
-    )
-
-    replace_exact(
-        desktop_home,
-        """  Widget buildPopupMenu(BuildContext context) {
-    final textColor = Theme.of(context).textTheme.titleLarge?.color;
-    RxBool hover = false.obs;
-    return InkWell(
-      onTap: DesktopTabPage.onAddSetting,
-      child: Tooltip(
-        message: translate('Settings'),
-        child: Obx(
-          () => CircleAvatar(
-            radius: 15,
-            backgroundColor: hover.value
-                ? Theme.of(context).scaffoldBackgroundColor
-                : Theme.of(context).colorScheme.background,
-            child: Icon(
-              Icons.more_vert_outlined,
-              size: 20,
-              color: hover.value ? textColor : textColor?.withOpacity(0.5),
-            ),
-          ),
-        ),
-      ),
-      onHover: (value) => hover.value = value,
-    );
-  }""",
-        """  Widget buildPopupMenu(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final muted = isDark ? const Color(0xFF9C9BAE) : const Color(0xFF6B6778);
-    final active = isDark ? const Color(0xFFF5F4FB) : const Color(0xFF1C1A22);
-    RxBool hover = false.obs;
-    return InkWell(
-      borderRadius: BorderRadius.circular(8),
-      onTap: DesktopTabPage.onAddSetting,
-      onHover: (value) => hover.value = value,
-      child: Tooltip(
-        message: translate('Settings'),
-        child: Obx(
-          () => Container(
-            width: 30,
-            height: 30,
-            decoration: BoxDecoration(
-              color: hover.value
-                  ? Theme.of(context).hoverColor
-                  : Colors.transparent,
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Icon(
-              Icons.settings_outlined,
-              size: 18,
-              color: hover.value ? active : muted,
-            ),
-          ),
-        ),
-      ),
-    );
-  }""",
-        "desktop_home_settings_button",
-    )
-
-    replace_exact(
-        desktop_home,
-        """  buildPasswordBoard2(BuildContext context, ServerModel model) {
-    RxBool refreshHover = false.obs;
-    RxBool editHover = false.obs;
-    final textColor = Theme.of(context).textTheme.titleLarge?.color;
-    final showOneTime = model.approveMode != 'click' &&
-        model.verificationMethod != kUsePermanentPassword;
-    return Container(
-      margin: EdgeInsets.only(left: 20.0, right: 16, top: 13, bottom: 13),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.baseline,
-        textBaseline: TextBaseline.alphabetic,
-        children: [
-          Container(
-            width: 2,
-            height: 52,
-            decoration: BoxDecoration(color: MyTheme.accent),
-          ),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.only(left: 7),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  AutoSizeText(
-                    translate("One-time Password"),
-                    style: TextStyle(
-                        fontSize: 14, color: textColor?.withOpacity(0.5)),
-                    maxLines: 1,
-                  ),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: GestureDetector(
-                          onDoubleTap: () {
-                            if (showOneTime) {
-                              Clipboard.setData(
-                                  ClipboardData(text: model.serverPasswd.text));
-                              showToast(translate("Copied"));
-                            }
-                          },
-                          child: TextFormField(
-                            controller: model.serverPasswd,
-                            readOnly: true,
-                            decoration: InputDecoration(
-                              border: InputBorder.none,
-                              contentPadding:
-                                  EdgeInsets.only(top: 14, bottom: 10),
-                            ),
-                            style: TextStyle(fontSize: 15),
-                          ).workaroundFreezeLinuxMint(),
-                        ),
-                      ),
-                      if (showOneTime)
-                        AnimatedRotationWidget(
-                          onPressed: () => bind.mainUpdateTemporaryPassword(),
-                          child: Tooltip(
-                            message: translate('Refresh Password'),
-                            child: Obx(() => RotatedBox(
-                                quarterTurns: 2,
-                                child: Icon(
-                                  Icons.refresh,
-                                  color: refreshHover.value
-                                      ? textColor
-                                      : Color(0xFFDDDDDD),
-                                  size: 22,
-                                ))),
-                          ),
-                          onHover: (value) => refreshHover.value = value,
-                        ).marginOnly(right: 8, top: 4),
-                      if (!bind.isDisableSettings())
-                        InkWell(
-                          child: Tooltip(
-                            message: translate('Change Password'),
-                            child: Obx(
-                              () => Icon(
-                                Icons.edit,
-                                color: editHover.value
-                                    ? textColor
-                                    : Color(0xFFDDDDDD),
-                                size: 22,
-                              ).marginOnly(right: 8, top: 4),
-                            ),
-                          ),
-                          onTap: () => DesktopSettingPage.switch2page(
-                              SettingsTabKey.safety),
-                          onHover: (value) => editHover.value = value,
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }""",
-        """  buildPasswordBoard2(BuildContext context, ServerModel model) {
-    RxBool refreshHover = false.obs;
-    RxBool editHover = false.obs;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final wellBg = isDark ? const Color(0xFF121218) : const Color(0xFFFAF8F5);
-    final wellBorder =
-        isDark ? const Color(0xFF2C2C38) : const Color(0xFFE2DAD0);
-    final labelColor =
-        isDark ? const Color(0xFF8F8E9F) : const Color(0xFF736F80);
-    final valueColor =
-        isDark ? const Color(0xFFF5F4FB) : const Color(0xFF1C1A22);
-    final showOneTime = model.approveMode != 'click' &&
-        model.verificationMethod != kUsePermanentPassword;
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
-      child: ValueListenableBuilder<TextEditingValue>(
-        valueListenable: model.serverPasswd,
-        builder: (context, val, _) {
-          final pwText = val.text.trim();
-          final canCopy = showOneTime && pwText.isNotEmpty;
-          return Material(
-            color: wellBg,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: wellBorder, width: 1),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: canCopy
-                  ? () {
-                      Clipboard.setData(ClipboardData(text: pwText));
-                      showToast(translate("Copied"));
-                    }
-                  : null,
-              child: Container(
-                height: 76,
-                padding: const EdgeInsets.fromLTRB(12, 8, 8, 10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: AutoSizeText(
-                            translate("One-time Password"),
-                            maxLines: 1,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              color: labelColor,
-                            ),
-                          ),
-                        ),
-                        if (showOneTime)
-                          AnimatedRotationWidget(
-                            onPressed: () =>
-                                bind.mainUpdateTemporaryPassword(),
-                            child: Tooltip(
-                              message: translate('Refresh Password'),
-                              child: Obx(() => Padding(
-                                    padding: const EdgeInsets.all(4),
-                                    child: RotatedBox(
-                                      quarterTurns: 2,
-                                      child: Icon(
-                                        Icons.refresh_rounded,
-                                        color: refreshHover.value
-                                            ? valueColor
-                                            : labelColor,
-                                        size: 16,
-                                      ),
-                                    ),
-                                  )),
-                            ),
-                            onHover: (value) => refreshHover.value = value,
-                          ),
-                        if (!bind.isDisableSettings())
-                          InkWell(
-                            borderRadius: BorderRadius.circular(6),
-                            onTap: () => DesktopSettingPage.switch2page(
-                                SettingsTabKey.safety),
-                            onHover: (value) => editHover.value = value,
-                            child: Tooltip(
-                              message: translate('Change Password'),
-                              child: Obx(
-                                () => Padding(
-                                  padding: const EdgeInsets.all(4),
-                                  child: Icon(
-                                    Icons.edit_outlined,
-                                    color: editHover.value
-                                        ? valueColor
-                                        : labelColor,
-                                    size: 16,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                    Text(
-                      pwText.isEmpty ? '—' : pwText,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: 0.8,
-                        color: canCopy ? valueColor : labelColor,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }""",
-        "desktop_home_password_board_gui_craft",
-    )
-
-    # Cut redundant explanatory prose wall (Rule 2)
-    replace_exact(
-        desktop_home,
-        """  buildTip(BuildContext context) {
-    final isOutgoingOnly = bind.isOutgoingOnly();
-    return Padding(
-      padding:
-          const EdgeInsets.only(left: 20.0, right: 16, top: 16.0, bottom: 5),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.start,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Column(
-            children: [
-              if (!isOutgoingOnly)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    translate("Your Desktop"),
-                    style: Theme.of(context).textTheme.titleLarge,
-                  ),
-                ),
-            ],
-          ),
-          SizedBox(
-            height: 10.0,
-          ),
-          if (!isOutgoingOnly)
-            Text(
-              translate("desk_tip"),
-              overflow: TextOverflow.clip,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          if (isOutgoingOnly)
-            Text(
-              translate("outgoing_only_desk_tip"),
-              overflow: TextOverflow.clip,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-        ],
-      ),
-    );
-  }""",
-        """  buildTip(BuildContext context) {
-    if (bind.isOutgoingOnly()) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(14, 14, 14, 4),
-        child: Text(
-          translate("outgoing_only_desk_tip"),
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-      );
-    }
-    return const SizedBox.shrink();
-  }""",
-        "desktop_home_cut_redundant_prose",
-    )
-
-    # Replace screaming pink/magenta billboard card with soft-tinted dismissible banner
-    replace_exact(
-        desktop_home,
-        """    return Stack(
-      children: [
-        Container(
-          margin: EdgeInsets.fromLTRB(
-              0, marginTop, 0, bind.isIncomingOnly() ? marginTop : 0),
-          child: Container(
-              decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                begin: Alignment.centerLeft,
-                end: Alignment.centerRight,
-                colors: [
-                  Color.fromARGB(255, 226, 66, 188),
-                  Color.fromARGB(255, 244, 114, 124),
-                ],
-              )),
-              padding: EdgeInsets.all(20),
-              child: Column(
-                  mainAxisAlignment: MainAxisAlignment.start,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: (title.isNotEmpty
-                          ? <Widget>[
-                              Center(
-                                  child: Text(
-                                translate(title),
-                                style: TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 15),
-                              ).marginOnly(bottom: 6)),
-                            ]
-                          : <Widget>[]) +
-                      <Widget>[
-                        if (content.isNotEmpty)
-                          Text(
-                            translate(content),
-                            style: TextStyle(
-                                height: 1.5,
-                                color: Colors.white,
-                                fontWeight: FontWeight.normal,
-                                fontSize: 13),
-                          ).marginOnly(bottom: 20)
-                      ] +
-                      (btnText.isNotEmpty
-                          ? <Widget>[
-                              Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    FixedWidthButton(
-                                      width: 150,
-                                      padding: 8,
-                                      isOutline: true,
-                                      text: translate(btnText),
-                                      textColor: Colors.white,
-                                      borderColor: Colors.white,
-                                      textSize: 20,
-                                      radius: 10,
-                                      onTap: onPressed,
-                                    )
-                                  ])
-                            ]
-                          : <Widget>[]) +
-                      (help != null
-                          ? <Widget>[
-                              Center(
-                                  child: InkWell(
-                                      onTap: () async =>
-                                          await launchUrl(Uri.parse(link!)),
-                                      child: Text(
-                                        translate(help),
-                                        style: TextStyle(
-                                            decoration:
-                                                TextDecoration.underline,
-                                            color: Colors.white,
-                                            fontSize: 12),
-                                      )).marginOnly(top: 6)),
-                            ]
-                          : <Widget>[]))),
-        ),
-        if (closeButton != null && closeButton == true)
-          Positioned(
-            top: 18,
-            right: 0,
-            child: IconButton(
-              icon: Icon(
-                Icons.close,
-                color: Colors.white,
-                size: 20,
-              ),
-              onPressed: closeCard,
-            ),
-          ),
-      ],
-    );""",
-        """    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final tintBg = isDark ? const Color(0xFF281E18) : const Color(0xFFFFF4EC);
-    final tintBorder = isDark
-        ? MyTheme.accent.withOpacity(0.45)
-        : MyTheme.accentLight.withOpacity(0.35);
-    final titleColor = isDark ? MyTheme.accent : MyTheme.accentLight;
-    final bodyColor =
-        isDark ? const Color(0xFFE7E4EE) : const Color(0xFF332F3B);
-
-    return Container(
-      margin: EdgeInsets.fromLTRB(
-          14, marginTop > 14 ? 14 : marginTop, 14, bind.isIncomingOnly() ? 14 : 0),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: tintBg,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: tintBorder, width: 1),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (title.isNotEmpty || (closeButton ?? false))
-            Row(
-              children: [
-                Icon(Icons.info_outline_rounded, size: 15, color: titleColor),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    title.isNotEmpty ? translate(title) : '提示',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: titleColor,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 12.5,
-                    ),
-                  ),
-                ),
-                if (closeButton == true)
-                  InkWell(
-                    borderRadius: BorderRadius.circular(6),
-                    onTap: closeCard,
-                    child: Padding(
-                      padding: const EdgeInsets.all(2),
-                      child: Icon(Icons.close_rounded,
-                          size: 16, color: bodyColor.withOpacity(0.7)),
-                    ),
-                  ),
-              ],
-            ).marginOnly(bottom: 6),
-          if (content.isNotEmpty)
-            Text(
-              translate(content),
-              style: TextStyle(
-                height: 1.4,
-                color: bodyColor,
-                fontSize: 12.5,
-              ),
-            ).marginOnly(bottom: btnText.isNotEmpty ? 10 : 0),
-          if (btnText.isNotEmpty)
-            SizedBox(
-              width: double.infinity,
-              height: 34,
-              child: ElevatedButton(
-                onPressed: onPressed,
-                style: ElevatedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                ),
-                child: Text(translate(btnText),
-                    style: const TextStyle(fontSize: 13)),
-              ),
-            ),
-          if (help != null && link != null)
-            Center(
-              child: InkWell(
-                onTap: () async => await launchUrl(Uri.parse(link)),
-                child: Text(
-                  translate(help),
-                  style: TextStyle(
-                    decoration: TextDecoration.underline,
-                    color: titleColor,
-                    fontSize: 12,
-                  ),
-                ),
-              ).marginOnly(top: 6),
-            ),
-        ],
-      ),
-    );""",
-        "desktop_home_soft_dismissible_banner",
-    )
-
-    # -------------------------------------------------------------------------
-    # E. Desktop Right Pane: Unified Single-Row Command Bar & Quiet Status Strip
-    # -------------------------------------------------------------------------
-    desktop_conn = pathlib.Path("flutter/lib/desktop/pages/connection_page.dart")
-    replace_exact(
-        desktop_conn,
-        "import 'dart:async';",
-        "import 'dart:async';\nimport 'dart:ui' show FontFeature;",
-        "desktop_conn_import_font_feature",
-    )
-    replace_exact(
-        desktop_conn,
-        """  double get em => 14.0;
-  double? get height => bind.isIncomingOnly() ? null : em * 3;""",
-        """  double get em => 12.5;
-  double? get height => bind.isIncomingOnly() ? null : 36.0;""",
-        "desktop_conn_status_height",
-    )
-    replace_exact(
-        desktop_conn,
-        """    setupServerWidget() => Flexible(
-          child: Offstage(
-            offstage: !(!_svcStopped.value &&
-                stateGlobal.svcStatus.value == SvcStatus.ready &&
-                _svcIsUsingPublicServer.value),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Text(', ', style: TextStyle(fontSize: em)),
-                Flexible(
-                  child: InkWell(
-                    onTap: onUsePublicServerGuide,
-                    child: Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            translate('setup_server_tip'),
-                            style: TextStyle(
-                                decoration: TextDecoration.underline,
-                                fontSize: em),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                )
-              ],
-            ),
-          ),
-        );
-
-    basicWidget() => Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Container(
-              height: 8,
-              width: 8,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(4),
-                color: _svcStopped.value ||
-                        stateGlobal.svcStatus.value == SvcStatus.connecting
-                    ? kColorWarn
-                    : (stateGlobal.svcStatus.value == SvcStatus.ready
-                        ? Color.fromARGB(255, 50, 190, 166)
-                        : Color.fromARGB(255, 224, 79, 95)),
-              ),
-            ).marginSymmetric(horizontal: em),
-            Container(
-              width: isIncomingOnly ? 226 : null,
-              child: _buildConnStatusMsg(),
-            ),
-            // stop
-            if (!isIncomingOnly) startServiceWidget(),
-            // ready && public
-            // No need to show the guide if is custom client.
-            if (!isIncomingOnly) setupServerWidget(),
-          ],
-        );""",
-        """    basicWidget() {
-      final isReady =
-          !_svcStopped.value && stateGlobal.svcStatus.value == SvcStatus.ready;
-      final isWarn = _svcStopped.value ||
-          stateGlobal.svcStatus.value == SvcStatus.connecting;
-      final isDark = Theme.of(context).brightness == Brightness.dark;
-      final dotColor = isReady
-          ? const Color(0xFF32BEA6)
-          : (isWarn ? kColorWarn : const Color(0xFFE04F5F));
-      final abnormalBg = isWarn
-          ? (isDark ? const Color(0xFF2E2318) : const Color(0xFFFFF4E6))
-          : (isDark ? const Color(0xFF331B20) : const Color(0xFFFDEEEF));
-      final abnormalFg = isWarn
-          ? (isDark ? const Color(0xFFFFB057) : const Color(0xFFB5600A))
-          : (isDark ? const Color(0xFFFF7B89) : const Color(0xFFB92B3B));
-
-      return Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          const SizedBox(width: 14),
-          if (isReady) ...[
-            Container(
-              height: 6,
-              width: 6,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: dotColor,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              translate('Ready'),
-              style: TextStyle(
-                fontSize: em,
-                color: isDark
-                    ? const Color(0xFF8B8A9C)
-                    : const Color(0xFF777382),
-              ),
-            ),
-          ] else ...[
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: abnormalBg,
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: abnormalFg.withOpacity(0.35), width: 1),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    height: 6,
-                    width: 6,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: dotColor,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  DefaultTextStyle.merge(
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      color: abnormalFg,
-                    ),
-                    child: _buildConnStatusMsg(),
-                  ),
-                ],
-              ),
-            ),
-          ],
-          if (!isIncomingOnly) startServiceWidget(),
-        ],
-      );
-    }""",
-        "desktop_conn_quiet_status_strip",
-    )
-
-    replace_exact(
-        desktop_conn,
-        """            Row(
-              children: [
-                Flexible(child: _buildRemoteIDTextField(context)),
-              ],
-            ).marginOnly(top: 22),
-            SizedBox(height: 12),
-            Divider().paddingOnly(right: 12),
-            Expanded(child: PeerTabPage()),
-          ],
-        ).paddingOnly(left: 12.0)),""",
-        """            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 16, 16, 14),
-              child: _buildRemoteIDTextField(context),
-            ),
-            Expanded(child: PeerTabPage()),
-          ],
-        ).paddingOnly(left: 12.0)),""",
-        "desktop_conn_remove_redundant_divider",
-    )
-
-    replace_exact(
-        desktop_conn,
-        """  Widget _buildRemoteIDTextField(BuildContext context) {
-    var w = Container(
-      width: 320 + 20 * 2,
-      padding: const EdgeInsets.fromLTRB(20, 24, 20, 22),
-      decoration: BoxDecoration(
-          borderRadius: const BorderRadius.all(Radius.circular(13)),
-          border: Border.all(color: Theme.of(context).colorScheme.background)),
-      child: Ink(
-        child: Column(
-          children: [
-            getConnectionPageTitle(context, false).marginOnly(bottom: 15),
-            Row(
-              children: [
-                Expanded(
-                    child: RawAutocomplete<Peer>(
-                  optionsBuilder: (TextEditingValue textEditingValue) {
-                    if (textEditingValue.text == '') {
-                      _autocompleteOpts = const Iterable<Peer>.empty();
-                    } else if (_allPeersLoader.peers.isEmpty &&
-                        !_allPeersLoader.isPeersLoaded) {
-                      Peer emptyPeer = Peer(
-                        id: '',
-                        username: '',
-                        hostname: '',
-                        alias: '',
-                        platform: '',
-                        tags: [],
-                        hash: '',
-                        password: '',
-                        forceAlwaysRelay: false,
-                        rdpPort: '',
-                        rdpUsername: '',
-                        loginName: '',
-                        device_group_name: '',
-                        note: '',
-                      );
-                      _autocompleteOpts = [emptyPeer];
-                    } else {
-                      String textWithoutSpaces =
-                          textEditingValue.text.replaceAll(" ", "");
-                      if (int.tryParse(textWithoutSpaces) != null) {
-                        textEditingValue = TextEditingValue(
-                          text: textWithoutSpaces,
-                          selection: textEditingValue.selection,
-                        );
-                      }
-                      String textToFind = textEditingValue.text.toLowerCase();
-                      _autocompleteOpts = _allPeersLoader.peers
-                          .where((peer) =>
-                              peer.id.toLowerCase().contains(textToFind) ||
-                              peer.username
-                                  .toLowerCase()
-                                  .contains(textToFind) ||
-                              peer.hostname
-                                  .toLowerCase()
-                                  .contains(textToFind) ||
-                              peer.alias.toLowerCase().contains(textToFind))
-                          .toList();
-                      _allPeersLoader.queryOnlines(_autocompleteOpts);
-                    }
-                    return _autocompleteOpts;
-                  },
-                  focusNode: _idFocusNode,
-                  textEditingController: _idEditingController,
-                  fieldViewBuilder: (
-                    BuildContext context,
-                    TextEditingController fieldTextEditingController,
-                    FocusNode fieldFocusNode,
-                    VoidCallback onFieldSubmitted,
-                  ) {
-                    updateTextAndPreserveSelection(
-                        fieldTextEditingController, _idController.text);
-                    return Obx(() => TextField(
-                          autocorrect: false,
-                          enableSuggestions: false,
-                          keyboardType: TextInputType.visiblePassword,
-                          focusNode: fieldFocusNode,
-                          style: const TextStyle(
-                            fontFamily: 'WorkSans',
-                            fontSize: 22,
-                            height: 1.4,
-                          ),
-                          maxLines: 1,
-                          cursorColor:
-                              Theme.of(context).textTheme.titleLarge?.color,
-                          decoration: InputDecoration(
-                              filled: false,
-                              counterText: '',
-                              hintText: _idInputFocused.value
-                                  ? null
-                                  : translate('Enter Remote ID'),
-                              contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 15, vertical: 13)),
-                          controller: fieldTextEditingController,
-                          inputFormatters: [IDTextInputFormatter()],
-                          onChanged: (v) {
-                            _idController.id = v;
-                          },
-                          onSubmitted: (_) {
-                            onConnect();
-                          },
-                        ).workaroundFreezeLinuxMint());
-                  },
-                  onSelected: (option) {
-                    setState(() {
-                      _idController.id = option.id;
-                      FocusScope.of(context).unfocus();
-                    });
-                  },
-                  optionsViewBuilder: (BuildContext context,
-                      AutocompleteOnSelected<Peer> onSelected,
-                      Iterable<Peer> options) {
-                    options = _autocompleteOpts;
-                    double maxHeight = options.length * 50;
-                    if (options.length == 1) {
-                      maxHeight = 52;
-                    } else if (options.length == 3) {
-                      maxHeight = 146;
-                    } else if (options.length == 4) {
-                      maxHeight = 193;
-                    }
-                    maxHeight = maxHeight.clamp(0, 200);
-
-                    return Align(
-                      alignment: Alignment.topLeft,
-                      child: Container(
-                          decoration: BoxDecoration(
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withOpacity(0.3),
-                                blurRadius: 5,
-                                spreadRadius: 1,
-                              ),
-                            ],
-                          ),
-                          child: ClipRRect(
-                              borderRadius: BorderRadius.circular(5),
-                              child: Material(
-                                elevation: 4,
-                                child: ConstrainedBox(
-                                  constraints: BoxConstraints(
-                                    maxHeight: maxHeight,
-                                    maxWidth: 319,
-                                  ),
-                                  child: _allPeersLoader.peers.isEmpty &&
-                                          !_allPeersLoader.isPeersLoaded
-                                      ? Container(
-                                          height: 80,
-                                          child: Center(
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                            ),
-                                          ))
-                                      : Padding(
-                                          padding:
-                                              const EdgeInsets.only(top: 5),
-                                          child: ListView(
-                                            children: options
-                                                .map((peer) =>
-                                                    AutocompletePeerTile(
-                                                        onSelect: () =>
-                                                            onSelected(peer),
-                                                        peer: peer))
-                                                .toList(),
-                                          ),
-                                        ),
-                                ),
-                              ))),
-                    );
-                  },
-                )),
-              ],
-            ),
-            Padding(
-              padding: const EdgeInsets.only(top: 13.0),
-              child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-                SizedBox(
-                  height: 28.0,
-                  child: ElevatedButton(
-                    onPressed: () {
-                      onConnect();
-                    },
-                    child: Text(translate("Connect")),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Container(
-                  height: 28.0,
-                  width: 28.0,
-                  decoration: BoxDecoration(
-                    border: Border.all(color: Theme.of(context).dividerColor),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Center(
-                    child: StatefulBuilder(
-                      builder: (context, setState) {
-                        var offset = Offset(0, 0);
-                        return Obx(() => InkWell(
-                              child: _menuOpen.value
-                                  ? Transform.rotate(
-                                      angle: pi,
-                                      child: Icon(IconFont.more, size: 14),
-                                    )
-                                  : Icon(IconFont.more, size: 14),
-                              onTapDown: (e) {
-                                offset = e.globalPosition;
-                              },
-                              onTap: () async {
-                                _menuOpen.value = true;
-                                final x = offset.dx;
-                                final y = offset.dy;
-                                await mod_menu
-                                    .showMenu(
-                                  context: context,
-                                  position: RelativeRect.fromLTRB(x, y, x, y),
-                                  items: [
-                                    (
-                                      'Transfer file',
-                                      () => onConnect(isFileTransfer: true)
-                                    ),
-                                    if (!isViewCameraMenuHidden())
-                                      (
-                                        'View camera',
-                                        () => onConnect(isViewCamera: true)
-                                      ),
-                                    if (!isTerminalMenuHidden())
-                                      (
-                                        '${translate('Terminal')} (beta)',
-                                        () => onConnect(isTerminal: true)
-                                      ),
-                                    // `connect` routes this through the
-                                    // desktop path only; the peer card gates
-                                    // it the same way.
-                                    if (isDesktop && !isTcpTunnelingMenuHidden())
-                                      (
-                                        'TCP tunneling',
-                                        () => onConnect(isTcpTunneling: true)
-                                      ),
-                                  ]
-                                      .map<MenuEntryBase<String>>(
-                                          (e) => MenuEntryButton<String>(
-                                            childBuilder: (TextStyle? style) =>
-                                                Text(
-                                              translate(e.$1),
-                                              style: style,
-                                            ),
-                                            proc: () => e.$2(),
-                                            padding: EdgeInsets.symmetric(
-                                                horizontal:
-                                                    kDesktopMenuPadding.left),
-                                            dismissOnClicked: true,
-                                          ))
-                                      .followedBy([
-                                        MenuEntryDivider<String>(),
-                                        _requestApprovalMenu(context),
-                                      ])
-                                      .map((e) => e.build(
-                                          context,
-                                          const MenuConfig(
-                                              commonColor: CustomPopupMenuTheme
-                                                  .commonColor,
-                                              height:
-                                                  CustomPopupMenuTheme.height,
-                                              dividerHeight:
-                                                  CustomPopupMenuTheme
-                                                      .dividerHeight)))
-                                      .expand((i) => i)
-                                      .toList(),
-                                  elevation: 8,
-                                )
-                                    .then((_) {
-                                  _menuOpen.value = false;
-                                });
-                              },
-                            ));
-                      },
-                    ),
-                  ),
-                ),
-              ]),
-            ),
-          ],
-        ),
-      ),
-    );
-    return Container(
-        constraints: const BoxConstraints(maxWidth: 600), child: w);
-  }""",
-        """  Widget _buildRemoteIDTextField(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final secondaryBg = isDark ? const Color(0xFF23232E) : Colors.white;
-    final secondaryBorder =
-        isDark ? const Color(0xFF3A3A4A) : const Color(0xFFD3C9BC);
-
-    final w = Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        Expanded(
-          child: RawAutocomplete<Peer>(
-            optionsBuilder: (TextEditingValue textEditingValue) {
-              if (textEditingValue.text == '') {
-                _autocompleteOpts = const Iterable<Peer>.empty();
-              } else if (_allPeersLoader.peers.isEmpty &&
-                  !_allPeersLoader.isPeersLoaded) {
-                Peer emptyPeer = Peer(
-                  id: '',
-                  username: '',
-                  hostname: '',
-                  alias: '',
-                  platform: '',
-                  tags: [],
-                  hash: '',
-                  password: '',
-                  forceAlwaysRelay: false,
-                  rdpPort: '',
-                  rdpUsername: '',
-                  loginName: '',
-                  device_group_name: '',
-                  note: '',
-                );
-                _autocompleteOpts = [emptyPeer];
-              } else {
-                String textWithoutSpaces =
-                    textEditingValue.text.replaceAll(" ", "");
-                if (int.tryParse(textWithoutSpaces) != null) {
-                  textEditingValue = TextEditingValue(
-                    text: textWithoutSpaces,
-                    selection: textEditingValue.selection,
-                  );
-                }
-                String textToFind = textEditingValue.text.toLowerCase();
-                _autocompleteOpts = _allPeersLoader.peers
-                    .where((peer) =>
-                        peer.id.toLowerCase().contains(textToFind) ||
-                        peer.username.toLowerCase().contains(textToFind) ||
-                        peer.hostname.toLowerCase().contains(textToFind) ||
-                        peer.alias.toLowerCase().contains(textToFind))
-                    .toList();
-                _allPeersLoader.queryOnlines(_autocompleteOpts);
-              }
-              return _autocompleteOpts;
-            },
-            focusNode: _idFocusNode,
-            textEditingController: _idEditingController,
-            fieldViewBuilder: (
-              BuildContext context,
-              TextEditingController fieldTextEditingController,
-              FocusNode fieldFocusNode,
-              VoidCallback onFieldSubmitted,
-            ) {
-              updateTextAndPreserveSelection(
-                  fieldTextEditingController, _idController.text);
-              return Obx(() => SizedBox(
-                    height: 44,
-                    child: TextField(
-                      autocorrect: false,
-                      enableSuggestions: false,
-                      keyboardType: TextInputType.visiblePassword,
-                      focusNode: fieldFocusNode,
-                      style: const TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w500,
-                        letterSpacing: 0.6,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                      maxLines: 1,
-                      cursorColor: isDark ? MyTheme.accent : MyTheme.accentLight,
-                      decoration: InputDecoration(
-                        filled: true,
-                        counterText: '',
-                        prefixIcon: Icon(
-                          Icons.desktop_windows_outlined,
-                          size: 18,
-                          color: Theme.of(context).hintColor,
-                        ),
-                        hintText: _idInputFocused.value
-                            ? null
-                            : translate('Enter Remote ID'),
-                        contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 11),
-                      ),
-                      controller: fieldTextEditingController,
-                      inputFormatters: [IDTextInputFormatter()],
-                      onChanged: (v) {
-                        _idController.id = v;
-                      },
-                      onSubmitted: (_) {
-                        onConnect();
-                      },
-                    ).workaroundFreezeLinuxMint(),
-                  ));
-            },
-            onSelected: (option) {
-              setState(() {
-                _idController.id = option.id;
-                FocusScope.of(context).unfocus();
-              });
-            },
-            optionsViewBuilder: (BuildContext context,
-                AutocompleteOnSelected<Peer> onSelected,
-                Iterable<Peer> options) {
-              options = _autocompleteOpts;
-              double maxHeight = options.length * 50;
-              if (options.length == 1) {
-                maxHeight = 52;
-              } else if (options.length == 3) {
-                maxHeight = 146;
-              } else if (options.length == 4) {
-                maxHeight = 193;
-              }
-              maxHeight = maxHeight.clamp(0, 200);
-
-              return Align(
-                alignment: Alignment.topLeft,
-                child: Container(
-                    margin: const EdgeInsets.only(top: 4),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(10),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.28),
-                          blurRadius: 12,
-                          offset: const Offset(0, 4),
-                        ),
-                      ],
-                    ),
-                    child: ClipRRect(
-                        borderRadius: BorderRadius.circular(10),
-                        child: Material(
-                          color: Theme.of(context).cardColor,
-                          elevation: 0,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(10),
-                            side: BorderSide(
-                              color: Theme.of(context).dividerColor,
-                              width: 1,
-                            ),
-                          ),
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(
-                              maxHeight: maxHeight,
-                              maxWidth: 380,
-                            ),
-                            child: _allPeersLoader.peers.isEmpty &&
-                                    !_allPeersLoader.isPeersLoaded
-                                ? const SizedBox(
-                                    height: 80,
-                                    child: Center(
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    ))
-                                : Padding(
-                                    padding: const EdgeInsets.only(top: 4),
-                                    child: ListView(
-                                      children: options
-                                          .map((peer) => AutocompletePeerTile(
-                                              onSelect: () => onSelected(peer),
-                                              peer: peer))
-                                          .toList(),
-                                    ),
-                                  ),
-                          ),
-                        ))),
-              );
-            },
-          ),
-        ),
-        const SizedBox(width: 8),
-        Material(
-          color: secondaryBg,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: BorderSide(color: secondaryBorder, width: 1),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: SizedBox(
-            height: 44,
-            width: 44,
-            child: StatefulBuilder(
-              builder: (context, setState) {
-                var offset = const Offset(0, 0);
-                return Obx(() => InkWell(
-                      child: Center(
-                        child: _menuOpen.value
-                            ? Transform.rotate(
-                                angle: pi,
-                                child: Icon(IconFont.more, size: 15),
-                              )
-                            : Icon(IconFont.more, size: 15),
-                      ),
-                      onTapDown: (e) {
-                        offset = e.globalPosition;
-                      },
-                      onTap: () async {
-                        _menuOpen.value = true;
-                        final x = offset.dx;
-                        final y = offset.dy;
-                        await mod_menu
-                            .showMenu(
-                          context: context,
-                          position: RelativeRect.fromLTRB(x, y, x, y),
-                          items: [
-                            (
-                              'Transfer file',
-                              () => onConnect(isFileTransfer: true)
-                            ),
-                            if (!isViewCameraMenuHidden())
-                              (
-                                'View camera',
-                                () => onConnect(isViewCamera: true)
-                              ),
-                            if (!isTerminalMenuHidden())
-                              (
-                                '${translate('Terminal')} (beta)',
-                                () => onConnect(isTerminal: true)
-                              ),
-                            if (isDesktop && !isTcpTunnelingMenuHidden())
-                              (
-                                'TCP tunneling',
-                                () => onConnect(isTcpTunneling: true)
-                              ),
-                          ]
-                              .map<MenuEntryBase<String>>(
-                                  (e) => MenuEntryButton<String>(
-                                    childBuilder: (TextStyle? style) => Text(
-                                      translate(e.$1),
-                                      style: style,
-                                    ),
-                                    proc: () => e.$2(),
-                                    padding: EdgeInsets.symmetric(
-                                        horizontal: kDesktopMenuPadding.left),
-                                    dismissOnClicked: true,
-                                  ))
-                              .followedBy([
-                                MenuEntryDivider<String>(),
-                                _requestApprovalMenu(context),
-                              ])
-                              .map((e) => e.build(
-                                  context,
-                                  const MenuConfig(
-                                      commonColor:
-                                          CustomPopupMenuTheme.commonColor,
-                                      height: CustomPopupMenuTheme.height,
-                                      dividerHeight:
-                                          CustomPopupMenuTheme.dividerHeight)))
-                              .expand((i) => i)
-                              .toList(),
-                          elevation: 8,
-                        )
-                            .then((_) {
-                          _menuOpen.value = false;
-                        });
-                      },
-                    ));
-              },
-            ),
-          ),
-        ),
-        const SizedBox(width: 8),
-        SizedBox(
-          height: 44,
-          child: ElevatedButton(
-            onPressed: () {
-              onConnect();
-            },
-            style: ElevatedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-            ),
-            child: Text(
-              translate("Connect"),
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-            ),
-          ),
-        ),
-      ],
-    );
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 640),
-        child: w,
-      ),
-    );
-  }""",
-        "desktop_conn_unified_command_bar",
-    )
-
-    # -------------------------------------------------------------------------
-    # F. Desktop Settings: Remove 4px left stripe, clean cards, clean About
+    # D. Desktop Settings: Remove 4px left stripe, clean cards, clean About
     # -------------------------------------------------------------------------
     desktop_settings = pathlib.Path("flutter/lib/desktop/pages/desktop_setting_page.dart")
     replace_exact(
@@ -3150,7 +1535,7 @@ const backgroundEndColor = Color(0xFF1B1B23);""",
     )
 
     # -------------------------------------------------------------------------
-    # G. Peer tabs, Connection Manager header & Update progress bar colors
+    # E. Peer tabs and Connection Manager header
     # -------------------------------------------------------------------------
     replace_exact(
         pathlib.Path("flutter/lib/common/widgets/peer_tab_page.dart"),
@@ -3179,15 +1564,8 @@ const backgroundEndColor = Color(0xFF1B1B23);""",
         "desktop_server_page_cm_gradient",
     )
 
-    replace_exact(
-        pathlib.Path("flutter/lib/desktop/widgets/update_progress.dart"),
-        """      valueColor: const AlwaysStoppedAnimation<Color>(Colors.blue),""",
-        """      valueColor: const AlwaysStoppedAnimation<Color>(MyTheme.accent),""",
-        "update_progress_bar_burger_accent",
-    )
-
     # -------------------------------------------------------------------------
-    # H. Android Mobile UI: Brand Header, Concave Command Input, Settings Theme
+    # F. Android Mobile UI: Brand Header, Concave Command Input, Settings Theme
     # -------------------------------------------------------------------------
     mobile_home = pathlib.Path("flutter/lib/mobile/pages/home_page.dart")
     replace_exact(
@@ -3656,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.20").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "88").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.21").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "89").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -4707,34 +3085,8 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     )
 
     # =========================================================================
-    # 6. Flutter UI: Self-hosted auto-update UI on Windows & Android
+    # 6. Android self-hosted updates. Windows updates live in GPUI.
     # =========================================================================
-    desktop_home = pathlib.Path("flutter/lib/desktop/pages/desktop_home_page.dart")
-    replace_exact(
-        desktop_home,
-        """      GestureTapCallback onPressed = () async {
-        final Uri url = Uri.parse('https://rustdesk.com/download');
-        await launchUrl(url);
-      };""",
-        f"""      GestureTapCallback onPressed = () async {{
-        final ver = bind.mainGetNewVersion();
-        final Uri url = Uri.parse(
-            '{update_base_url}/releases/download/$ver/BurgerRemote-$ver-windows-x86_64.exe');
-        await launchUrl(url);
-      }};""",
-        "desktop_home_portable_download_url",
-    )
-    replace_exact(
-        desktop_home,
-        """          help: isToUpdate ? 'Changelog' : null,
-          link: isToUpdate
-              ? 'https://github.com/rustdesk/rustdesk/releases/tag/${bind.mainGetNewVersion()}'
-              : null);""",
-        """          help: null,
-          link: null);""",
-        "desktop_home_remove_upstream_changelog_link",
-    )
-
     conn_page = pathlib.Path("flutter/lib/mobile/pages/connection_page.dart")
     replace_exact(
         conn_page,
@@ -5100,9 +3452,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     # =========================================================================
     apply_gui_craft_overhaul(version)
     generate_burger_icons()
-    apply_gpui_desktop(version, update_base_url)
-    apply_burger_native_update_host()
-    apply_burger_native_update_ui()
+    apply_gpui_desktop(version)
     apply_burger_stream_recovery()
     apply_burger_delivery_feedback()
     apply_burger_capture_continuity()
@@ -5110,6 +3460,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_frame_pacing()
     apply_burger_busy_gpu()
     apply_burger_capture_recovery()
+    apply_burger_monitor_startup()
     apply_burger_portable_update(update_base_url)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
@@ -5154,13 +3505,6 @@ String get appName {
 String get appName => _appName;""",
         "common_dart_app_name_burger_remote",
     )
-    replace_exact(
-        pathlib.Path("flutter/lib/desktop/pages/desktop_home_page.dart"),
-        '          "${translate("new-version-of-{${bind.mainGetAppNameSync()}}-tip")} (${bind.mainGetNewVersion()}).",',
-        '          "${translate("new-version-of-{Burger Remote}-tip")} (${bind.mainGetNewVersion()}).",',
-        "desktop_home_update_banner_burger_remote",
-    )
-
     # 3. Portable self-extractor Cargo.toml + Cargo.lock (Windows File Explorer Properties -> ProductName & Version)
     portable_toml = pathlib.Path("libs/portable/Cargo.toml")
     replace_exact(
@@ -10061,554 +8405,6 @@ def apply_burger_packaging() -> None:
         'Cabinet="cab1.cab" EmbedCab="yes" CompressionLevel="medium"', "msi_fast_cabinet")
 
 
-def apply_burger_native_update_host() -> None:
-    """Keep the signed Windows updater in the GPUI shell, using existing FFI."""
-    host = pathlib.Path("flutter/lib/burger_gpui.dart")
-    anchor = "  bool get active => _process != null && !_closed;"
-    replace_exact(
-        host,
-        anchor,
-        r"""  String _updatePhase = 'idle';
-  int _updatePercent = -1;
-  String _updateError = '';
-  int _updateEpoch = 0;
-  String? _updateJob;
-  String? _readyUpdateUrl;
-  Future<void> _updateCommands = Future<void>.value();
-  Future<void> _updateTask = Future<void>.value();
-  Timer? _installWatchdog;
-  static const _installHandler = 'burger-gpui-install';
-
-  void _setUpdate(String phase, {int percent = -1, String error = ''}) {
-    _updatePhase = phase;
-    _updatePercent = percent;
-    _updateError = error;
-    if (phase == 'idle' || phase == 'error') _readyUpdateUrl = null;
-    _scheduleRefresh();
-  }
-
-  void _stopInstallListener() {
-    _installWatchdog?.cancel();
-    _installWatchdog = null;
-    platformFFI.unregisterEventHandler('update-me', _installHandler);
-  }
-
-  void _resetUpdate() {
-    ++_updateEpoch;
-    if (_updatePhase == 'installing') _stopInstallListener();
-    _setUpdate('idle');
-  }
-
-  // The Rust worker owns its partial file. Do not remove a live job from
-  // the map: cancellation is asynchronous and its ID is reused on retry.
-  Future<void> _cancelUpdateJob() async {
-    final job = _updateJob;
-    if (job == null) return;
-    await bind.mainSetCommon(key: 'cancel-downloader', value: job);
-    for (var i = 0; i < 40; i++) {
-      final raw = await bind.mainGetCommon(key: 'download-data-$job');
-      if (raw == 'error:Downloader not found') {
-        _updateJob = null;
-        return;
-      }
-      final data = jsonDecode(raw) as Map<String, dynamic>;
-      if (data['finished'] == true || data['error'] != null) {
-        await bind.mainSetCommon(key: 'remove-downloader', value: job);
-        _updateJob = null;
-        return;
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-    }
-    // Leave the ID tracked. A retry must finish cleanup before reusing it.
-    throw TimeoutException('cancel');
-  }
-
-  void _beginUpdate(String releasePage) {
-    if (_updatePhase != 'idle' && _updatePhase != 'error') return;
-    final epoch = ++_updateEpoch;
-    _setUpdate('verifying');
-    // Rust caches the last signed artifact and keys downloads by URL.
-    // Serialize retries, including a cancelled metadata request still in FFI.
-    _updateTask = _updateTask.then((_) => _downloadUpdate(epoch, releasePage));
-  }
-
-  Future<void> _downloadUpdate(int epoch, String releasePage) async {
-    bool current() => active && epoch == _updateEpoch;
-    if (!current()) return;
-    var failure = '上次下载尚未结束，请稍后重试';
-    try {
-      await _cancelUpdateJob();
-      if (!current()) return;
-      failure = '无法验证更新信息，请检查网络后重试';
-      final url = await bind.mainGetCommon(
-        key: 'verified-download-url-$releasePage',
-      );
-      if (!current()) return;
-      final uri = Uri.tryParse(url);
-      if (uri == null || !uri.hasAuthority || uri.host.isEmpty ||
-          (uri.scheme != 'https' && uri.scheme != 'http')) {
-        throw StateError('metadata');
-      }
-      // download_file registers the signed URL as its ID before the setter
-      // returns. Ignore unrelated global download-new-version notifications.
-      failure = '更新包下载失败，请检查网络和磁盘空间后重试';
-      _updateJob = url;
-      _setUpdate('downloading', percent: 0);
-      await bind.mainSetCommon(key: 'download-new-version', value: url);
-      final stalled = Stopwatch()..start();
-      var previous = 0;
-      while (current()) {
-        final raw = await bind.mainGetCommon(key: 'download-data-$url');
-        if (!current()) return;
-        final data = jsonDecode(raw) as Map<String, dynamic>;
-        final total = data['total_size'];
-        final received = data['downloaded_size'];
-        if (data['error'] != null || total is! int || total <= 0 ||
-            received is! int || received < previous || received > total) {
-          throw StateError('download');
-        }
-        if (data['finished'] == true) {
-          if (received != total) throw StateError('size');
-          await bind.mainSetCommon(key: 'remove-downloader', value: url);
-          _updateJob = null;
-          if (!current()) return;
-          _readyUpdateUrl = url;
-          _setUpdate('ready', percent: 100);
-          return;
-        }
-        if (received > previous) {
-          previous = received;
-          stalled.reset();
-        } else if (stalled.elapsed >= const Duration(seconds: 45)) {
-          failure = '下载长时间没有进展，请检查网络后重试';
-          throw TimeoutException('download');
-        }
-        final percent = (received * 100 ~/ total).clamp(0, 99).toInt();
-        if (percent != _updatePercent) {
-          _setUpdate('downloading', percent: percent);
-        }
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-      }
-    } catch (_) {
-      if (current()) _setUpdate('error', error: failure);
-    } finally {
-      if (_updateJob != null) {
-        try {
-          await _cancelUpdateJob();
-        } catch (_) {
-          // Keep the ID for cleanup before a subsequent retry.
-        }
-      }
-    }
-  }
-
-  Future<void> _installUpdate() async {
-    final url = _readyUpdateUrl;
-    if (_updatePhase != 'ready' || url == null || !bind.mainIsInstalled()) {
-      return;
-    }
-    final epoch = ++_updateEpoch;
-    _setUpdate('installing', percent: 100);
-    void failed() {
-      if (epoch != _updateEpoch || _updatePhase != 'installing') return;
-      _stopInstallListener();
-      _setUpdate('error', error: '未能完成更新，请重试并允许 Windows 安装请求');
-    }
-
-    try {
-      // Only errors are sent as global events. A successful installation
-      // normally exits this process. Never accept a URL or path from GPUI.
-      platformFFI.registerEventHandler('update-me', _installHandler, (evt) async {
-        if (evt.containsKey('error')) Timer.run(failed);
-      }, replace: true);
-      await bind.mainSetCommon(key: 'update-me', value: url);
-      if (epoch == _updateEpoch && _updatePhase == 'installing') {
-        _installWatchdog = Timer(const Duration(seconds: 90), failed);
-      }
-    } catch (_) {
-      failed();
-    }
-  }
-
-""" + anchor,
-        "GPUI signed update lifecycle and native download progress",
-    )
-    replace_exact(
-        host,
-        """          } else if (op == 'closed') {
-            _closed = true;
-          } else if (ready.isCompleted && active) {
-            _handle(process, msg);
-          }""",
-        """          } else if (op == 'closed') {
-            _closed = true;
-            if (_updatePhase != 'installing') _resetUpdate();
-          } else if (ready.isCompleted && active) {
-            if (op == 'update' || op == 'update_cancel' ||
-                op == 'update_install' || op == 'update_close') {
-              // Preserve click order across the async local-input check.
-              // Downloads and installer handoff run outside this short queue.
-              _updateCommands = _updateCommands.then((_) async {
-                if (_process == process && active) await _handle(process, msg);
-              }).catchError((_) {});
-            } else {
-              _handle(process, msg);
-            }
-          }""",
-        "GPUI preserve update command order across permission checks",
-    )
-    replace_exact(
-        host,
-        "      final frame = jsonEncode(data);",
-        """      data['update_phase'] = _updatePhase;
-      data['update_percent'] = _updatePercent;
-      data['update_error'] = _updateError;
-      final frame = jsonEncode(data);""",
-        "GPUI update state without URLs or native errors",
-    )
-    replace_exact(
-        host,
-        """        case 'update':
-          if (stateGlobal.updateUrl.value.isEmpty) {""",
-        """        case 'update_cancel':
-        case 'update_close':
-          if (_updatePhase != 'installing') _resetUpdate();
-          break;
-        case 'update_install':
-          unawaited(_installUpdate());
-          break;
-        case 'update':
-          if (stateGlobal.updateUrl.value.isEmpty) {""",
-        "GPUI update controls under the existing local input guard",
-    )
-    replace_exact(
-        host,
-        """            _auxiliary = true;
-            Get.find<gpui_tab.DesktopTabController>()
-                .jumpToByKey(kTabLabelHomePage);
-            await windowOnTop(null);
-            await gpui_update.handleUpdate(stateGlobal.updateUrl.value);""",
-        "            _beginUpdate(stateGlobal.updateUrl.value);",
-        "GPUI installed update without exposing Flutter home",
-    )
-    replace_exact(
-        host,
-        """        _detachListeners();
-        _process = null;""",
-        """        _detachListeners();
-        final installing = _updatePhase == 'installing';
-        _process = null;
-        _resetUpdate();
-        if (_updateJob != null) {
-          // Give the native worker time to cancel before the host may exit.
-          await _updateTask.timeout(const Duration(seconds: 5), onTimeout: () {});
-          if (_process != null) return;
-        }""",
-        "GPUI update cleanup when the shell exits",
-    )
-    replace_exact(
-        host,
-        """        } else if (!_closed) {
-          // GPU/driver crash fallback: surface the Flutter home window safely.""",
-        """        } else if (installing) {
-          // The installer can terminate the shell before replacing its files.
-          return;
-        } else if (!_closed) {
-          // GPU/driver crash fallback: surface the Flutter home window safely.""",
-        "GPUI suppress Flutter crash fallback during installer handoff",
-    )
-
-
-def apply_burger_native_update_ui() -> None:
-    """Render signed update status and explicit install actions inside the GPUI shell."""
-    source = pathlib.Path("burger-gpui/src/main.rs")
-
-    def patch(old, new, label):
-        replace_exact(source, old, new, "native_update_" + label)
-
-    patch("""#[derive(Default, Deserialize)]
-#[serde(default)]
-struct State {""",
-          """#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum UpdatePhase {
-    Verifying,
-    Downloading,
-    Ready,
-    Installing,
-    Error,
-    #[default]
-    #[serde(other)]
-    Idle,
-}
-
-impl UpdatePhase {
-    fn actions(self) -> (Option<(&'static str, &'static str)>, Option<(&'static str, &'static str)>) {
-        match self {
-            Self::Verifying | Self::Downloading => (Some(("取消", "update_cancel")), None),
-            Self::Ready => (Some(("稍后", "update_close")), Some(("立即安装", "update_install"))),
-            Self::Error => (Some(("关闭", "update_close")), Some(("重试", "update"))),
-            Self::Installing | Self::Idle => (None, None),
-        }
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct State {""", "phase")
-    patch("""    update: String,
-    theme: String,""",
-          """    update: String,
-    update_phase: UpdatePhase,
-    update_percent: Option<i32>,
-    update_error: String,
-    theme: String,""", "state")
-    patch("""impl State {
-    fn has_book_error(&self) -> bool {""",
-          """impl State {
-    fn native_update(&self) -> UpdatePhase {
-        if self.installed { self.update_phase } else { UpdatePhase::Idle }
-    }
-
-    fn download_progress(&self) -> Option<i32> {
-        if self.native_update() != UpdatePhase::Downloading {
-            return None;
-        }
-        self.update_percent.filter(|v| *v >= 0).map(|v| v.min(100))
-    }
-
-    fn update_status(&self, phase: UpdatePhase) -> String {
-        let version = self.update.trim();
-        let suffix = if version.is_empty() { String::new() } else { format!(" {version}") };
-        match phase {
-            UpdatePhase::Verifying => format!("正在校验更新{suffix}"),
-            UpdatePhase::Downloading => format!("正在下载{suffix}"),
-            UpdatePhase::Ready => format!("版本{suffix} 已就绪，安装将重启应用"),
-            UpdatePhase::Installing => format!("正在安装{suffix}"),
-            UpdatePhase::Error => {
-                let reason = self.update_error.split_whitespace().collect::<Vec<_>>().join(" ");
-                if reason.is_empty() { "更新失败，请重试".into() } else { reason }
-            }
-            UpdatePhase::Idle => String::new(),
-        }
-    }
-
-    fn has_book_error(&self) -> bool {""", "presentation")
-    patch("""                if next.update != self.update_dismissed && next.update.is_empty() {""",
-          """                // The host owns the long-running transfer. Once it has acknowledged
-                // a phase change, its state supersedes the local button press.
-                if next.native_update() != self.state.native_update() {
-                    for op in ["update", "update_install", "update_cancel", "update_close"] {
-                        self.pending_ops.remove(op);
-                    }
-                }
-                if next.update != self.update_dismissed && next.update.is_empty() {""", "ack")
-    patch("""            "check" | "connect" | "login" | "saveNetwork" | "unlockSecurity" | "setPermanentPassword"
-        ) && self.pending_ops.contains(&op)""",
-          """            "check" | "connect" | "login" | "saveNetwork" | "unlockSecurity" | "setPermanentPassword"
-                | "update" | "update_cancel" | "update_close" | "update_install"
-        ) && self.pending_ops.contains(&op)""", "deduplicate")
-    patch("""    fn settings_about(&self, cx: &Context<Self>) -> Div {""",
-          """    fn visible_update(&self) -> UpdatePhase {
-        let phase = self.state.native_update();
-        if !self.state.installed {
-            return UpdatePhase::Idle;
-        }
-        if self.is_pending("update") && matches!(phase, UpdatePhase::Idle | UpdatePhase::Error) {
-            return UpdatePhase::Verifying;
-        }
-        if self.is_pending("update_install") && phase == UpdatePhase::Ready {
-            return UpdatePhase::Installing;
-        }
-        phase
-    }
-
-    fn native_update_panel(&self, phase: UpdatePhase, cx: &Context<Self>) -> Div {
-        let pal = self.p();
-        let failed = phase == UpdatePhase::Error;
-        let pending_cancel = self.is_pending("update_cancel") || self.is_pending("update_close");
-        let progress = self.state.download_progress();
-        let (secondary, primary) = phase.actions();
-        let detail = if pending_cancel {
-            if self.is_pending("update_close") { "正在关闭".into() } else { "正在取消".into() }
-        } else {
-            self.state.update_status(phase)
-        };
-        let hint = detail.clone();
-        let status_icon = match phase {
-            UpdatePhase::Ready => icon("circle-check", 16., pal.good),
-            UpdatePhase::Error => icon("triangle-alert", 16., pal.danger),
-            UpdatePhase::Downloading if progress.is_some() => icon("burger/download", 16., pal.ink_soft),
-            _ => gpui_component::spinner::Spinner::new().color(rgb(pal.ink_soft).into()).into_any_element(),
-        };
-        row()
-            .flex_none()
-            .mb(px(12.))
-            .px(px(12.))
-            .h(px(54.))
-            .rounded(px(9.))
-            .bg(rgb(if failed { pal.danger_bg } else { pal.well }))
-            .border_1()
-            .border_color(rgb(if failed { pal.danger } else { pal.border }))
-            .gap(px(10.))
-            .child(status_icon)
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(5.))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(px(8.))
-                            .child(
-                                label(detail, 13., if failed { pal.danger } else { pal.ink })
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .id("native-update-status")
-                                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
-                            )
-                            .when_some(progress, |el, percent| {
-                                el.child(mono(format!("{percent}%"), 13., pal.ink).flex_none())
-                            }),
-                    )
-                    .when_some(progress, |el, percent| {
-                        el.child(
-                            gpui_component::progress::Progress::new()
-                                .h(px(4.))
-                                .bg(rgb(pal.ink))
-                                .value(percent as f32),
-                        )
-                    }),
-            )
-            .when(!pending_cancel, |el| {
-                el.when_some(secondary, |el, (caption, op)| {
-                    el.child(
-                        self.secondary_btn(
-                            "native-update-secondary", "",
-                            move |this, _, cx| this.command(json!({"op":op}), cx), cx,
-                        ).h(px(28.)).child(caption),
-                    )
-                })
-                .when_some(primary, |el, (caption, op)| {
-                    el.child(
-                        self.primary_btn(
-                            "native-update-primary", "",
-                            move |this, _, cx| this.command(json!({"op":op}), cx), cx,
-                        ).h(px(28.)).child(caption),
-                    )
-                })
-            })
-    }
-
-    fn settings_about(&self, cx: &Context<Self>) -> Div {""", "panel")
-    patch("""                    .when(!s.update.is_empty(), |el| {
-                        el.child(
-                            self.primary_btn(
-                                "about-update",""",
-          """                    .when(self.visible_update() == UpdatePhase::Idle && !s.update.is_empty(), |el| {
-                        el.child(
-                            self.primary_btn(
-                                "about-update",""", "hide_duplicate")
-    patch("""                            .child(format!("升级至 {}", s.update)),
-                        )
-                    })
-                    .child(
-                        self.secondary_btn(
-                            "about-check",
-                            "",
-                            |this, _, cx| this.command(json!({"op":"check"}), cx),
-                            cx,
-                        )
-                        .h(px(30.))
-                        .min_w(px(84.))
-                        .child(if checking { "检查中" } else { "检查更新" }),
-                    ),""",
-          """                            .child(format!("{} {}", if s.installed { "升级至" } else { "下载" }, s.update)),
-                        )
-                    })
-                    .when(self.visible_update() == UpdatePhase::Idle, |el| {
-                        el.child(
-                            self.secondary_btn(
-                                "about-check",
-                                "",
-                                |this, _, cx| this.command(json!({"op":"check"}), cx),
-                                cx,
-                            )
-                            .h(px(30.))
-                            .min_w(px(84.))
-                            .child(if checking { "检查中" } else { "检查更新" }),
-                        )
-                    }),""", "about_guard")
-    patch("""        let show_update = !self.state.update.is_empty()
-            && self.state.update != self.update_dismissed;""",
-          """        let update_phase = self.visible_update();
-        let show_update = update_phase == UpdatePhase::Idle
-            && !(self.page == Page::Settings && self.settings_tab == SettingsTab::About)
-            && !self.state.update.is_empty()
-            && self.state.update != self.update_dismissed;""", "visibility")
-    patch("""                                    // Dismissible Update Banner (gui-craft rule: clean x dismiss)
-                                    .when(show_update, |el| {""",
-          """                                    .when(update_phase != UpdatePhase::Idle, |el| {
-                                        el.child(self.native_update_panel(update_phase, cx))
-                                    })
-                                    .when(show_update, |el| {""", "mount")
-    patch("""                                                    .text_size(px(12.))
-                                                    .child("更新"),""",
-          """                                                    .text_size(px(12.))
-                                                    .child(if self.state.installed { "更新" } else { "下载" }),""", "portable")
-    patch("""    #[test]
-    fn parses_host_and_preserves_missing_state() {""",
-          """    #[test]
-    fn update_controls_are_host_authorized_and_portable_safe() {
-        use super::UpdatePhase::*;
-        let old: State = serde_json::from_value(json!({"installed":true,"update":"2.0.0"})).unwrap();
-        assert_eq!(old.native_update(), Idle);
-        let portable: State = serde_json::from_value(json!({"installed":false,"update_phase":"ready"})).unwrap();
-        assert_eq!(portable.native_update(), Idle);
-        for phase in ["idle", "unknown", "verifying", "downloading", "ready", "installing", "error"] {
-            let s: State = serde_json::from_value(json!({"installed":true, "update_phase":phase})).unwrap();
-            let (secondary, primary) = s.native_update().actions();
-            assert_eq!(primary.map(|p| p.1), match phase {
-                "ready" => Some("update_install"),
-                "error" => Some("update"),
-                _ => None,
-            });
-            assert_eq!(secondary.map(|p| p.1), match phase {
-                "verifying" | "downloading" => Some("update_cancel"),
-                "ready" | "error" => Some("update_close"),
-                _ => None,
-            });
-        }
-    }
-
-    #[test]
-    fn download_progress_handles_missing_length_and_rounding() {
-        for (value, expected) in [(-1, None), (0, Some(0)), (54, Some(54)), (101, Some(100))] {
-            let mut s: State = serde_json::from_value(json!({
-                "installed":true,"update_phase":"downloading","update_percent":value
-            })).unwrap();
-            assert_eq!(s.download_progress(), expected);
-            s.update_phase = super::UpdatePhase::Ready;
-            assert_eq!(s.download_progress(), None);
-        }
-    }
-
-    #[test]
-    fn update_error_uses_readable_detail_and_fallback() {
-        let mut s: State = serde_json::from_value(json!({
-            "installed":true, "update_phase":"error", "update_error":"  下载失败  请重试  "
-        })).unwrap();
-        assert_eq!(s.update_status(s.native_update()), "下载失败 请重试");
-        s.update_error.clear();
-        assert!(!s.update_status(s.native_update()).is_empty());
-    }
-
-    #[test]
-    fn parses_host_and_preserves_missing_state() {""", "tests")
-
-
 def apply_burger_stream_recovery() -> None:
     """Use sender clock differences to distinguish a late burst from a quiet desktop."""
     def patch(file, old, new, label):
@@ -12024,6 +9820,51 @@ pub fn make_display_changed_msg("""
 """ + anchor, "display_switch")
 
 
+def apply_burger_monitor_startup() -> None:
+    """Do not lay out the statistics chart while a Windows sub-engine starts."""
+    model = pathlib.Path("flutter/lib/models/model.dart")
+    overlay = pathlib.Path("flutter/lib/common/widgets/overlay.dart")
+    replace_exact(model, """  final List<BurgerSample> points = [];
+  Map<String, dynamic> _host = const {};""", """  final List<BurgerSample> points = [];
+  // Keep the overlay visible through idle frames after video has started.
+  bool hasVideo = false;
+  Map<String, dynamic> _host = const {};""", "monitor_video_state")
+    replace_exact(model, """  void reset(bool isDirect, String path) {
+    points.clear();""", """  void reset(bool isDirect, String path) {
+    hasVideo = false;
+    points.clear();""", "monitor_reset_on_connection")
+    replace_exact(model, """      _display = display;
+      points.clear();""", """      _display = display;
+      hasVideo = false;
+      points.clear();""", "monitor_reset_on_display")
+    replace_exact(model, """    points.removeWhere((p) => now - p.timeMs > 60000);""",
+                  """    if (direct != null && (points.last.values.first ?? 0) > 0) {
+      hasVideo = true;
+    }
+    points.removeWhere((p) => now - p.timeMs > 60000);""", "monitor_first_decoded_sample")
+    replace_exact(model, """    if (_show != show) {
+      _show = show;
+      notifyListeners();
+    }
+  }
+
+  updateQualityStatus""", """    if (_show != show) {
+      _show = show;
+      if (!isWindows || burgerHistory.hasVideo) notifyListeners();
+    }
+  }
+
+  updateQualityStatus""", "monitor_defer_initial_notification")
+    replace_exact(overlay, """      if (!model.show) return const SizedBox.shrink();
+      final h = model.burgerHistory;""", """      final h = model.burgerHistory;
+      // The saved toggle is available before the new Flutter engine has a
+      // video surface. Avoid constructing dozens of empty chart paragraphs
+      // in that startup frame, including on rebuilds from unrelated widgets.
+      if (!model.show || (isWindows && !h.hasVideo)) {
+        return const SizedBox.shrink();
+      }""", "monitor_wait_for_video")
+
+
 def apply_burger_capture_recovery() -> None:
     """Avoid premature DXGI fallback, recover the original path, and cut GDI memory traffic."""
     def patch(path, old, new, label):
@@ -12412,8 +10253,6 @@ def apply_burger_portable_update(update_base_url: str) -> None:
 
     pack = "libs/portable/src/main.rs"
     ffi = "src/flutter_ffi.rs"
-    host = "flutter/lib/burger_gpui.dart"
-    ui = "burger-gpui/src/main.rs"
     # Never mix a running portable DLL, a previous release, and installer
     # payloads in the upstream shared extraction directory. Do not purge
     # unrelated releases or files selected by the user.
@@ -12703,179 +10542,397 @@ pub(crate) fn burger_update_portable(download_url: &str) -> hbb_common::ResultTy
     patch("src/common.rs", "                match client.post(&url).json(&request).send().await {",
           """                match client.post(&url).header("Cache-Control", "no-cache")
                     .timeout(std::time::Duration::from_secs(12)).json(&request).send().await {""", "refresh_tag_retry")
-    # Enable the new host-managed flow only for an official launcher. Keep
-    # installer semantics intact when the installed client opened normally.
-    patch(host, "  static const String _updateBaseUrl = '" + update_base_url + "';", r"""  static const _portableAutoKey = 'enable-burger-portable-auto-update';
-  late final bool _portableLauncher =
-      bind.mainGetCommonSync(key: 'burger-portable-launch') == 'true';
-  String _attemptedPortablePage = '';
-  String _appliedPortablePage = '';
-  DateTime _nextUpdateCheck = DateTime.now().add(const Duration(hours: 4));
-
-  bool get _autoPortable => _portableLauncher &&
-      mainGetLocalBoolOptionSync(kOptionEnableCheckUpdate) &&
-      mainGetLocalBoolOptionSync(_portableAutoKey);
-
-  void _checkPortableUpdate() {
-    if (!active || !_portableLauncher || _updatePhase != 'idle') return;
-    if (DateTime.now().isAfter(_nextUpdateCheck)) {
-      _nextUpdateCheck = DateTime.now().add(const Duration(hours: 4));
-      if (mainGetLocalBoolOptionSync(kOptionEnableCheckUpdate)) {
-        bind.mainGetSoftwareUpdateUrl();
-      }
-    }
-    final page = stateGlobal.updateUrl.value;
-    if (page.isNotEmpty && _autoPortable && _appliedPortablePage.isEmpty &&
-        page != _attemptedPortablePage) {
-      _beginUpdate(page, automatic: true);
-    }
-  }""", "auto_settings")
-    patch(host, "      _timer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());",
-          """      _timer = Timer.periodic(const Duration(seconds: 2), (_) {
-        _checkPortableUpdate();
-        _refresh();
-      });""", "auto_tick")
-    patch(host, "    (kOptionAllowAutoUpdate, '自动安装更新', true),",
-          """    (kOptionAllowAutoUpdate, '自动安装更新', true),
-    (_portableAutoKey, '自动更新便携版（下次打开生效）', false),""", "show_toggle")
-    patch(host, "        if (key == kOptionAllowAutoUpdate && !installed) {",
-          """        if ((key == kOptionAllowAutoUpdate && (!installed || _portableLauncher)) ||
-            (key == _portableAutoKey && !_portableLauncher)) {""", "toggle_mode")
-    patch(host, """  void _beginUpdate(String releasePage) {
-    if (_updatePhase != 'idle' && _updatePhase != 'error') return;
-    final epoch = ++_updateEpoch;""", """  void _beginUpdate(String releasePage, {bool automatic = false}) {
-    if (_updatePhase != 'idle' && _updatePhase != 'error') return;
-    if (_portableLauncher) _attemptedPortablePage = releasePage;
-    final epoch = ++_updateEpoch;""", "serialize_update")
-    patch(host, """_downloadUpdate(epoch, releasePage)""", """_downloadUpdate(epoch, automatic)""", "auto_mode")
-    patch(host, """Future<void> _downloadUpdate(int epoch, String releasePage) async {""",
-          """Future<void> _downloadUpdate(int epoch, bool automatic) async {""", "auto_arg")
-    patch(host, """      final url = await bind.mainGetCommon(
-        key: 'verified-download-url-$releasePage',
-      );
-      if (!current()) return;
-      final uri = Uri.tryParse(url);""",
-          """      final url = await bind.mainGetCommon(key: 'burger-latest-verified-url');
-      if (!current()) return;
-      if (url == 'current') {
-        _setUpdate('idle');
-        return;
-      }
-      if (_portableLauncher && stateGlobal.updateUrl.value.isNotEmpty) {
-        _attemptedPortablePage = stateGlobal.updateUrl.value;
-      }
-      final uri = Uri.tryParse(url);""", "refresh_on_click")
-    patch(host, """          _readyUpdateUrl = url;
-          _setUpdate('ready', percent: 100);""", """          if (_portableLauncher) {
-            if (automatic && !_autoPortable) {
-              _setUpdate('idle');
-              return;
-            }
-            failure = '无法替换原 EXE，请确认文件可写并用普通权限运行';
-            _setUpdate('installing', percent: 100);
-            final result = await bind.mainGetCommon(key: 'burger-portable-apply-$url');
-            if (!current()) return;
-            if (result != 'applied') throw StateError('portable');
-            _appliedPortablePage = _attemptedPortablePage;
-            _setUpdate('applied', percent: 100);
-            return;
-          }
-          _readyUpdateUrl = url;
-          _setUpdate('ready', percent: 100);""", "apply_outer")
-    patch(host, """    if (_updatePhase != 'ready' || url == null || !bind.mainIsInstalled()) {""",
-          """    if (_portableLauncher || _updatePhase != 'ready' ||
-        url == null || !bind.mainIsInstalled()) {""", "no_install_for_portable")
-    anchor = "      // Only errors are sent as global events. A successful installation"
-    patch(host, anchor, """      final latest = await bind.mainGetCommon(key: 'burger-latest-verified-url');
-      if (!active || epoch != _updateEpoch) return;
-      if (latest != url) {
-        if (latest == 'current') {
-          _setUpdate('idle');
-        } else if (latest.startsWith('http://') || latest.startsWith('https://')) {
-          _setUpdate('idle');
-          _beginUpdate(stateGlobal.updateUrl.value);
-        } else {
-          _setUpdate('error', error: '无法验证最新版本，请重试');
-        }
-        return;
-      }
-""" + anchor, "refresh_before_install")
-    patch(host, """          if (bind.mainIsInstalled()) {
-            _beginUpdate(stateGlobal.updateUrl.value);
-          } else {
-            final ver = bind.mainGetNewVersion();
-            final uri = Uri.parse(
-              '$_updateBaseUrl/releases/download/$ver/BurgerRemote-$ver-windows-x86_64.exe',
-            );
-            await gpui_url.launchUrl(uri);
-            reply['text'] = '已打开新版本下载链接';
-          }""", """          if (_portableLauncher || bind.mainIsInstalled()) {
-            _beginUpdate(stateGlobal.updateUrl.value);
-          } else {
-            reply.addAll({'error': true, 'text': '请从下载的 Burger Remote EXE 启动更新'});
-          }""", "no_browser")
-    patch("flutter/lib/main.dart", "import 'package:url_launcher/url_launcher.dart' as gpui_url;\n", "", "remove_unused_import")
-    patch(host, """        'installed': installed,""", """        'installed': installed,
-        'portable_update': _portableLauncher,""", "mode_snapshot")
-    patch(host, """            stateGlobal.updateUrl.value.isEmpty ? '' : bind.mainGetNewVersion(),""",
-          """            stateGlobal.updateUrl.value.isEmpty ||
-            (_appliedPortablePage.isNotEmpty && _updatePhase != 'applied')
-                ? '' : bind.mainGetNewVersion(),""", "dismiss_applied")
-    patch(host, """          final result = await triggerManualUpdateCheck();
-          reply['error'] = result == null;""", """          if (_appliedPortablePage.isNotEmpty) {
-            reply['text'] = '原 EXE 已更新，退出后重新打开即可';
-            break;
-          }
-          final result = await triggerManualUpdateCheck();
-          reply['error'] = result == null;""", "no_repeat_prompt")
-
-    patch(ui, "    Ready,\n    Installing,\n    Error,", "    Ready,\n    Installing,\n    Applied,\n    Error,", "applied_phase")
-    patch(ui, """            Self::Installing | Self::Idle => (None, None),""", """            Self::Applied => (Some(("知道了", "update_close")), None),
-            Self::Installing | Self::Idle => (None, None),""", "applied_action")
-    patch(ui, "    installed: bool,", "    installed: bool,\n    portable_update: bool,", "portable_state")
-    patch(ui, """        if self.installed { self.update_phase } else { UpdatePhase::Idle }""",
-          """        if self.portable_update {
-            // Portable updates never launch the system installer.
-            if self.update_phase == UpdatePhase::Ready { UpdatePhase::Idle } else { self.update_phase }
-        } else if self.installed { self.update_phase } else { UpdatePhase::Idle }""", "portable_visibility")
-    patch(ui, """        if !self.state.installed {
-            return UpdatePhase::Idle;
-        }""", """        if !self.state.installed && !self.state.portable_update {
-            return UpdatePhase::Idle;
-        }""", "progress_visibility")
-    patch(ui, """            UpdatePhase::Installing => format!("正在安装{suffix}"),""",
-          """            UpdatePhase::Installing if self.portable_update => format!("正在更新便携版{suffix}"),
-            UpdatePhase::Installing => format!("正在安装{suffix}"),
-            UpdatePhase::Applied => format!("原 EXE 已更新{suffix}，下次打开生效"),""", "applied_status")
-    patch(ui, """            UpdatePhase::Ready => icon("circle-check", 16., pal.good),""",
-          """            UpdatePhase::Ready | UpdatePhase::Applied => icon("circle-check", 16., pal.good),""", "applied_icon")
-    patch(ui, """if s.installed { "升级至" } else { "下载" }""",
-          """if s.installed || s.portable_update { "升级至" } else { "下载" }""", "about_button")
-    patch(ui, """if self.state.installed { "更新" } else { "下载" }""",
-          """if self.state.installed || self.state.portable_update { "更新" } else { "下载" }""", "banner_button")
-    anchor = """        assert_eq!(portable.native_update(), Idle);"""
-    patch(ui, anchor, anchor + r"""
-        for installed in [true, false] {
-            for (phase, expected) in [("downloading", Downloading), ("ready", Idle),
-                                      ("installing", Installing), ("applied", Applied), ("error", Error)] {
-                let s: State = serde_json::from_value(json!({
-                    "installed":installed, "portable_update":true, "update_phase":phase
-                })).unwrap();
-                let flow = s.native_update();
-                assert_eq!(flow, expected);
-                assert_ne!(flow.actions().1.map(|v| v.1), Some("update_install"));
-                if flow == Applied {
-                    assert!(s.update_status(flow).contains("下次打开生效"));
-                    assert_eq!(flow.actions().0.map(|v| v.1), Some("update_close"));
-                }
-            }
-        }""", "test_visibility")
-
 
 # BEGIN GPUI DESKTOP
 # Keep the native shell in its own Cargo workspace. The main engine, bridge
 # generator, Android and portable packer must continue to use Rust 1.75.
-def apply_gpui_desktop(version: str, update_base_url: str) -> None:
+def apply_burger_desktop_host(generate) -> None:
+    """Keep Flutter window services and shared dialogs without building a second desktop home."""
+    import hashlib
+
+    lib = pathlib.Path("flutter/lib")
+    home = lib / "desktop/pages/desktop_home_page.dart"
+    connection = lib / "desktop/pages/connection_page.dart"
+    progress = lib / "desktop/widgets/update_progress.dart"
+    tabs = lib / "desktop/pages/desktop_tab_page.dart"
+
+    # Pin the complete upstream files before moving code out of them. Never
+    # remove a file whose contents changed, even if the markers still match.
+    expected = {
+        home: "ec6f1c0a02957e8959944a7d827003e06c35723036cafe2a413eacb4ad5d951f",
+        connection: "5e9cc68c820b4f3ad65645701387710de1fbdbaa96632d9376e4266b32ddb332",
+        progress: "73793571af1175f9bc47834a23058751929339c046c2c19d80ea09c3e557cc03",
+        tabs: "fac626f31e59978d36abb32d3322ef59978f37e265b9d150db7d155b90f1d8a9",
+    }
+    texts = {}
+    for path, digest in expected.items():
+        source = path.read_text(encoding="utf-8")
+        if hashlib.sha256(source.encode("utf-8")).hexdigest() != digest:
+            raise RuntimeError(f"[desktop_host] unexpected upstream contents in {path}")
+        texts[path] = source
+
+    # The shared password dialog is also used by Android. It must not import
+    # any desktop pages, including the host that owns the settings dialog.
+    original = texts[home]
+    dialog = original[original.index("void setPasswordDialog("):]
+    generate("flutter/lib/common/widgets/permanent_password.dart", """import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/custom_password.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:get/get.dart';
+
+""" + dialog)
+    for page in ("desktop/pages/desktop_setting_page.dart", "mobile/pages/server_page.dart"):
+        replace_exact(lib / page,
+                      "import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';",
+                      "import 'package:flutter_hbb/common/widgets/permanent_password.dart';",
+                      "shared_password_dialog_" + pathlib.Path(page).stem)
+
+    # Keep the complete upstream multi-window dispatch. In particular do not
+    # log call.arguments, which can contain passwords and connection tokens.
+    screen = original[original.index("    screenToMap(window_size.Screen screen)"):
+                      original.index("    bool isChattyMethod(")]
+    dispatch = original[original.index("      } else if (call.method == kWindowRefreshCurrentUser)"):
+                        original.index("    _uniLinksSubscription = listenUniLinks();")]
+    desktop = """import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:flutter_hbb/main.dart' show burgerDesktop;
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_hbb/utils/multi_window_manager.dart';
+import 'package:flutter_hbb/utils/platform_channel.dart';
+import 'package:get/get.dart';
+import 'package:window_manager/window_manager.dart';
+import 'package:window_size/window_size.dart' as window_size;
+
+// This hidden host owns the main engine. GPUI owns the desktop UI.
+class DesktopTabPage extends StatefulWidget {
+  const DesktopTabPage({super.key});
+
+  static final _settings = ValueNotifier<SettingsTabKey?>(null);
+
+  static void onAddSetting({SettingsTabKey initialPage = SettingsTabKey.general}) {
+    if (bind.isDisableSettings()) return;
+    if (bind.isIncomingOnly() && _settings.value == null) {
+      windowManager.setSize(getIncomingOnlySettingsSize());
+      setResizable(true);
+    }
+    _settings.value = initialPage;
+  }
+
+  static void dismissSettings() => _settings.value = null;
+
+  @override
+  State<DesktopTabPage> createState() => _DesktopTabPageState();
+}
+
+class _DesktopTabPageState extends State<DesktopTabPage> with WindowListener {
+  final _controller = DesktopTabController(tabType: DesktopTabType.main);
+  final _serviceStopped = false.obs;
+  StreamSubscription? _uniLinks;
+  Timer? _statusTimer;
+  bool _checking = false;
+  bool _statusFailed = false;
+  bool _minimized = false;
+
+  @override
+  void initState() {
+    super.initState();
+    RemoteCountState.init();
+    Get.put<DesktopTabController>(_controller);
+    Get.put<RxBool>(_serviceStopped, tag: 'stop-service');
+    _controller.add(TabInfo(
+      key: kTabLabelSettingPage,
+      label: kTabLabelSettingPage,
+      closable: false,
+      page: const _AuxiliaryContent(),
+    ));
+    windowManager.addListener(this);
+    _statusTimer = periodic_immediate(const Duration(seconds: 1), _pollStatus);
+    rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
+
+""" + screen + """    rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
+      if (call.method == kWindowMainWindowOnTop) {
+        if (isWindows && await burgerDesktop.showOrRestart()) {
+          await rustDeskWinManager.registerActiveWindow(kWindowMainId);
+        } else {
+          await windowOnTop(null);
+        }
+""" + dispatch + """    _uniLinks = listenUniLinks();
+  }
+
+  Future<void> _pollStatus() async {
+    if (!mounted || _checking) return;
+    _checking = true;
+    try {
+      // Both queries must run even if one temporarily loses the service.
+      await Future.wait<dynamic>([
+        gFFI.serverModel.fetchID(),
+        mainGetBoolOption(kOptionStopService).then((stopped) {
+          if (mounted) _serviceStopped.value = stopped;
+        }),
+      ]);
+      _statusFailed = false;
+    } catch (error) {
+      if (mounted && !_statusFailed) {
+        debugPrint('Desktop status refresh failed (${error.runtimeType}), retrying');
+      }
+      _statusFailed = true;
+    } finally {
+      _checking = false;
+    }
+  }
+
+  @override
+  void onWindowEvent(String eventName) {
+    if (eventName == 'minimize') {
+      _minimized = true;
+    } else if (eventName == 'maximize' || eventName == 'restore') {
+      if (_minimized && isWindows) Get.forceAppUpdate();
+      _minimized = false;
+    }
+  }
+
+  @override
+  void onWindowEnterFullScreen() => stateGlobal.resizeEdgeSize.value = 0;
+
+  @override
+  void onWindowLeaveFullScreen() {
+    stateGlobal.resizeEdgeSize.value = stateGlobal.isMaximized.isTrue
+        ? kMaximizeEdgeSize
+        : windowResizeEdgeSize;
+  }
+
+  @override
+  void onWindowClose() {
+    if (!burgerDesktop.active) bind.mainOnMainWindowClose();
+  }
+
+  @override
+  void dispose() {
+    _statusTimer?.cancel();
+    _uniLinks?.cancel();
+    windowManager.removeListener(this);
+    rustDeskWinManager.unregisterActiveWindowListener(onActiveWindowChanged);
+    rustDeskWinManager.setMethodHandler(null);
+    Get.delete<RxBool>(tag: 'stop-service');
+    Get.delete<DesktopTabController>();
+    RemoteCountState.delete();
+    _controller.state.value.pageController.dispose();
+    DesktopTabPage.dismissSettings();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final window = Scaffold(body: DesktopTab(controller: _controller));
+    return isMacOS || kUseCompatibleUiMode
+        ? window
+        : Obx(() => DragToResizeArea(
+              resizeEdgeSize: stateGlobal.resizeEdgeSize.value,
+              enableResizeEdges: windowManagerEnableResizeEdges,
+              child: window,
+            ));
+  }
+}
+
+// Create the settings controls only for an explicit request. The recovery
+// screen is separate from settings and never substitutes the old home page.
+class _AuxiliaryContent extends StatelessWidget {
+  const _AuxiliaryContent();
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: burgerDesktop.launchFailed,
+      builder: (context, failed, _) {
+        if (failed) {
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text('Burger Remote 主窗口未能启动'),
+                const SizedBox(height: 16),
+                FilledButton(
+                  onPressed: () async {
+                    if (await burgerDesktop.showOrRestart()) {
+                      await rustDeskWinManager.registerActiveWindow(kWindowMainId);
+                    }
+                  },
+                  child: const Text('重新打开'),
+                ),
+              ],
+            ),
+          );
+        }
+        return ValueListenableBuilder<SettingsTabKey?>(
+          valueListenable: DesktopTabPage._settings,
+          builder: (context, tab, _) => tab == null
+              ? const SizedBox.shrink()
+              : DesktopSettingPage(initialTabkey: tab),
+        );
+      },
+    );
+  }
+}
+"""
+    replace_exact(tabs, texts[tabs], desktop, "desktop_window_services")
+    # The only remaining host tab is the auxiliary pane. Index zero is no
+    # longer a fixed-size incoming-only home. Remove its legacy restrictions.
+    common = lib / "common.dart"
+    tabbar = lib / "desktop/widgets/tabbar_widget.dart"
+    replace_exact(common, """var imcomingOnlyHomeSize = Size(280, 300);
+Size getIncomingOnlyHomeSize() {
+  final magicWidth = isWindows ? 11.0 : 2.0;
+  final magicHeight = 10.0;
+  return imcomingOnlyHomeSize +
+      Offset(magicWidth, kDesktopRemoteTabBarHeight + magicHeight);
+}
+
+""", "", "remove_legacy_home_size")
+    replace_exact(common, """bool isInHomePage() {
+  final controller = Get.find<DesktopTabController>();
+  return controller.state.value.selected == 0;
+}
+
+""", "", "remove_legacy_home_index")
+    replace_exact(tabbar,
+                  "    final isIncomingHomePage = bind.isIncomingOnly() && isInHomePage();\n",
+                  "", "remove_legacy_home_bar")
+    replace_exact(tabbar, "onTap: !isIncomingHomePage && showMaximize",
+                  "onTap: showMaximize", "auxiliary_title_maximize")
+    replace_exact(tabbar,
+                  ": (isIncomingHomePage ? () {} : null), // Keep tap recognizer for Windows touch.",
+                  ": null,", "remove_legacy_home_tap")
+    replace_exact(tabbar, """onTap: bind.isIncomingOnly() && isInHomePage()
+                          ? null
+                          : _toggleMaximize,""", "onTap: _toggleMaximize,",
+                  "auxiliary_button_maximize")
+
+    # If a requested category is hidden, pick an available category before
+    # showing the host. Do not open a blank window or instantiate another tab.
+    settings = lib / "desktop/pages/desktop_setting_page.dart"
+    replace_exact(settings, """      int index = tabKeys.indexOf(page);
+      if (index == -1) {
+        return;
+      }""", """      if (!tabKeys.contains(page)) page = tabKeys.first;
+      final index = tabKeys.indexOf(page);""", "auxiliary_visible_section")
+    replace_exact(settings, """        selected.value = page;
+        controller.jumpToPage(index);""", """        selected.value = page;
+        if (controller.hasClients) {
+          controller.jumpToPage(index);
+        } else {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (controller.hasClients && selected.value == page) {
+              controller.jumpToPage(index);
+            }
+          });
+        }""", "auxiliary_wait_for_page_attachment")
+    for path in (home, connection, progress):
+        replace_exact(path, texts[path], "", "remove_legacy_" + path.stem)
+        path.unlink()
+
+
+
+
+def _burger_windows_gpui_vendor() -> None:
+    # Only the Windows x64 native shell uses this Rust workspace.
+    if os.name != "nt" and os.environ.get("BURGER_TEST_GPUI_VENDOR") != "1":
+        return
+    import hashlib
+    import io
+    import tarfile
+    import urllib.request
+
+    root = pathlib.Path("burger-gpui")
+    name = "gpui-0.2.2"
+    checksum = "979b45cfa6ec723b6f42330915a1b3769b930d02b2d505f9697f8ca602bee707"
+    cargo_home = pathlib.Path(os.environ.get("CARGO_HOME") or pathlib.Path.home() / ".cargo")
+    cached = root / "vendor" / (name + ".crate")
+    candidates = [
+        cached,
+        pathlib.Path(".work/gpui.crate"),
+        pathlib.Path(__file__).resolve().parents[1] / ".work/gpui.crate",
+        *(parent / "gpui.crate" for parent in pathlib.Path.cwd().parents if parent.name == ".work"),
+        *sorted((cargo_home / "registry/cache").glob("*/" + name + ".crate")),
+    ]
+    for source in candidates:
+        if source.is_file():
+            archive = source.read_bytes()
+            if hashlib.sha256(archive).hexdigest() == checksum:
+                break
+    else:
+        with urllib.request.urlopen(
+            "https://static.crates.io/crates/gpui/gpui-0.2.2.crate", timeout=45
+        ) as response:
+            archive = response.read(8 * 1024 * 1024)
+        if hashlib.sha256(archive).hexdigest() != checksum:
+            raise RuntimeError("gpui 0.2.2 archive checksum mismatch")
+
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    if not cached.is_file() or cached.read_bytes() != archive:
+        cached.write_bytes(archive)
+    # Restore pristine sources on each invocation. Never edit Cargo's registry.
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as package:
+        for item in package:
+            parts = pathlib.PurePosixPath(item.name).parts
+            if not parts or parts[0] != name or ".." in parts:
+                raise RuntimeError("unexpected gpui archive path")
+            if item.isdir():
+                continue
+            if not item.isfile():
+                raise RuntimeError("unexpected gpui archive member")
+            target = cached.parent.joinpath(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            content = package.extractfile(item).read()
+            if not target.is_file() or target.read_bytes() != content:
+                target.write_bytes(content)
+
+    replace_exact(root / "Cargo.toml", "[workspace]\n",
+                  '[workspace]\nexclude = ["vendor/gpui-0.2.2"]\n\n'
+                  '[patch.crates-io]\ngpui = { path = "vendor/gpui-0.2.2" }\n',
+                  "gpui_windows_vendor_manifest")
+    entry = 'name = "gpui"\nversion = "0.2.2"\n'
+    replace_exact(root / "Cargo.lock",
+                  entry + 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                  + f'checksum = "{checksum}"\n', entry, "gpui_windows_vendor_lock")
+    platform = cached.parent / name / "src/platform"
+    win = platform / "windows"
+    for filename, count in (("directx_devices.rs", 4), ("directx_renderer.rs", 3)):
+        path = win / filename
+        text = path.read_text(encoding="utf-8")
+        if text.count("IDXGIFactory6") != count:
+            raise RuntimeError("unexpected GPUI DXGI factory references")
+        replace_exact(path, text, text.replace("IDXGIFactory6", "IDXGIFactory4"),
+                      "gpui_dxgi_factory_" + filename)
+    signature = "fn get_adapter(dxgi_factory: &IDXGIFactory4, debug_layer_available: bool) -> Result<IDXGIAdapter1> {"
+    replace_exact(win / "directx_devices.rs", signature, signature + """
+    if std::env::var("BURGER_GPUI_WARP").as_deref() == Ok("1") {
+        return unsafe { dxgi_factory.EnumWarpAdapter::<IDXGIAdapter1>() }
+            .context("Selecting the Windows software renderer");
+    }""", "gpui_explicit_warp_adapter")
+    replace_exact(win / "destination_list.rs", "        Globalization::u_strlen,\n",
+                  "", "gpui_remove_icuuc_import")
+    replace_exact(win / "destination_list.rs", "let len = unsafe { u_strlen(buffer.as_ptr()) };",
+                  "let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());",
+                  "gpui_utf16_shell_description")
+    replace_exact(platform.with_suffix(".rs"),
+                  '.inspect_err(|err| show_error("Failed to launch", err.to_string()))',
+                  """.inspect_err(|err| {
+                if std::env::args_os().nth(1).is_some_and(|arg| arg == "--hosted") {
+                    std::process::exit(71);
+                }
+                show_error("Failed to launch", err.to_string())
+            })""", "gpui_fail_fast_when_hosted")
+
+def apply_gpui_desktop(version: str) -> None:
     import base64
 
     def generate(rel: str, content: str) -> None:
@@ -12889,23 +10946,22 @@ def apply_gpui_desktop(version: str, update_base_url: str) -> None:
     generate("burger-gpui/src/main.rs", GPUI_DESKTOP)
     lock = zlib.decompress(base64.b64decode(GPUI_CARGO_LOCK)).decode("utf-8")
     generate("burger-gpui/Cargo.lock", lock.replace("@VERSION@", version))
+    _burger_windows_gpui_vendor()
     generate(
         "flutter/lib/burger_gpui.dart",
-        GPUI_HOST.replace("@UPDATE_BASE_URL@", update_base_url.rstrip("/")),
+        GPUI_HOST,
     )
     main = pathlib.Path("flutter/lib/main.dart")
     replace_exact(
         main,
         "/// Basic window and launch properties.",
-        """import 'package:url_launcher/url_launcher.dart' as gpui_url;
-import 'common/hbbs/hbbs.dart' as gpui_hbbs;
+        """import 'common/hbbs/hbbs.dart' as gpui_hbbs;
 import 'common/widgets/keyboard_shortcuts/shortcut_constants.dart' as gpui_sc_const;
 import 'common/widgets/keyboard_shortcuts/shortcut_utils.dart' as gpui_sc_utils;
 import 'common/widgets/login.dart' as gpui_login;
 import 'common/widgets/peer_card.dart' as gpui_cards;
 import 'common/widgets/setting_widgets.dart' as gpui_defaults;
 import 'desktop/pages/desktop_setting_page.dart' as gpui_settings;
-import 'desktop/widgets/tabbar_widget.dart' as gpui_tab;
 import 'models/peer_model.dart' as gpui_peer;
 import 'models/peer_tab_model.dart' as gpui_tabs;
 import 'models/server_model.dart' as gpui_server;
@@ -12929,6 +10985,16 @@ part 'burger_gpui.dart';
       }
       // Move registration of active main window here to prevent from async visible check.""",
         "gpui_windows_start_and_fallback",
+    )
+    # Match the runner's actual HWND title for --connect without changing
+    # the RustDesk service name or configuration identity.
+    replace_exact(
+        pathlib.Path("src/core_main.rs"),
+        """            &crate::platform::FLUTTER_RUNNER_WIN32_WINDOW_CLASS,
+            &crate::get_app_name(),""",
+        """            &crate::platform::FLUTTER_RUNNER_WIN32_WINDOW_CLASS,
+            "Burger Remote",""",
+        "gpui_invoke_connection_title",
     )
     main_cpp = pathlib.Path("flutter/windows/runner/main.cpp")
     replace_exact(
@@ -12973,50 +11039,7 @@ part 'burger_gpui.dart';
     if (isMainWindow) {""",
         "gpui_auxiliary_close",
     )
-    desktop_home = pathlib.Path("flutter/lib/desktop/pages/desktop_home_page.dart")
-    replace_exact(
-        desktop_home,
-        "import '../widgets/button.dart';",
-        "import '../widgets/button.dart';\nimport '../../main.dart' show burgerDesktop;",
-        "gpui_desktop_home_import_host",
-    )
-    replace_exact(
-        desktop_home,
-        """      if (call.method == kWindowMainWindowOnTop) {
-        windowOnTop(null);""",
-        """      if (call.method == kWindowMainWindowOnTop) {
-        if (isWindows && await burgerDesktop.showOrRestart()) {
-          await rustDeskWinManager.registerActiveWindow(kWindowMainId);
-        } else {
-          windowOnTop(null);
-        }""",
-        "gpui_desktop_home_window_on_top",
-    )
-    connection_page = pathlib.Path("flutter/lib/desktop/pages/connection_page.dart")
-    replace_exact(
-        connection_page,
-        "    bind.mainOnMainWindowClose();",
-        "    if (!burgerDesktop.active) { bind.mainOnMainWindowClose(); }",
-        "gpui_keep_portable_service_on_auxiliary_close",
-    )
-    replace_exact(
-        connection_page,
-        "import '../../common/formatter/id_formatter.dart';",
-        "import '../../common/formatter/id_formatter.dart';\nimport '../../main.dart' show burgerDesktop;",
-        "gpui_share_home_lifetime",
-    )
-    replace_exact(
-        connection_page,
-        "import 'dart:ui' show FontFeature;\n",
-        "",
-        "gpui_connection_material_font_feature",
-    )
-    replace_exact(
-        connection_page,
-        "import 'package:flutter_hbb/common/widgets/connection_page_title.dart';\n",
-        "",
-        "gpui_remove_unused_connection_title",
-    )
+    apply_burger_desktop_host(generate)
 
     # Keep the session renderer, mobile views, and auxiliary dialogs on the
     # same Codex-inspired neutral surfaces. Warm amber stays on the app icon.
@@ -13039,8 +11062,7 @@ part 'burger_gpui.dart';
         "8B8A9C": "9E9E9E", "8F8E9F": "ABABAB", "F5F4FB": "F4F4F4",
     }
     for rel in (
-        "common.dart", "consts.dart", "desktop/pages/desktop_home_page.dart",
-        "desktop/pages/connection_page.dart", "desktop/pages/desktop_setting_page.dart",
+        "common.dart", "consts.dart", "desktop/pages/desktop_setting_page.dart",
         "desktop/widgets/tabbar_widget.dart", "desktop/widgets/remote_toolbar.dart",
         "mobile/pages/home_page.dart", "mobile/pages/connection_page.dart",
         "mobile/pages/server_page.dart", "mobile/pages/settings_page.dart",
@@ -13284,6 +11306,32 @@ struct BookInfo {
     name: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum UpdatePhase {
+    Verifying,
+    Downloading,
+    Ready,
+    Installing,
+    Applied,
+    Error,
+    #[default]
+    #[serde(other)]
+    Idle,
+}
+
+impl UpdatePhase {
+    fn actions(self) -> (Option<(&'static str, &'static str)>, Option<(&'static str, &'static str)>) {
+        match self {
+            Self::Verifying | Self::Downloading => (Some(("取消", "update_cancel")), None),
+            Self::Ready => (Some(("稍后", "update_close")), Some(("立即安装", "update_install"))),
+            Self::Error => (Some(("关闭", "update_close")), Some(("重试", "update"))),
+            Self::Applied => (Some(("知道了", "update_close")), None),
+            Self::Installing | Self::Idle => (None, None),
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct State {
@@ -13297,11 +11345,15 @@ struct State {
     settings: bool,
     install: bool,
     installed: bool,
+    portable_update: bool,
     version: String,
     build_date: String,
     fingerprint: String,
     license: String,
     update: String,
+    update_phase: UpdatePhase,
+    update_percent: Option<i32>,
+    update_error: String,
     theme: String,
     dark: bool,
     modes: Vec<String>,
@@ -13366,6 +11418,38 @@ struct State {
 }
 
 impl State {
+    fn native_update(&self) -> UpdatePhase {
+        if self.portable_update {
+            // Portable updates never launch the system installer.
+            if self.update_phase == UpdatePhase::Ready { UpdatePhase::Idle } else { self.update_phase }
+        } else if self.installed { self.update_phase } else { UpdatePhase::Idle }
+    }
+
+    fn download_progress(&self) -> Option<i32> {
+        if self.native_update() != UpdatePhase::Downloading {
+            return None;
+        }
+        self.update_percent.filter(|v| *v >= 0).map(|v| v.min(100))
+    }
+
+    fn update_status(&self, phase: UpdatePhase) -> String {
+        let version = self.update.trim();
+        let suffix = if version.is_empty() { String::new() } else { format!(" {version}") };
+        match phase {
+            UpdatePhase::Verifying => format!("正在校验更新{suffix}"),
+            UpdatePhase::Downloading => format!("正在下载{suffix}"),
+            UpdatePhase::Ready => format!("版本{suffix} 已就绪，安装将重启应用"),
+            UpdatePhase::Installing if self.portable_update => format!("正在更新便携版{suffix}"),
+            UpdatePhase::Installing => format!("正在安装{suffix}"),
+            UpdatePhase::Applied => format!("原 EXE 已更新{suffix}，下次打开生效"),
+            UpdatePhase::Error => {
+                let reason = self.update_error.split_whitespace().collect::<Vec<_>>().join(" ");
+                if reason.is_empty() { "更新失败，请重试".into() } else { reason }
+            }
+            UpdatePhase::Idle => String::new(),
+        }
+    }
+
     fn has_book_error(&self) -> bool {
         match &self.book_error {
             Value::Bool(b) => *b,
@@ -13941,6 +12025,13 @@ impl Desktop {
                 if !next.modes.is_empty() && !next.modes.contains(&self.mode) {
                     self.mode = "desktop".into();
                 }
+                // The host owns the long-running transfer. Once it has acknowledged
+                // a phase change, its state supersedes the local button press.
+                if next.native_update() != self.state.native_update() {
+                    for op in ["update", "update_install", "update_cancel", "update_close"] {
+                        self.pending_ops.remove(op);
+                    }
+                }
                 if next.update != self.update_dismissed && next.update.is_empty() {
                     self.update_dismissed.clear();
                 }
@@ -14047,6 +12138,7 @@ impl Desktop {
         if matches!(
             op.as_str(),
             "check" | "connect" | "login" | "saveNetwork" | "unlockSecurity" | "setPermanentPassword"
+                | "update" | "update_cancel" | "update_close" | "update_install"
         ) && self.pending_ops.contains(&op)
         {
             return;
@@ -16838,6 +14930,99 @@ impl Desktop {
         }
     }
 
+    fn visible_update(&self) -> UpdatePhase {
+        let phase = self.state.native_update();
+        if !self.state.installed && !self.state.portable_update {
+            return UpdatePhase::Idle;
+        }
+        if self.is_pending("update") && matches!(phase, UpdatePhase::Idle | UpdatePhase::Error) {
+            return UpdatePhase::Verifying;
+        }
+        if self.is_pending("update_install") && phase == UpdatePhase::Ready {
+            return UpdatePhase::Installing;
+        }
+        phase
+    }
+
+    fn native_update_panel(&self, phase: UpdatePhase, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let failed = phase == UpdatePhase::Error;
+        let pending_cancel = self.is_pending("update_cancel") || self.is_pending("update_close");
+        let progress = self.state.download_progress();
+        let (secondary, primary) = phase.actions();
+        let detail = if pending_cancel {
+            if self.is_pending("update_close") { "正在关闭".into() } else { "正在取消".into() }
+        } else {
+            self.state.update_status(phase)
+        };
+        let hint = detail.clone();
+        let status_icon = match phase {
+            UpdatePhase::Ready | UpdatePhase::Applied => icon("circle-check", 16., pal.good),
+            UpdatePhase::Error => icon("triangle-alert", 16., pal.danger),
+            UpdatePhase::Downloading if progress.is_some() => icon("burger/download", 16., pal.ink_soft),
+            _ => gpui_component::spinner::Spinner::new().color(rgb(pal.ink_soft).into()).into_any_element(),
+        };
+        row()
+            .flex_none()
+            .mb(px(12.))
+            .px(px(12.))
+            .h(px(54.))
+            .rounded(px(9.))
+            .bg(rgb(if failed { pal.danger_bg } else { pal.well }))
+            .border_1()
+            .border_color(rgb(if failed { pal.danger } else { pal.border }))
+            .gap(px(10.))
+            .child(status_icon)
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(5.))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(8.))
+                            .child(
+                                label(detail, 13., if failed { pal.danger } else { pal.ink })
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .id("native-update-status")
+                                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+                            )
+                            .when_some(progress, |el, percent| {
+                                el.child(mono(format!("{percent}%"), 13., pal.ink).flex_none())
+                            }),
+                    )
+                    .when_some(progress, |el, percent| {
+                        el.child(
+                            gpui_component::progress::Progress::new()
+                                .h(px(4.))
+                                .bg(rgb(pal.ink))
+                                .value(percent as f32),
+                        )
+                    }),
+            )
+            .when(!pending_cancel, |el| {
+                el.when_some(secondary, |el, (caption, op)| {
+                    el.child(
+                        self.secondary_btn(
+                            "native-update-secondary", "",
+                            move |this, _, cx| this.command(json!({"op":op}), cx), cx,
+                        ).h(px(28.)).child(caption),
+                    )
+                })
+                .when_some(primary, |el, (caption, op)| {
+                    el.child(
+                        self.primary_btn(
+                            "native-update-primary", "",
+                            move |this, _, cx| this.command(json!({"op":op}), cx), cx,
+                        ).h(px(28.)).child(caption),
+                    )
+                })
+            })
+    }
+
     fn settings_about(&self, cx: &Context<Self>) -> Div {
         let pal = self.p();
         let s = &self.state;
@@ -16900,7 +15085,7 @@ impl Desktop {
                                 pal.muted,
                             )),
                     )
-                    .when(!s.update.is_empty(), |el| {
+                    .when(self.visible_update() == UpdatePhase::Idle && !s.update.is_empty(), |el| {
                         el.child(
                             self.primary_btn(
                                 "about-update",
@@ -16909,20 +15094,22 @@ impl Desktop {
                                 cx,
                             )
                             .h(px(30.))
-                            .child(format!("升级至 {}", s.update)),
+                            .child(format!("{} {}", if s.installed || s.portable_update { "升级至" } else { "下载" }, s.update)),
                         )
                     })
-                    .child(
-                        self.secondary_btn(
-                            "about-check",
-                            "",
-                            |this, _, cx| this.command(json!({"op":"check"}), cx),
-                            cx,
+                    .when(self.visible_update() == UpdatePhase::Idle, |el| {
+                        el.child(
+                            self.secondary_btn(
+                                "about-check",
+                                "",
+                                |this, _, cx| this.command(json!({"op":"check"}), cx),
+                                cx,
+                            )
+                            .h(px(30.))
+                            .min_w(px(84.))
+                            .child(if checking { "检查中" } else { "检查更新" }),
                         )
-                        .h(px(30.))
-                        .min_w(px(84.))
-                        .child(if checking { "检查中" } else { "检查更新" }),
-                    ),
+                    }),
             )
             .child(meta_row(
                 "本机 ID",
@@ -16960,7 +15147,7 @@ impl Desktop {
                 },
                 None,
             ))
-            // Quiet legacy tools row (remote printer driver / 2FA QR / full Flutter fallback)
+            // Additional tools and settings
             .child(
                 row()
                     .mt(px(14.))
@@ -16982,8 +15169,8 @@ impl Desktop {
                     )
                     .child(
                         self.secondary_btn(
-                            "open-legacy",
-                            "打开经典完整设置窗口（2FA / 音频输入 / 录像目录）",
+                            "open-advanced",
+                            "打开高级设置（2FA / 音频输入 / 录像目录）",
                             |this, _, cx| {
                                 this.command(json!({"op":"advanced","tab":"general"}), cx)
                             },
@@ -16991,7 +15178,7 @@ impl Desktop {
                         )
                         .h(px(28.))
                         .gap(px(5.))
-                        .child("更多经典选项")
+                        .child("高级设置")
                         .child(icon("external-link", 12., pal.muted)),
                     ),
             )
@@ -17007,7 +15194,10 @@ impl Render for Desktop {
         let inset = if compact { 20. } else { 36. };
         let short = size.height < px(560.);
         let home = self.page == Page::Connect;
-        let show_update = !self.state.update.is_empty()
+        let update_phase = self.visible_update();
+        let show_update = update_phase == UpdatePhase::Idle
+            && !(self.page == Page::Settings && self.settings_tab == SettingsTab::About)
+            && !self.state.update.is_empty()
             && self.state.update != self.update_dismissed;
 
         row()
@@ -17112,7 +15302,9 @@ impl Render for Desktop {
                                     }))
                                     .flex_1()
                                     .min_h_0()
-                                    // Dismissible Update Banner (gui-craft rule: clean x dismiss)
+                                    .when(update_phase != UpdatePhase::Idle, |el| {
+                                        el.child(self.native_update_panel(update_phase, cx))
+                                    })
                                     .when(show_update, |el| {
                                         let ver = self.state.update.clone();
                                         let dismiss_ver = ver.clone();
@@ -17150,7 +15342,7 @@ impl Render for Desktop {
                                                     .h(px(24.))
                                                     .px(px(10.))
                                                     .text_size(px(12.))
-                                                    .child("更新"),
+                                                    .child(if self.state.installed || self.state.portable_update { "更新" } else { "下载" }),
                                                 )
                                                 .child(
                                                     self.btn(
@@ -17306,6 +15498,66 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn update_controls_are_host_authorized_and_portable_safe() {
+        use super::UpdatePhase::*;
+        let old: State = serde_json::from_value(json!({"installed":true,"update":"2.0.0"})).unwrap();
+        assert_eq!(old.native_update(), Idle);
+        let portable: State = serde_json::from_value(json!({"installed":false,"update_phase":"ready"})).unwrap();
+        assert_eq!(portable.native_update(), Idle);
+        for installed in [true, false] {
+            for (phase, expected) in [("downloading", Downloading), ("ready", Idle),
+                                      ("installing", Installing), ("applied", Applied), ("error", Error)] {
+                let s: State = serde_json::from_value(json!({
+                    "installed":installed, "portable_update":true, "update_phase":phase
+                })).unwrap();
+                let flow = s.native_update();
+                assert_eq!(flow, expected);
+                assert_ne!(flow.actions().1.map(|v| v.1), Some("update_install"));
+                if flow == Applied {
+                    assert!(s.update_status(flow).contains("下次打开生效"));
+                    assert_eq!(flow.actions().0.map(|v| v.1), Some("update_close"));
+                }
+            }
+        }
+        for phase in ["idle", "unknown", "verifying", "downloading", "ready", "installing", "error"] {
+            let s: State = serde_json::from_value(json!({"installed":true, "update_phase":phase})).unwrap();
+            let (secondary, primary) = s.native_update().actions();
+            assert_eq!(primary.map(|p| p.1), match phase {
+                "ready" => Some("update_install"),
+                "error" => Some("update"),
+                _ => None,
+            });
+            assert_eq!(secondary.map(|p| p.1), match phase {
+                "verifying" | "downloading" => Some("update_cancel"),
+                "ready" | "error" => Some("update_close"),
+                _ => None,
+            });
+        }
+    }
+
+    #[test]
+    fn download_progress_handles_missing_length_and_rounding() {
+        for (value, expected) in [(-1, None), (0, Some(0)), (54, Some(54)), (101, Some(100))] {
+            let mut s: State = serde_json::from_value(json!({
+                "installed":true,"update_phase":"downloading","update_percent":value
+            })).unwrap();
+            assert_eq!(s.download_progress(), expected);
+            s.update_phase = super::UpdatePhase::Ready;
+            assert_eq!(s.download_progress(), None);
+        }
+    }
+
+    #[test]
+    fn update_error_uses_readable_detail_and_fallback() {
+        let mut s: State = serde_json::from_value(json!({
+            "installed":true, "update_phase":"error", "update_error":"  下载失败  请重试  "
+        })).unwrap();
+        assert_eq!(s.update_status(s.native_update()), "下载失败 请重试");
+        s.update_error.clear();
+        assert!(!s.update_status(s.native_update()).is_empty());
+    }
+
+    #[test]
     fn parses_host_and_preserves_missing_state() {
         let state: State = serde_json::from_value(json!({
             "peers": [{"id": "987654321", "alias": "工作室", "hostname": "PC-01", "book": true}],
@@ -17366,7 +15618,6 @@ mod tests {
 }
 '''
 
-
 GPUI_HOST = r'''part of 'main.dart';
 
 // Only the Windows main window owns this native GPUI shell. Other engines
@@ -17375,13 +15626,37 @@ GPUI_HOST = r'''part of 'main.dart';
 final burgerDesktop = _BurgerDesktop();
 
 class _BurgerDesktop {
-  static const String _updateBaseUrl = '@UPDATE_BASE_URL@';
+  static const _portableAutoKey = 'enable-burger-portable-auto-update';
+  bool _portableLauncher = false;
+  String _attemptedPortablePage = '';
+  String _appliedPortablePage = '';
+  DateTime _nextUpdateCheck = DateTime.now().add(const Duration(hours: 4));
+
+  bool get _autoPortable => _portableLauncher &&
+      mainGetLocalBoolOptionSync(kOptionEnableCheckUpdate) &&
+      mainGetLocalBoolOptionSync(_portableAutoKey);
+
+  void _checkPortableUpdate() {
+    if (!active || !_portableLauncher || _updatePhase != 'idle') return;
+    if (DateTime.now().isAfter(_nextUpdateCheck)) {
+      _nextUpdateCheck = DateTime.now().add(const Duration(hours: 4));
+      if (mainGetLocalBoolOptionSync(kOptionEnableCheckUpdate)) {
+        bind.mainGetSoftwareUpdateUrl();
+      }
+    }
+    final page = stateGlobal.updateUrl.value;
+    if (page.isNotEmpty && _autoPortable && _appliedPortablePage.isEmpty &&
+        page != _attemptedPortablePage) {
+      _beginUpdate(page, automatic: true);
+    }
+  }
 
   Process? _process;
   Timer? _timer;
   Timer? _debounce;
-  bool _enabled = false;
-  bool _starting = false;
+  final launchFailed = ValueNotifier<bool>(false);
+  Future<bool>? _starting;
+  DateTime? _lastRecovery;
   bool _auxiliary = false;
   bool _loading = false;
   bool _loaded = false;
@@ -17396,32 +15671,239 @@ class _BurgerDesktop {
   int _tick = 0;
   final List<Worker> _rxWorkers = [];
 
+  String _updatePhase = 'idle';
+  int _updatePercent = -1;
+  String _updateError = '';
+  int _updateEpoch = 0;
+  String? _updateJob;
+  String? _readyUpdateUrl;
+  Future<void> _updateCommands = Future<void>.value();
+  Future<void> _updateTask = Future<void>.value();
+  Timer? _installWatchdog;
+  static const _installHandler = 'burger-gpui-install';
+
+  void _setUpdate(String phase, {int percent = -1, String error = ''}) {
+    _updatePhase = phase;
+    _updatePercent = percent;
+    _updateError = error;
+    if (phase == 'idle' || phase == 'error') _readyUpdateUrl = null;
+    _scheduleRefresh();
+  }
+
+  void _stopInstallListener() {
+    _installWatchdog?.cancel();
+    _installWatchdog = null;
+    platformFFI.unregisterEventHandler('update-me', _installHandler);
+  }
+
+  void _resetUpdate() {
+    ++_updateEpoch;
+    if (_updatePhase == 'installing') _stopInstallListener();
+    _setUpdate('idle');
+  }
+
+  // The Rust worker owns its partial file. Do not remove a live job from
+  // the map: cancellation is asynchronous and its ID is reused on retry.
+  Future<void> _cancelUpdateJob() async {
+    final job = _updateJob;
+    if (job == null) return;
+    await bind.mainSetCommon(key: 'cancel-downloader', value: job);
+    for (var i = 0; i < 40; i++) {
+      final raw = await bind.mainGetCommon(key: 'download-data-$job');
+      if (raw == 'error:Downloader not found') {
+        _updateJob = null;
+        return;
+      }
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      if (data['finished'] == true || data['error'] != null) {
+        await bind.mainSetCommon(key: 'remove-downloader', value: job);
+        _updateJob = null;
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    // Leave the ID tracked. A retry must finish cleanup before reusing it.
+    throw TimeoutException('cancel');
+  }
+
+  void _beginUpdate(String releasePage, {bool automatic = false}) {
+    if (_updatePhase != 'idle' && _updatePhase != 'error') return;
+    if (_portableLauncher) _attemptedPortablePage = releasePage;
+    final epoch = ++_updateEpoch;
+    _setUpdate('verifying');
+    // Rust caches the last signed artifact and keys downloads by URL.
+    // Serialize retries, including a cancelled metadata request still in FFI.
+    _updateTask = _updateTask.then((_) => _downloadUpdate(epoch, automatic));
+  }
+
+  Future<void> _downloadUpdate(int epoch, bool automatic) async {
+    bool current() => active && epoch == _updateEpoch;
+    if (!current()) return;
+    var failure = '上次下载尚未结束，请稍后重试';
+    try {
+      await _cancelUpdateJob();
+      if (!current()) return;
+      failure = '无法验证更新信息，请检查网络后重试';
+      final url = await bind.mainGetCommon(key: 'burger-latest-verified-url');
+      if (!current()) return;
+      if (url == 'current') {
+        _setUpdate('idle');
+        return;
+      }
+      if (_portableLauncher && stateGlobal.updateUrl.value.isNotEmpty) {
+        _attemptedPortablePage = stateGlobal.updateUrl.value;
+      }
+      final uri = Uri.tryParse(url);
+      if (uri == null || !uri.hasAuthority || uri.host.isEmpty ||
+          (uri.scheme != 'https' && uri.scheme != 'http')) {
+        throw StateError('metadata');
+      }
+      // download_file registers the signed URL as its ID before the setter
+      // returns. Ignore unrelated global download-new-version notifications.
+      failure = '更新包下载失败，请检查网络和磁盘空间后重试';
+      _updateJob = url;
+      _setUpdate('downloading', percent: 0);
+      await bind.mainSetCommon(key: 'download-new-version', value: url);
+      final stalled = Stopwatch()..start();
+      var previous = 0;
+      while (current()) {
+        final raw = await bind.mainGetCommon(key: 'download-data-$url');
+        if (!current()) return;
+        final data = jsonDecode(raw) as Map<String, dynamic>;
+        final total = data['total_size'];
+        final received = data['downloaded_size'];
+        if (data['error'] != null || total is! int || total <= 0 ||
+            received is! int || received < previous || received > total) {
+          throw StateError('download');
+        }
+        if (data['finished'] == true) {
+          if (received != total) throw StateError('size');
+          await bind.mainSetCommon(key: 'remove-downloader', value: url);
+          _updateJob = null;
+          if (!current()) return;
+          if (_portableLauncher) {
+            if (automatic && !_autoPortable) {
+              _setUpdate('idle');
+              return;
+            }
+            failure = '无法替换原 EXE，请确认文件可写并用普通权限运行';
+            _setUpdate('installing', percent: 100);
+            final result = await bind.mainGetCommon(key: 'burger-portable-apply-$url');
+            if (!current()) return;
+            if (result != 'applied') throw StateError('portable');
+            _appliedPortablePage = _attemptedPortablePage;
+            _setUpdate('applied', percent: 100);
+            return;
+          }
+          _readyUpdateUrl = url;
+          _setUpdate('ready', percent: 100);
+          return;
+        }
+        if (received > previous) {
+          previous = received;
+          stalled.reset();
+        } else if (stalled.elapsed >= const Duration(seconds: 45)) {
+          failure = '下载长时间没有进展，请检查网络后重试';
+          throw TimeoutException('download');
+        }
+        final percent = (received * 100 ~/ total).clamp(0, 99).toInt();
+        if (percent != _updatePercent) {
+          _setUpdate('downloading', percent: percent);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    } catch (_) {
+      if (current()) _setUpdate('error', error: failure);
+    } finally {
+      if (_updateJob != null) {
+        try {
+          await _cancelUpdateJob();
+        } catch (_) {
+          // Keep the ID for cleanup before a subsequent retry.
+        }
+      }
+    }
+  }
+
+  Future<void> _installUpdate() async {
+    final url = _readyUpdateUrl;
+    if (_portableLauncher || _updatePhase != 'ready' ||
+        url == null || !bind.mainIsInstalled()) {
+      return;
+    }
+    final epoch = ++_updateEpoch;
+    _setUpdate('installing', percent: 100);
+    void failed() {
+      if (epoch != _updateEpoch || _updatePhase != 'installing') return;
+      _stopInstallListener();
+      _setUpdate('error', error: '未能完成更新，请重试并允许 Windows 安装请求');
+    }
+
+    try {
+      final latest = await bind.mainGetCommon(key: 'burger-latest-verified-url');
+      if (!active || epoch != _updateEpoch) return;
+      if (latest != url) {
+        if (latest == 'current') {
+          _setUpdate('idle');
+        } else if (latest.startsWith('http://') || latest.startsWith('https://')) {
+          _setUpdate('idle');
+          _beginUpdate(stateGlobal.updateUrl.value);
+        } else {
+          _setUpdate('error', error: '无法验证最新版本，请重试');
+        }
+        return;
+      }
+      // Only errors are sent as global events. A successful installation
+      // normally exits this process. Never accept a URL or path from GPUI.
+      platformFFI.registerEventHandler('update-me', _installHandler, (evt) async {
+        if (evt.containsKey('error')) Timer.run(failed);
+      }, replace: true);
+      await bind.mainSetCommon(key: 'update-me', value: url);
+      if (epoch == _updateEpoch && _updatePhase == 'installing') {
+        _installWatchdog = Timer(const Duration(seconds: 90), failed);
+      }
+    } catch (_) {
+      failed();
+    }
+  }
+
   bool get active => _process != null && !_closed;
 
-  bool get _canRunNative =>
-      isWindows && Platform.environment['BURGER_FLUTTER_HOME'] != '1';
-
-  Future<bool> start() async {
-    if (!_canRunNative) {
-      return false;
-    }
+  Future<bool> start() {
+    if (!isWindows) return Future.value(false);
+    final pending = _starting;
+    if (pending != null) return pending;
     if (active) {
       _write({'event': 'focus'});
-      return true;
+      return Future.value(true);
     }
-    if (_starting) {
-      return false;
-    }
-    final dir = File(Platform.resolvedExecutable).parent.path;
-    final exe = '$dir${Platform.pathSeparator}burger-gpui.exe';
-    if (!await File(exe).exists()) {
-      return false;
-    }
-    _starting = true;
+    return _starting = _openNative().then((ok) {
+      launchFailed.value = !ok;
+      return ok;
+    }).whenComplete(() => _starting = null);
+  }
+
+  Future<bool> _openNative() async {
+    if (await _launchShell(software: false)) return true;
+    return _launchShell(software: true);
+  }
+
+  Future<bool> _launchShell({required bool software}) async {
     final ready = Completer<bool>();
     Process? child;
     try {
-      child = await Process.start(exe, ['--hosted'], runInShell: false);
+      final dir = File(Platform.resolvedExecutable).parent.path;
+      final exe = '$dir${Platform.pathSeparator}burger-gpui.exe';
+      if (!await File(exe).exists()) return false;
+      _portableLauncher =
+          await bind.mainGetCommon(key: 'burger-portable-launch') == 'true';
+      // Software rendering is scoped to this shell. Keep the remote video
+      // decoder and the user's GPU settings unchanged.
+      child = await Process.start(exe, ['--hosted'], runInShell: false,
+          environment: software ? const {
+            'BURGER_GPUI_WARP': '1',
+            'GPUI_DISABLE_DIRECT_COMPOSITION': '1',
+          } : null);
       final process = child;
       _process = process;
       _closed = false;
@@ -17432,7 +15914,7 @@ class _BurgerDesktop {
       process.stdin.done.catchError((_) {});
       process.stderr.drain<void>().catchError((_) {});
       process.stdout
-          .transform(utf8.decoder)
+          .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
           .listen((line) {
         if (_process != process || line.length > 16384) {
@@ -17447,8 +15929,18 @@ class _BurgerDesktop {
             }
           } else if (op == 'closed') {
             _closed = true;
+            if (_updatePhase != 'installing') _resetUpdate();
           } else if (ready.isCompleted && active) {
-            _handle(process, msg);
+            if (op == 'update' || op == 'update_cancel' ||
+                op == 'update_install' || op == 'update_close') {
+              // Preserve click order across the async local-input check.
+              // Downloads and installer handoff run outside this short queue.
+              _updateCommands = _updateCommands.then((_) async {
+                if (_process == process && active) await _handle(process, msg);
+              }).catchError((_) {});
+            } else {
+              _handle(process, msg);
+            }
           }
         } catch (_) {
           // Ignore unexpected lines. Never log credentials or raw frames.
@@ -17464,14 +15956,31 @@ class _BurgerDesktop {
         _debounce?.cancel();
         _debounce = null;
         _detachListeners();
+        final installing = _updatePhase == 'installing';
         _process = null;
+        _resetUpdate();
+        if (_updateJob != null) {
+          // Give the native worker time to cancel before the host may exit.
+          await _updateTask.timeout(const Duration(seconds: 5), onTimeout: () {});
+          if (_process != null) return;
+        }
         _lastFrame = '';
         _lastPassword = '';
         if (!ready.isCompleted) {
           ready.complete(false);
+        } else if (installing) {
+          // The installer can terminate the shell before replacing its files.
+          return;
         } else if (!_closed) {
-          // GPU/driver crash fallback: surface the Flutter home window safely.
-          _enabled = false;
+          // Recover once after an unexpected exit. Never spin on a bad driver.
+          if (_starting != null || _auxiliary) return;
+          final now = DateTime.now();
+          if (_lastRecovery == null ||
+              now.difference(_lastRecovery!) > const Duration(minutes: 1)) {
+            _lastRecovery = now;
+            if (await showOrRestart()) return;
+          }
+          launchFailed.value = true;
           await windowOnTop(null);
         } else if (!_auxiliary) {
           // Keep RustDesk's active-window policy: exits if no remote sessions
@@ -17492,22 +16001,22 @@ class _BurgerDesktop {
         return false;
       }
 
-      _enabled = true;
       _attachListeners();
       bind.mainLoadRecentPeers();
       bind.mainLoadFavPeers();
       if (_lanEnabled) {
         bind.mainLoadLanPeers();
       }
-      _timer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
+      _timer = Timer.periodic(const Duration(seconds: 2), (_) {
+        _checkPortableUpdate();
+        _refresh();
+      });
       unawaited(_refresh());
       return true;
     } catch (_) {
       _process = null;
       child?.kill();
       return false;
-    } finally {
-      _starting = false;
     }
   }
 
@@ -17570,12 +16079,13 @@ class _BurgerDesktop {
   }
 
   Future<bool> showOrRestart() async {
-    if (!_canRunNative || !_enabled) {
+    if (!isWindows) {
       return false;
     }
     if (active) {
       if (_auxiliary) {
         _auxiliary = false;
+        DesktopTabPage.dismissSettings();
         await windowManager.hide();
       }
       _write({'event': 'focus'});
@@ -17591,13 +16101,13 @@ class _BurgerDesktop {
   // Fallback when Windows activates the hidden Flutter HWND (e.g., if GPUI had
   // been closed while a remote session stayed open and user clicked tray/icon).
   void onFocus() {
-    if (!_canRunNative || !_enabled || _auxiliary) {
+    if (!isWindows || _auxiliary || _starting != null || launchFailed.value) {
       return;
     }
     if (active) {
       windowManager.hide();
       _write({'event': 'focus'});
-    } else if (!_starting) {
+    } else {
       windowManager.hide();
       unawaited(start().then((ok) async {
         if (ok) {
@@ -17610,10 +16120,15 @@ class _BurgerDesktop {
   }
 
   bool closeAuxiliary() {
-    if (!active) {
-      return false;
-    }
+    if (!_auxiliary && !active) return false;
     _auxiliary = false;
+    DesktopTabPage.dismissSettings();
+    if (!active) {
+      unawaited(showOrRestart().then((ok) async {
+        if (!ok) await windowOnTop(null);
+      }));
+      return true;
+    }
     windowManager.hide();
     _write({'event': 'focus'});
     _scheduleRefresh();
@@ -17669,6 +16184,7 @@ class _BurgerDesktop {
     (kOptionKeepAwakeDuringOutgoingSessions, '发起远控时保持屏幕常亮', false),
     (kOptionEnableCheckUpdate, '启动时检查更新', false),
     (kOptionAllowAutoUpdate, '自动安装更新', true),
+    (_portableAutoKey, '自动更新便携版（下次打开生效）', false),
   ];
 
   static const List<(String key, String label)> _permissionToggles = [
@@ -17743,6 +16259,7 @@ class _BurgerDesktop {
     if (_loading || !active) {
       return;
     }
+    final process = _process;
     _loading = true;
     try {
       final model = gFFI.serverModel;
@@ -17863,7 +16380,8 @@ class _BurgerDesktop {
         if (key == kOptionEnableHwcodec && !hwcodecAvailable) {
           continue;
         }
-        if (key == kOptionAllowAutoUpdate && !installed) {
+        if ((key == kOptionAllowAutoUpdate && (!installed || _portableLauncher)) ||
+            (key == _portableAutoKey && !_portableLauncher)) {
           continue;
         }
         if (outgoingOnly &&
@@ -17978,12 +16496,15 @@ class _BurgerDesktop {
         'settings': _canChange,
         'install': !bind.isDisableInstallation() && !installed,
         'installed': installed,
+        'portable_update': _portableLauncher,
         'version': await bind.mainGetVersion(),
         'build_date': _cachedBuildDate,
         'fingerprint': _cachedFingerprint,
         'license': _cachedLicense,
         'update':
-            stateGlobal.updateUrl.value.isEmpty ? '' : bind.mainGetNewVersion(),
+            stateGlobal.updateUrl.value.isEmpty ||
+            (_appliedPortablePage.isNotEmpty && _updatePhase != 'applied')
+                ? '' : bind.mainGetNewVersion(),
         'theme': MyTheme.getThemeModePreference().name,
         'dark': MyTheme.currentThemeMode() == ThemeMode.dark,
         'modes': _modes,
@@ -18075,6 +16596,10 @@ class _BurgerDesktop {
           kOptionDisableUdp,
         ].where((k) => isOptionFixed(k)).toList(),
       };
+      data['update_phase'] = _updatePhase;
+      data['update_percent'] = _updatePercent;
+      data['update_error'] = _updateError;
+      if (!active || _process != process) return;
       final frame = jsonEncode(data);
       if (frame != _lastFrame || changed) {
         _write({'event': 'state', 'data': data, 'changed': changed});
@@ -18083,9 +16608,10 @@ class _BurgerDesktop {
       if ((_tick++ % 15 == 1) && !_loaded) {
         bind.mainLoadRecentPeers();
       }
-    } catch (_) {
-      if (_lastFrame.isEmpty) {
-        _process?.kill();
+    } catch (error) {
+      // A startup IPC race must never terminate the shell. The timer retries.
+      if (active && _process == process && _lastFrame.isEmpty) {
+        debugPrint('Burger desktop state pending: ${error.runtimeType}');
       }
     } finally {
       _loading = false;
@@ -18616,7 +17142,9 @@ class _BurgerDesktop {
             // 2FA or email verification required: open full login dialog cleanly
             _auxiliary = true;
             await windowOnTop(null);
-            unawaited(gpui_login.loginDialog());
+            unawaited(gpui_login.loginDialog().whenComplete(() {
+              if (_auxiliary && _process == sender) closeAuxiliary();
+            }));
             reply['text'] = '请在验证窗口完成二次验证';
           }
           break;
@@ -18658,6 +17186,10 @@ class _BurgerDesktop {
           }
           break;
         case 'check':
+          if (_appliedPortablePage.isNotEmpty) {
+            reply['text'] = '原 EXE 已更新，退出后重新打开即可';
+            break;
+          }
           final result = await triggerManualUpdateCheck();
           reply['error'] = result == null;
           reply['text'] = result == null
@@ -18666,33 +17198,30 @@ class _BurgerDesktop {
                   ? '已是最新版本'
                   : '发现新版本 ${bind.mainGetNewVersion()}';
           break;
+        case 'update_cancel':
+        case 'update_close':
+          if (_updatePhase != 'installing') _resetUpdate();
+          break;
+        case 'update_install':
+          unawaited(_installUpdate());
+          break;
         case 'update':
           if (stateGlobal.updateUrl.value.isEmpty) {
             reply['text'] = '已是最新版本';
             break;
           }
-          if (bind.mainIsInstalled()) {
-            _auxiliary = true;
-            Get.find<gpui_tab.DesktopTabController>()
-                .jumpToByKey(kTabLabelHomePage);
-            await windowOnTop(null);
-            await gpui_update.handleUpdate(stateGlobal.updateUrl.value);
+          if (_portableLauncher || bind.mainIsInstalled()) {
+            _beginUpdate(stateGlobal.updateUrl.value);
           } else {
-            final ver = bind.mainGetNewVersion();
-            final uri = Uri.parse(
-              '$_updateBaseUrl/releases/download/$ver/BurgerRemote-$ver-windows-x86_64.exe',
-            );
-            await gpui_url.launchUrl(uri);
-            reply['text'] = '已打开新版本下载链接';
+            reply.addAll({'error': true, 'text': '请从下载的 Burger Remote EXE 启动更新'});
           }
           break;
         case 'advanced':
-        case 'more':
-          if (op == 'advanced' && !_canChange) {
+          if (!_canChange) {
             throw StateError('disabled');
           }
           _auxiliary = true;
-          if (op == 'advanced') {
+          {
             final tabName = msg['tab'] as String? ?? '';
             final target = switch (tabName) {
               'safety' => gpui_settings.SettingsTabKey.safety,
@@ -18704,9 +17233,6 @@ class _BurgerDesktop {
               _ => gpui_settings.DesktopSettingPage.tabKeys.first,
             };
             gpui_settings.DesktopSettingPage.switch2page(target);
-          } else {
-            Get.find<gpui_tab.DesktopTabController>()
-                .jumpToByKey(kTabLabelHomePage);
           }
           await windowOnTop(null);
           break;
@@ -18732,15 +17258,15 @@ class _BurgerDesktop {
     } finally {
       if (_process == sender && active) {
         _write(reply);
-        unawaited(_refresh());
+        // Opening a remote engine changes no home settings. Its peer event
+        // and the periodic refresh will deliver any new state.
+        if (op != 'connect') unawaited(_refresh());
       }
     }
   }
 }
 '''
 
-
-# Cargo-generated dependency lock, UTF-8 / zlib / base64. Update only via Cargo.
 GPUI_CARGO_LOCK = (
     "eNrMvdtuY8mSJfieXxHIfqzDKL9fBmiggEY/9EsPMDOYl8KB4O5mLvEERSpJKm5fP8s2SYkiuSlF5GZhsupkiqQu293NzdZyN1v2"
     "3z79Pw/zzac+X/An/Lc8b1ePZTtvZbH48ek/7nnJ67Jl+lR/fPofZX2/+vzHf/v0v7byrcsV/rPc8pLwcV+tPz2W5XNZfGKab+fL"
