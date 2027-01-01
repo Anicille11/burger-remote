@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.24").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "92").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.25").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "93").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3462,11 +3462,162 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_capture_recovery()
     apply_burger_monitor_startup()
     apply_burger_windows_direct_route()
+    apply_burger_tcp_backpressure()
     apply_burger_portable_update(update_base_url)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_burger_tcp_backpressure() -> None:
+    """Respond to actual blocked TCP video writes without dropping reference frames."""
+    conn = pathlib.Path("src/server/connection.rs")
+    qos = pathlib.Path("src/server/video_qos.rs")
+    io = pathlib.Path("src/client/io_loop.rs")
+    def patch(path: pathlib.Path, old: str, new: str, label: str) -> None:
+        replace_exact(path, old, new, "burger_tcp_pressure_" + label)
+
+    patch(conn, "        let mut burger_slow_writes = 0u32;",
+          """        let mut burger_slow_writes = 0u32;
+        #[cfg(windows)]
+        let mut burger_pressure_seen = false;
+        #[cfg(windows)]
+        let mut burger_last_pressure_read: Option<Instant> = None;""", "state")
+    patch(conn, """                        *peak = (*peak).max(ms.saturating_add(burger_wait_ms));
+                        if ms >= 16 { burger_slow_writes = burger_slow_writes.saturating_add(1); }""",
+          """                        // Queue delay is already measured by the capture controller.
+                        // Only count time spent sending this frame in the Write field.
+                        *peak = (*peak).max(ms);
+                        if ms >= 16 { burger_slow_writes = burger_slow_writes.saturating_add(1); }
+                        if burger_wait_ms >= 80 || ms >= 80 {
+                            log::debug!("Burger video backlog: queue_ms={burger_wait_ms} write_ms={ms}");
+                        }
+                        // TestDelay shares this writer and can itself be stalled. Sample as
+                        // soon as a blocked send finishes, never on the normal fast path.
+                        #[cfg(windows)]
+                        if !is_kcp && ms >= 80 && !burger_pressure_seen
+                            && burger_previous_tcp.is_some()
+                            && burger_last_pressure_read.map_or(true, |t| t.elapsed() >= Duration::from_millis(250))
+                        {
+                            burger_last_pressure_read = Some(Instant::now());
+                            if let Some((out, resent, _, _)) = burger_tcp_info(conn.stream) {
+                                let ppm = burger_retrans_ppm(burger_previous_tcp, Some((out, resent)));
+                                burger_pressure_seen = video_service::VIDEO_QOS.lock().unwrap()
+                                    .burger_tcp_backpressure(id, ppm, ms);
+                            }
+                        }""", "fast_path")
+    patch(conn, "                            qos.burger_link_sample(id, ppm, backed_up);",
+          """                            qos.burger_link_sample(id, ppm, backed_up);
+                            #[cfg(windows)]
+                            {
+                                // A timer can observe retransmits that arrived just after the
+                                // write returned. Never apply the same interval twice.
+                                if !burger_pressure_seen && !is_kcp {
+                                    let blocked = probe.burger_send_ms.values().copied().max().unwrap_or(0);
+                                    qos.burger_tcp_backpressure(id, ppm, blocked);
+                                }
+                                burger_pressure_seen = false;
+                            }""", "probe")
+    anchor = "    pub fn burger_link_sample(&mut self, id: i32, ppm: Option<u32>, backed_up: bool) {"
+    patch(qos, anchor, r"""    // One real write stall plus retransmitted bytes on that same socket
+    // corroborate each other. Do not cut for a quiet screen or an isolated
+    // RTT spike. Share the encoder cooldown across all viewers.
+    #[cfg(any(windows, test))]
+    pub fn burger_tcp_backpressure(&mut self, id: i32, ppm: Option<u32>, write_ms: u32) -> bool {
+        let Some(ppm) = ppm else { return false };
+        if write_ms < 80 || ppm < 50_000 || !self.users.contains_key(&id)
+            || !self.can_reduce_bitrate()
+            || self.since(self.adjust_ratio_instant) < Duration::from_millis(1000)
+        {
+            return false;
+        }
+        let factor = if write_ms >= 200 && ppm >= 100_000 { 0.55 } else { 0.78 };
+        let next = (self.ratio * factor).max(self.min_ratio());
+        if next >= self.ratio { return false; }
+        self.ratio = next;
+        self.adjust_ratio_instant = self.now();
+        self.reset_send_counters();
+        if let Some(user) = self.users.get_mut(&id) {
+            let d = &mut user.delay;
+            d.burger_first_stall = None;
+            d.burger_recovery_hold = d.burger_recovery_hold.max(4);
+            d.replies_after_bitrate_reduction = Some(0);
+        }
+        log::debug!("Burger TCP pressure: write_ms={write_ms} retrans_ppm={ppm} ratio={next:.3}");
+        true
+    }
+
+""" + anchor, "abr")
+    anchor = "    #[test]\n    fn occasional_spikes_do_not_accumulate_congestion() {"
+    patch(qos, anchor, r"""    #[test]
+    fn burger_blocked_tcp_needs_two_signals_and_respects_the_user() {
+        let mut q = burger_delivery_session();
+        // stable_qos just completed a regular ABR update. Let its cooldown expire.
+        q.advance_ms(1000);
+        let base = q.ratio();
+        for (loss, ms) in [(None, 503), (Some(0), 503), (Some(49_999), 503),
+                           (Some(617_600), 1), (Some(617_600), 79)] {
+            assert!(!q.burger_tcp_backpressure(1, loss, ms));
+        }
+        assert!(!q.burger_tcp_backpressure(77, Some(617_600), 503));
+        q.abr_config = false;
+        assert!(!q.burger_tcp_backpressure(1, Some(617_600), 503));
+        q.abr_config = true;
+        q.set_support_changing_quality("d", false);
+        assert!(!q.burger_tcp_backpressure(1, Some(617_600), 503));
+        q.set_support_changing_quality("d", true);
+        assert_eq!(q.ratio(), base);
+        assert!(q.burger_tcp_backpressure(1, Some(50_000), 80));
+        assert_eq!(q.ratio(), base * 0.78);
+        assert_eq!(q.fps(), FPS);
+    }
+
+    #[test]
+    fn burger_blocked_tcp_shares_cooldown_and_recovers_after_clean_samples() {
+        let mut q = burger_delivery_session();
+        // stable_qos just completed a regular ABR update. Let its cooldown expire.
+        q.advance_ms(1000);
+        let base = q.ratio();
+        q.users.insert(2, UserData::default());
+        assert!(q.burger_tcp_backpressure(1, Some(617_600), 503));
+        assert_eq!(q.ratio(), base * 0.55);
+        q.advance_ms(999);
+        assert!(!q.burger_tcp_backpressure(2, Some(617_600), 503));
+        q.user_network_delay(2, 10);
+        q.burger_link_sample(1, Some(0), false);
+        q.advance_ms(1001);
+        q.update_display_data("d", 120);
+        assert_eq!(q.ratio(), base * 0.55);
+        for _ in 0..5 {
+            q.burger_link_sample(1, Some(0), false);
+            q.advance_ms(1000);
+            q.update_display_data("d", 120);
+        }
+        assert!(q.ratio() > base * 0.55 && q.ratio() <= base);
+        for _ in 0..20 {
+            q.advance_ms(1100);
+            q.burger_tcp_backpressure(2, Some(617_600), 503);
+        }
+        assert!(q.ratio() >= q.min_ratio());
+        assert!(!q.burger_tcp_backpressure(2, Some(617_600), 503));
+    }
+
+""" + anchor, "tests")
+    anchor = "                        if t.burger_max_encode_ms.values().any(|&v| v >= 16)"
+    patch(io, anchor, """                        if t.burger_retrans_ppm_plus_one > 15_000
+                            || t.burger_transit_stall_ms >= 80
+                            || t.burger_max_encode_ms.values().any(|&v| v >= 16)""", "log_trigger")
+    patch(io, 'fetch={:?} write={:?} gpu={:?} path={:?}",',
+          'fetch={:?} write={:?} gpu={:?} path={:?} retrans_ppm={:?} loss_events={:?} tcp_ms={:?} target_kbps={} cap={}",',
+          "log_format")
+    patch(io, "t.burger_fetch_wait_ms, t.burger_send_ms, t.burger_gpu_state, t.burger_capture_path);",
+          """t.burger_fetch_wait_ms, t.burger_send_ms, t.burger_gpu_state, t.burger_capture_path,
+                                t.burger_retrans_ppm_plus_one.checked_sub(1),
+                                t.burger_tcp_loss_events_plus_one.checked_sub(1),
+                                t.burger_tcp_rtt_ms_plus_one.checked_sub(1),
+                                t.target_bitrate, t.burger_qos_fps);""", "log_fields")
+
 
 
 def apply_burger_windows_direct_route() -> None:
