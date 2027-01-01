@@ -3562,8 +3562,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.16").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "84").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.17").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "85").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -5013,6 +5013,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_delivery_feedback()
     apply_burger_capture_continuity()
     apply_burger_high_fps_nvenc()
+    apply_burger_frame_pacing()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
 
@@ -11373,6 +11374,272 @@ mod burger_preset_tests {
     anchor = "                        let mut encoder = VRamEncoder {\n"
     patch("libs/scrap/src/common/vram/repeat_tests.rs", anchor,
           anchor + "                            burger_preset: super::BurgerPreset::default(),\n", "repeat_test")
+
+
+def apply_burger_frame_pacing() -> None:
+    """Bound phase recovery on high-rate Windows DXGI and smooth compressed arrivals."""
+    video = "src/server/video_service.rs"
+    io = "src/client/io_loop.rs"
+    def patch(file, old, new, label):
+        replace_exact(pathlib.Path(file), old, new, "pacing_" + label)
+
+    anchor = "#[derive(Default)]\nstruct BurgerVideoTiming {"
+    patch(video, anchor, r"""// Timestamps for the acquisition phase and the earliest permissible poll.
+// An occasional slow encode may consume the spare time in the next slot.
+// It must not shift the phase forever or create an unbounded catch-up queue.
+fn burger_dxgi_step(phase: Instant, captured: Instant, end: Instant, spf: Duration)
+    -> (Instant, Instant)
+{
+    if end.saturating_duration_since(captured) >= spf * 2 {
+        return (end, end);
+    }
+    let next = (phase + spf).max(captured);
+    // Do not poll twice back-to-back, even after a late desktop present.
+    let earliest = next.max(captured + spf * 11 / 20);
+    (next, earliest)
+}
+
+#[cfg(test)]
+mod burger_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_encode_borrows_slack_but_does_not_move_the_clock() {
+        let t = Instant::now();
+        let p = Duration::from_micros(6944);
+        let (phase, wake) = burger_dxgi_step(t, t, t + Duration::from_millis(11), p);
+        assert_eq!(phase, t + p);
+        assert_eq!(wake, phase);
+        let (phase, wake) = burger_dxgi_step(phase, t + Duration::from_millis(11),
+            t + Duration::from_micros(13440), p);
+        assert_eq!(phase, t + p * 2);
+        assert!(wake >= t + Duration::from_millis(11) + p / 2);
+        assert!(wake < t + p * 3);
+    }
+    #[test]
+    fn no_replay_or_excess_rate_after_idle_or_long_overrun() {
+        for fps in [120, 144] {
+            let t = Instant::now();
+            let p = Duration::from_secs_f64(1.0 / fps as f64);
+            let late = t + Duration::from_millis(340);
+            assert_eq!(burger_dxgi_step(t, t, late, p), (late, late));
+            let (mut phase, mut wake) = burger_dxgi_step(t, late, late, p);
+            assert!(wake >= late + p / 2);
+            for i in 1..=500 {
+                let prev = wake;
+                (phase, wake) = burger_dxgi_step(phase, prev, prev, p);
+                assert!(wake >= prev + p / 2);
+                assert!(phase >= late + p * i);
+            }
+        }
+    }
+}
+
+""" + anchor, "phase")
+    patch(video, """        #[cfg(windows)]
+        let capture_timeout = if vs.source.is_monitor() && !last_portable_service_running && !c.is_gdi() {
+            (burger_deadline + spf).saturating_duration_since(capture_start)""", """        #[cfg(windows)]
+        let dxgi_monitor = vs.source.is_monitor() && !last_portable_service_running && !c.is_gdi();
+        #[cfg(windows)]
+        let paced = dxgi_monitor && spf <= Duration::from_micros(8334);
+        #[cfg(windows)]
+        let mut fresh = None;
+        #[cfg(windows)]
+        let capture_timeout = if dxgi_monitor && !paced {
+            (burger_deadline + spf).saturating_duration_since(capture_start)""", "timeout")
+    patch(video, "                    let captured_at = Instant::now();",
+          """                    let captured_at = Instant::now();
+                    #[cfg(windows)]
+                    if paced { fresh = Some(captured_at); }""", "fresh")
+    start = """        // Keep the absolute phase through small overshoots. No backlog is
+        // replayed after a real stall, and the next slot is never < half a frame.
+        burger_deadline += spf;
+        let end = Instant::now();
+        if end.saturating_duration_since(burger_deadline) >= spf / 2 {
+            burger_deadline = end;
+        } else if end < burger_deadline {"""
+    patch(video, start, """        let end = Instant::now();
+        #[cfg(not(windows))]
+        let fresh: Option<Instant> = None;
+        let wake = if let Some(captured) = fresh {
+            let (next, wake) = burger_dxgi_step(burger_deadline, captured, end, spf);
+            burger_deadline = next;
+            wake
+        } else {
+            burger_deadline += spf;
+            if end.saturating_duration_since(burger_deadline) >= spf / 2 {
+                burger_deadline = end;
+            }
+            burger_deadline
+        };
+        if end < wake {""", "wait")
+    for i, expr in enumerate(["burger_deadline.duration_since(end).saturating_sub(Duration::from_micros(120))",
+                              "burger_deadline.saturating_duration_since(Instant::now())",
+                              "while Instant::now() < burger_deadline {"]):
+        patch(video, expr, expr.replace("burger_deadline", "wake"), "wake_" + str(i))
+
+    patch(io, "    worst_ms: u32,\n    recover_until: Option<Instant>,",
+          """    worst_ms: u32,
+    cadence_us: u32,
+    peak: [u64; 4],
+    recover_until: Option<Instant>,""", "cadence")
+    old = """    until: std::sync::Mutex<Option<Instant>>,
+    coalesced: std::sync::atomic::AtomicU32,
+}
+
+impl BurgerPresentation {
+    fn should_present(&self, now: Instant, last: Option<Instant>, queued: usize) -> bool {
+        // Never discard decoder references or the only available image.
+        // Always show the first frame after a gap and the tail of each burst.
+        if queued == 0 || last.map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_millis(8)) {
+            return true;
+        }
+        let active = self.until.lock().unwrap().is_some_and(|v| v > now);
+        if active { self.coalesced.fetch_add(1, Ordering::Relaxed); }
+        !active
+    }
+}"""
+    patch(io, old, r"""    burst: std::sync::Mutex<Option<BurgerBurst>>,
+    coalesced: std::sync::atomic::AtomicU32,
+}
+
+struct BurgerBurst {
+    until: Instant,
+    spacing: Duration,
+    tail_available: bool,
+}
+
+impl BurgerPresentation {
+    // Called only after decoding. None skips an obsolete presentation, never
+    // a decoder reference. A single short wait is allowed on a drained burst.
+    fn plan(&self, now: Instant, last: Option<Instant>, queued: usize) -> Option<Duration> {
+        let Some(last) = last else { return Some(Duration::ZERO) };
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed >= Duration::from_millis(8) { return Some(Duration::ZERO); }
+        let mut slot = self.burst.lock().unwrap();
+        let Some(burst) = slot.as_mut() else { return Some(Duration::ZERO) };
+        if burst.until <= now {
+            *slot = None;
+            return Some(Duration::ZERO);
+        }
+        if elapsed >= burst.spacing { return Some(Duration::ZERO); }
+        if queued > 0 {
+            self.coalesced.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if std::mem::take(&mut burst.tail_available) {
+            let wait = (burst.spacing - elapsed).min(Duration::from_millis(2));
+            if wait >= Duration::from_micros(500) { return Some(wait); }
+        }
+        Some(Duration::ZERO)
+    }
+
+    #[cfg(test)]
+    fn should_present(&self, now: Instant, last: Option<Instant>, queued: usize) -> bool {
+        self.plan(now, last, queued).is_some()
+    }
+}""", "present_plan")
+    patch(io, """        if media == 0 || old_media == 0 || media < old_media {
+            self.dense = 0;
+            return;
+        }""", """        if media == 0 || old_media == 0 || media < old_media
+            || (encoded != 0 && old_encoded != 0 && encoded < old_encoded) {
+            self.dense = 0;
+            self.cadence_us = 0;
+            self.recover_until = None;
+            *self.present.burst.lock().unwrap() = None;
+            return;
+        }""", "reset")
+    patch(io, """        if !active || !(80..=1000).contains(&gap) { return; }
+        let extra = gap.saturating_sub(sent.max(source));""", """        if source > 48 {
+            self.cadence_us = 0;
+            self.recover_until = None;
+            *self.present.burst.lock().unwrap() = None;
+        } else if source >= 4 {
+            let sample = source as u32 * 1000;
+            self.cadence_us = if self.cadence_us == 0 { sample }
+                else { (self.cadence_us * 7 + sample) / 8 };
+        }
+        if !active || !(24..=1000).contains(&gap) { return; }
+        let extra = gap.saturating_sub(sent.max(source));
+        if gap > self.peak[2] { self.peak = [source, sent, gap, extra]; }""", "peak")
+    patch(io, """        if source > 48 || sent > 60 || extra < 80 { return; }
+        self.worst_ms = self.worst_ms.max(extra as u32);
+        let until = now + Duration::from_millis(extra.clamp(90, 320));
+        self.recover_until = Some(until);
+        *self.present.until.lock().unwrap() = Some(until);""", """        if source > 48 || sent > 60 { return; }
+        // Only post-encode timestamps from a continuous high-rate source
+        // qualify for early recovery. Leave the bitrate thresholds unchanged.
+        let early = encoded != 0 && old_encoded != 0 && source > 0 && source <= 25
+            && sent <= 30 && extra >= 18 && (4000..=25000).contains(&self.cadence_us);
+        if !early && extra < 80 { return; }
+        self.worst_ms = self.worst_ms.max(extra as u32);
+        let until = now + Duration::from_millis(extra.clamp(45, 320));
+        self.recover_until = Some(until);
+        let spacing = if self.cadence_us == 0 { 8000 }
+            else { (self.cadence_us * 3 / 4).clamp(4000, 8000) };
+        *self.present.burst.lock().unwrap() = Some(BurgerBurst {
+            until, spacing: Duration::from_micros(spacing as u64), tail_available: early,
+        });""", "early")
+    patch(io, """                let frame_now = Instant::now();
+                let depth = burst_queue.read().unwrap().len();
+                if !burger_present.should_present(frame_now, burger_last_frame, depth) {
+                    return;
+                }""", """                let depth = burst_queue.read().unwrap().len();
+                let Some(wait) = burger_present.plan(Instant::now(), burger_last_frame, depth)
+                    else { return; };
+                // Never hold the queue lock while pacing. The network loop
+                // keeps receiving. Skip the wait if a newer frame is ready.
+                if cfg!(windows) && !wait.is_zero() && burst_queue.read().unwrap().is_empty() {
+                    std::thread::sleep(wait);
+                }
+                let frame_now = Instant::now();""", "tail")
+    anchor = "                            let transit: HashMap<_, _> = self.video_threads.iter_mut().map(|(&k,v)|"
+    patch(io, anchor, """                            // At most one matching set of timestamps per display per
+                            // sample. Keep the actual arrival and output peaks separate.
+                            for (&display, v) in self.video_threads.iter_mut() {
+                                let [source, encoded, arrival, extra] = std::mem::take(&mut v.burger_delivery.peak);
+                                if arrival >= 32 {
+                                    log::debug!("Burger motion peak: display={} source={} encoded={} arrival={} added={} ms",
+                                        display, source, encoded, arrival, extra);
+                                }
+                            }
+""" + anchor, "motion_log")
+    anchor = "    #[test]\n    fn late_burst_keeps_first_and_last_and_stops_coalescing() {"
+    patch(io, anchor, r"""    #[test]
+    fn short_jitter_keeps_reference_order_and_never_reduces_bitrate() {
+        let now = Instant::now();
+        let mut d = flowing(now);
+        d.observe(now, 34, 1056, 1060, 0);
+        assert_eq!(d.peak, [7, 7, 34, 27]);
+        assert_eq!(d.pending_ms, 0);
+        assert_eq!(d.present.plan(now, now.checked_sub(Duration::from_millis(34)), 4), Some(Duration::ZERO));
+        assert_eq!(d.present.plan(now + Duration::from_millis(2), Some(now), 3), None);
+        assert_eq!(d.present.plan(now + Duration::from_millis(6), Some(now), 2), Some(Duration::ZERO));
+        assert_eq!(d.present.plan(now + Duration::from_millis(2), Some(now), 0), Some(Duration::from_millis(2)));
+        assert_eq!(d.present.plan(now + Duration::from_millis(3), Some(now), 0), Some(Duration::ZERO));
+        let later = now + Duration::from_millis(60);
+        assert_eq!(d.present.plan(later, Some(later), 4), Some(Duration::ZERO));
+    }
+    #[test]
+    fn quiet_desktop_legacy_clock_and_slow_encoder_do_not_start_short_recovery() {
+        let now = Instant::now();
+        for (media, encoded) in [(1083,1087), (1056,1087), (1056,0), (1056,20), (0,0)] {
+            let mut d = flowing(now);
+            d.observe(now, 34, media, encoded, 0);
+            assert!(d.recover_until.is_none());
+            assert_eq!(d.present.plan(now, Some(now), 3), Some(Duration::ZERO));
+        }
+        for (media, encoded) in [(0,0), (2000,2004), (1,2)] {
+            let mut d = flowing(now);
+            d.observe(now, 65, 1056, 1060, 0);
+            d.observe(now, 128, media, encoded, 0);
+            assert!(d.recover_until.is_none());
+            assert_eq!(d.present.plan(now, Some(now), 3), Some(Duration::ZERO));
+        }
+    }
+
+""" + anchor, "tests")
 
 
 # BEGIN GPUI DESKTOP
