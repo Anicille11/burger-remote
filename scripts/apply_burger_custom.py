@@ -3562,8 +3562,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.13").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "81").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.14").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "82").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -5007,6 +5007,10 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_gui_craft_overhaul(version)
     generate_burger_icons()
     apply_gpui_desktop(version, update_base_url)
+    apply_burger_native_update_host()
+    apply_burger_native_update_ui()
+    apply_burger_stream_recovery()
+    apply_burger_delivery_feedback()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
 
@@ -9955,6 +9959,982 @@ def apply_burger_packaging() -> None:
         'Cabinet="cab1.cab" EmbedCab="yes" CompressionLevel="medium"', "msi_fast_cabinet")
 
 
+def apply_burger_native_update_host() -> None:
+    """Keep the signed Windows updater in the GPUI shell, using existing FFI."""
+    host = pathlib.Path("flutter/lib/burger_gpui.dart")
+    anchor = "  bool get active => _process != null && !_closed;"
+    replace_exact(
+        host,
+        anchor,
+        r"""  String _updatePhase = 'idle';
+  int _updatePercent = -1;
+  String _updateError = '';
+  int _updateEpoch = 0;
+  String? _updateJob;
+  String? _readyUpdateUrl;
+  Future<void> _updateCommands = Future<void>.value();
+  Future<void> _updateTask = Future<void>.value();
+  Timer? _installWatchdog;
+  static const _installHandler = 'burger-gpui-install';
+
+  void _setUpdate(String phase, {int percent = -1, String error = ''}) {
+    _updatePhase = phase;
+    _updatePercent = percent;
+    _updateError = error;
+    if (phase == 'idle' || phase == 'error') _readyUpdateUrl = null;
+    _scheduleRefresh();
+  }
+
+  void _stopInstallListener() {
+    _installWatchdog?.cancel();
+    _installWatchdog = null;
+    platformFFI.unregisterEventHandler('update-me', _installHandler);
+  }
+
+  void _resetUpdate() {
+    ++_updateEpoch;
+    if (_updatePhase == 'installing') _stopInstallListener();
+    _setUpdate('idle');
+  }
+
+  // The Rust worker owns its partial file. Do not remove a live job from
+  // the map: cancellation is asynchronous and its ID is reused on retry.
+  Future<void> _cancelUpdateJob() async {
+    final job = _updateJob;
+    if (job == null) return;
+    await bind.mainSetCommon(key: 'cancel-downloader', value: job);
+    for (var i = 0; i < 40; i++) {
+      final raw = await bind.mainGetCommon(key: 'download-data-$job');
+      if (raw == 'error:Downloader not found') {
+        _updateJob = null;
+        return;
+      }
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      if (data['finished'] == true || data['error'] != null) {
+        await bind.mainSetCommon(key: 'remove-downloader', value: job);
+        _updateJob = null;
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    // Leave the ID tracked. A retry must finish cleanup before reusing it.
+    throw TimeoutException('cancel');
+  }
+
+  void _beginUpdate(String releasePage) {
+    if (_updatePhase != 'idle' && _updatePhase != 'error') return;
+    final epoch = ++_updateEpoch;
+    _setUpdate('verifying');
+    // Rust caches the last signed artifact and keys downloads by URL.
+    // Serialize retries, including a cancelled metadata request still in FFI.
+    _updateTask = _updateTask.then((_) => _downloadUpdate(epoch, releasePage));
+  }
+
+  Future<void> _downloadUpdate(int epoch, String releasePage) async {
+    bool current() => active && epoch == _updateEpoch;
+    if (!current()) return;
+    var failure = '上次下载尚未结束，请稍后重试';
+    try {
+      await _cancelUpdateJob();
+      if (!current()) return;
+      failure = '无法验证更新信息，请检查网络后重试';
+      final url = await bind.mainGetCommon(
+        key: 'verified-download-url-$releasePage',
+      );
+      if (!current()) return;
+      final uri = Uri.tryParse(url);
+      if (uri == null || !uri.hasAuthority || uri.host.isEmpty ||
+          (uri.scheme != 'https' && uri.scheme != 'http')) {
+        throw StateError('metadata');
+      }
+      // download_file registers the signed URL as its ID before the setter
+      // returns. Ignore unrelated global download-new-version notifications.
+      failure = '更新包下载失败，请检查网络和磁盘空间后重试';
+      _updateJob = url;
+      _setUpdate('downloading', percent: 0);
+      await bind.mainSetCommon(key: 'download-new-version', value: url);
+      final stalled = Stopwatch()..start();
+      var previous = 0;
+      while (current()) {
+        final raw = await bind.mainGetCommon(key: 'download-data-$url');
+        if (!current()) return;
+        final data = jsonDecode(raw) as Map<String, dynamic>;
+        final total = data['total_size'];
+        final received = data['downloaded_size'];
+        if (data['error'] != null || total is! int || total <= 0 ||
+            received is! int || received < previous || received > total) {
+          throw StateError('download');
+        }
+        if (data['finished'] == true) {
+          if (received != total) throw StateError('size');
+          await bind.mainSetCommon(key: 'remove-downloader', value: url);
+          _updateJob = null;
+          if (!current()) return;
+          _readyUpdateUrl = url;
+          _setUpdate('ready', percent: 100);
+          return;
+        }
+        if (received > previous) {
+          previous = received;
+          stalled.reset();
+        } else if (stalled.elapsed >= const Duration(seconds: 45)) {
+          failure = '下载长时间没有进展，请检查网络后重试';
+          throw TimeoutException('download');
+        }
+        final percent = (received * 100 ~/ total).clamp(0, 99).toInt();
+        if (percent != _updatePercent) {
+          _setUpdate('downloading', percent: percent);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    } catch (_) {
+      if (current()) _setUpdate('error', error: failure);
+    } finally {
+      if (_updateJob != null) {
+        try {
+          await _cancelUpdateJob();
+        } catch (_) {
+          // Keep the ID for cleanup before a subsequent retry.
+        }
+      }
+    }
+  }
+
+  Future<void> _installUpdate() async {
+    final url = _readyUpdateUrl;
+    if (_updatePhase != 'ready' || url == null || !bind.mainIsInstalled()) {
+      return;
+    }
+    final epoch = ++_updateEpoch;
+    _setUpdate('installing', percent: 100);
+    void failed() {
+      if (epoch != _updateEpoch || _updatePhase != 'installing') return;
+      _stopInstallListener();
+      _setUpdate('error', error: '未能完成更新，请重试并允许 Windows 安装请求');
+    }
+
+    try {
+      // Only errors are sent as global events. A successful installation
+      // normally exits this process. Never accept a URL or path from GPUI.
+      platformFFI.registerEventHandler('update-me', _installHandler, (evt) async {
+        if (evt.containsKey('error')) Timer.run(failed);
+      }, replace: true);
+      await bind.mainSetCommon(key: 'update-me', value: url);
+      if (epoch == _updateEpoch && _updatePhase == 'installing') {
+        _installWatchdog = Timer(const Duration(seconds: 90), failed);
+      }
+    } catch (_) {
+      failed();
+    }
+  }
+
+""" + anchor,
+        "GPUI signed update lifecycle and native download progress",
+    )
+    replace_exact(
+        host,
+        """          } else if (op == 'closed') {
+            _closed = true;
+          } else if (ready.isCompleted && active) {
+            _handle(process, msg);
+          }""",
+        """          } else if (op == 'closed') {
+            _closed = true;
+            if (_updatePhase != 'installing') _resetUpdate();
+          } else if (ready.isCompleted && active) {
+            if (op == 'update' || op == 'update_cancel' ||
+                op == 'update_install' || op == 'update_close') {
+              // Preserve click order across the async local-input check.
+              // Downloads and installer handoff run outside this short queue.
+              _updateCommands = _updateCommands.then((_) async {
+                if (_process == process && active) await _handle(process, msg);
+              }).catchError((_) {});
+            } else {
+              _handle(process, msg);
+            }
+          }""",
+        "GPUI preserve update command order across permission checks",
+    )
+    replace_exact(
+        host,
+        "      final frame = jsonEncode(data);",
+        """      data['update_phase'] = _updatePhase;
+      data['update_percent'] = _updatePercent;
+      data['update_error'] = _updateError;
+      final frame = jsonEncode(data);""",
+        "GPUI update state without URLs or native errors",
+    )
+    replace_exact(
+        host,
+        """        case 'update':
+          if (stateGlobal.updateUrl.value.isEmpty) {""",
+        """        case 'update_cancel':
+        case 'update_close':
+          if (_updatePhase != 'installing') _resetUpdate();
+          break;
+        case 'update_install':
+          unawaited(_installUpdate());
+          break;
+        case 'update':
+          if (stateGlobal.updateUrl.value.isEmpty) {""",
+        "GPUI update controls under the existing local input guard",
+    )
+    replace_exact(
+        host,
+        """            _auxiliary = true;
+            Get.find<gpui_tab.DesktopTabController>()
+                .jumpToByKey(kTabLabelHomePage);
+            await windowOnTop(null);
+            await gpui_update.handleUpdate(stateGlobal.updateUrl.value);""",
+        "            _beginUpdate(stateGlobal.updateUrl.value);",
+        "GPUI installed update without exposing Flutter home",
+    )
+    replace_exact(
+        host,
+        """        _detachListeners();
+        _process = null;""",
+        """        _detachListeners();
+        final installing = _updatePhase == 'installing';
+        _process = null;
+        _resetUpdate();
+        if (_updateJob != null) {
+          // Give the native worker time to cancel before the host may exit.
+          await _updateTask.timeout(const Duration(seconds: 5), onTimeout: () {});
+          if (_process != null) return;
+        }""",
+        "GPUI update cleanup when the shell exits",
+    )
+    replace_exact(
+        host,
+        """        } else if (!_closed) {
+          // GPU/driver crash fallback: surface the Flutter home window safely.""",
+        """        } else if (installing) {
+          // The installer can terminate the shell before replacing its files.
+          return;
+        } else if (!_closed) {
+          // GPU/driver crash fallback: surface the Flutter home window safely.""",
+        "GPUI suppress Flutter crash fallback during installer handoff",
+    )
+
+
+def apply_burger_native_update_ui() -> None:
+    """Render signed update status and explicit install actions inside the GPUI shell."""
+    source = pathlib.Path("burger-gpui/src/main.rs")
+
+    def patch(old, new, label):
+        replace_exact(source, old, new, "native_update_" + label)
+
+    patch("""#[derive(Default, Deserialize)]
+#[serde(default)]
+struct State {""",
+          """#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum UpdatePhase {
+    Verifying,
+    Downloading,
+    Ready,
+    Installing,
+    Error,
+    #[default]
+    #[serde(other)]
+    Idle,
+}
+
+impl UpdatePhase {
+    fn actions(self) -> (Option<(&'static str, &'static str)>, Option<(&'static str, &'static str)>) {
+        match self {
+            Self::Verifying | Self::Downloading => (Some(("取消", "update_cancel")), None),
+            Self::Ready => (Some(("稍后", "update_close")), Some(("立即安装", "update_install"))),
+            Self::Error => (Some(("关闭", "update_close")), Some(("重试", "update"))),
+            Self::Installing | Self::Idle => (None, None),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct State {""", "phase")
+    patch("""    update: String,
+    theme: String,""",
+          """    update: String,
+    update_phase: UpdatePhase,
+    update_percent: Option<i32>,
+    update_error: String,
+    theme: String,""", "state")
+    patch("""impl State {
+    fn has_book_error(&self) -> bool {""",
+          """impl State {
+    fn native_update(&self) -> UpdatePhase {
+        if self.installed { self.update_phase } else { UpdatePhase::Idle }
+    }
+
+    fn download_progress(&self) -> Option<i32> {
+        if self.native_update() != UpdatePhase::Downloading {
+            return None;
+        }
+        self.update_percent.filter(|v| *v >= 0).map(|v| v.min(100))
+    }
+
+    fn update_status(&self, phase: UpdatePhase) -> String {
+        let version = self.update.trim();
+        let suffix = if version.is_empty() { String::new() } else { format!(" {version}") };
+        match phase {
+            UpdatePhase::Verifying => format!("正在校验更新{suffix}"),
+            UpdatePhase::Downloading => format!("正在下载{suffix}"),
+            UpdatePhase::Ready => format!("版本{suffix} 已就绪，安装将重启应用"),
+            UpdatePhase::Installing => format!("正在安装{suffix}"),
+            UpdatePhase::Error => {
+                let reason = self.update_error.split_whitespace().collect::<Vec<_>>().join(" ");
+                if reason.is_empty() { "更新失败，请重试".into() } else { reason }
+            }
+            UpdatePhase::Idle => String::new(),
+        }
+    }
+
+    fn has_book_error(&self) -> bool {""", "presentation")
+    patch("""                if next.update != self.update_dismissed && next.update.is_empty() {""",
+          """                // The host owns the long-running transfer. Once it has acknowledged
+                // a phase change, its state supersedes the local button press.
+                if next.native_update() != self.state.native_update() {
+                    for op in ["update", "update_install", "update_cancel", "update_close"] {
+                        self.pending_ops.remove(op);
+                    }
+                }
+                if next.update != self.update_dismissed && next.update.is_empty() {""", "ack")
+    patch("""            "check" | "connect" | "login" | "saveNetwork" | "unlockSecurity" | "setPermanentPassword"
+        ) && self.pending_ops.contains(&op)""",
+          """            "check" | "connect" | "login" | "saveNetwork" | "unlockSecurity" | "setPermanentPassword"
+                | "update" | "update_cancel" | "update_close" | "update_install"
+        ) && self.pending_ops.contains(&op)""", "deduplicate")
+    patch("""    fn settings_about(&self, cx: &Context<Self>) -> Div {""",
+          """    fn visible_update(&self) -> UpdatePhase {
+        let phase = self.state.native_update();
+        if !self.state.installed {
+            return UpdatePhase::Idle;
+        }
+        if self.is_pending("update") && matches!(phase, UpdatePhase::Idle | UpdatePhase::Error) {
+            return UpdatePhase::Verifying;
+        }
+        if self.is_pending("update_install") && phase == UpdatePhase::Ready {
+            return UpdatePhase::Installing;
+        }
+        phase
+    }
+
+    fn native_update_panel(&self, phase: UpdatePhase, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let failed = phase == UpdatePhase::Error;
+        let pending_cancel = self.is_pending("update_cancel") || self.is_pending("update_close");
+        let progress = self.state.download_progress();
+        let (secondary, primary) = phase.actions();
+        let detail = if pending_cancel {
+            if self.is_pending("update_close") { "正在关闭".into() } else { "正在取消".into() }
+        } else {
+            self.state.update_status(phase)
+        };
+        let hint = detail.clone();
+        let status_icon = match phase {
+            UpdatePhase::Ready => icon("circle-check", 16., pal.good),
+            UpdatePhase::Error => icon("triangle-alert", 16., pal.danger),
+            UpdatePhase::Downloading if progress.is_some() => icon("burger/download", 16., pal.ink_soft),
+            _ => gpui_component::spinner::Spinner::new().color(rgb(pal.ink_soft).into()).into_any_element(),
+        };
+        row()
+            .flex_none()
+            .mb(px(12.))
+            .px(px(12.))
+            .h(px(54.))
+            .rounded(px(9.))
+            .bg(rgb(if failed { pal.danger_bg } else { pal.well }))
+            .border_1()
+            .border_color(rgb(if failed { pal.danger } else { pal.border }))
+            .gap(px(10.))
+            .child(status_icon)
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(5.))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(8.))
+                            .child(
+                                label(detail, 13., if failed { pal.danger } else { pal.ink })
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .id("native-update-status")
+                                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+                            )
+                            .when_some(progress, |el, percent| {
+                                el.child(mono(format!("{percent}%"), 13., pal.ink).flex_none())
+                            }),
+                    )
+                    .when_some(progress, |el, percent| {
+                        el.child(
+                            gpui_component::progress::Progress::new()
+                                .h(px(4.))
+                                .bg(rgb(pal.ink))
+                                .value(percent as f32),
+                        )
+                    }),
+            )
+            .when(!pending_cancel, |el| {
+                el.when_some(secondary, |el, (caption, op)| {
+                    el.child(
+                        self.secondary_btn(
+                            "native-update-secondary", "",
+                            move |this, _, cx| this.command(json!({"op":op}), cx), cx,
+                        ).h(px(28.)).child(caption),
+                    )
+                })
+                .when_some(primary, |el, (caption, op)| {
+                    el.child(
+                        self.primary_btn(
+                            "native-update-primary", "",
+                            move |this, _, cx| this.command(json!({"op":op}), cx), cx,
+                        ).h(px(28.)).child(caption),
+                    )
+                })
+            })
+    }
+
+    fn settings_about(&self, cx: &Context<Self>) -> Div {""", "panel")
+    patch("""                    .when(!s.update.is_empty(), |el| {
+                        el.child(
+                            self.primary_btn(
+                                "about-update",""",
+          """                    .when(self.visible_update() == UpdatePhase::Idle && !s.update.is_empty(), |el| {
+                        el.child(
+                            self.primary_btn(
+                                "about-update",""", "hide_duplicate")
+    patch("""                            .child(format!("升级至 {}", s.update)),
+                        )
+                    })
+                    .child(
+                        self.secondary_btn(
+                            "about-check",
+                            "",
+                            |this, _, cx| this.command(json!({"op":"check"}), cx),
+                            cx,
+                        )
+                        .h(px(30.))
+                        .min_w(px(84.))
+                        .child(if checking { "检查中" } else { "检查更新" }),
+                    ),""",
+          """                            .child(format!("{} {}", if s.installed { "升级至" } else { "下载" }, s.update)),
+                        )
+                    })
+                    .when(self.visible_update() == UpdatePhase::Idle, |el| {
+                        el.child(
+                            self.secondary_btn(
+                                "about-check",
+                                "",
+                                |this, _, cx| this.command(json!({"op":"check"}), cx),
+                                cx,
+                            )
+                            .h(px(30.))
+                            .min_w(px(84.))
+                            .child(if checking { "检查中" } else { "检查更新" }),
+                        )
+                    }),""", "about_guard")
+    patch("""        let show_update = !self.state.update.is_empty()
+            && self.state.update != self.update_dismissed;""",
+          """        let update_phase = self.visible_update();
+        let show_update = update_phase == UpdatePhase::Idle
+            && !(self.page == Page::Settings && self.settings_tab == SettingsTab::About)
+            && !self.state.update.is_empty()
+            && self.state.update != self.update_dismissed;""", "visibility")
+    patch("""                                    // Dismissible Update Banner (gui-craft rule: clean x dismiss)
+                                    .when(show_update, |el| {""",
+          """                                    .when(update_phase != UpdatePhase::Idle, |el| {
+                                        el.child(self.native_update_panel(update_phase, cx))
+                                    })
+                                    .when(show_update, |el| {""", "mount")
+    patch("""                                                    .text_size(px(12.))
+                                                    .child("更新"),""",
+          """                                                    .text_size(px(12.))
+                                                    .child(if self.state.installed { "更新" } else { "下载" }),""", "portable")
+    patch("""    #[test]
+    fn parses_host_and_preserves_missing_state() {""",
+          """    #[test]
+    fn update_controls_are_host_authorized_and_portable_safe() {
+        use super::UpdatePhase::*;
+        let old: State = serde_json::from_value(json!({"installed":true,"update":"2.0.0"})).unwrap();
+        assert_eq!(old.native_update(), Idle);
+        let portable: State = serde_json::from_value(json!({"installed":false,"update_phase":"ready"})).unwrap();
+        assert_eq!(portable.native_update(), Idle);
+        for phase in ["idle", "unknown", "verifying", "downloading", "ready", "installing", "error"] {
+            let s: State = serde_json::from_value(json!({"installed":true, "update_phase":phase})).unwrap();
+            let (secondary, primary) = s.native_update().actions();
+            assert_eq!(primary.map(|p| p.1), match phase {
+                "ready" => Some("update_install"),
+                "error" => Some("update"),
+                _ => None,
+            });
+            assert_eq!(secondary.map(|p| p.1), match phase {
+                "verifying" | "downloading" => Some("update_cancel"),
+                "ready" | "error" => Some("update_close"),
+                _ => None,
+            });
+        }
+    }
+
+    #[test]
+    fn download_progress_handles_missing_length_and_rounding() {
+        for (value, expected) in [(-1, None), (0, Some(0)), (54, Some(54)), (101, Some(100))] {
+            let mut s: State = serde_json::from_value(json!({
+                "installed":true,"update_phase":"downloading","update_percent":value
+            })).unwrap();
+            assert_eq!(s.download_progress(), expected);
+            s.update_phase = super::UpdatePhase::Ready;
+            assert_eq!(s.download_progress(), None);
+        }
+    }
+
+    #[test]
+    fn update_error_uses_readable_detail_and_fallback() {
+        let mut s: State = serde_json::from_value(json!({
+            "installed":true, "update_phase":"error", "update_error":"  下载失败  请重试  "
+        })).unwrap();
+        assert_eq!(s.update_status(s.native_update()), "下载失败 请重试");
+        s.update_error.clear();
+        assert!(!s.update_status(s.native_update()).is_empty());
+    }
+
+    #[test]
+    fn parses_host_and_preserves_missing_state() {""", "tests")
+
+
+def apply_burger_stream_recovery() -> None:
+    """Use sender clock differences to distinguish a late burst from a quiet desktop."""
+    def patch(file, old, new, label):
+        replace_exact(pathlib.Path(file),old,new,"delivery_"+label)
+    io = 'src/client/io_loop.rs'
+    video = 'src/server/video_service.rs'
+    conn = 'src/server/connection.rs'
+    proto = 'libs/base/protos/message.proto'
+    patch(proto,"  int32 display = 14;\n  uint64 burger_media_ms = 101;",
+        "  int32 display = 14;\n  uint64 burger_media_ms = 101;\n  uint64 burger_encoded_ms = 102;",
+        "encoded_timestamp")
+    patch(video, "            vf.burger_media_ms = burger_media_ms;",
+        "            vf.burger_media_ms = burger_media_ms;\n            vf.burger_encoded_ms = crate::server::burger_media_ms();",
+        "post_encode_stamp")
+    patch(conn, """                    let burger_write_start = Instant::now();
+                    if !conn.video_ack_required {""",
+        """                    let burger_write_start = Instant::now();
+                    // Account for a connection loop that was busy with another message.
+                    let burger_wait_ms = instant.elapsed().as_millis().min(u32::MAX as _) as u32;
+                    if !conn.video_ack_required {""","writer_wait")
+    patch(conn, "                        *peak = (*peak).max(ms);",
+        """                        *peak = (*peak).max(ms.saturating_add(burger_wait_ms));""","writer_total")
+    patch(io,"struct VideoThread {",r"""// Monotonic timestamps have different epochs at the two endpoints. Only
+// differences within one clock are comparable. One observation per display.
+#[derive(Default)]
+struct BurgerDelivery {
+    media: u64,
+    encoded: u64,
+    dense: u8,
+    pending_ms: u32,
+    worst_ms: u32,
+    recover_until: Option<Instant>,
+    present: Arc<BurgerPresentation>,
+}
+
+#[derive(Default)]
+struct BurgerPresentation {
+    until: std::sync::Mutex<Option<Instant>>,
+    coalesced: std::sync::atomic::AtomicU32,
+}
+
+impl BurgerPresentation {
+    fn should_present(&self, now: Instant, last: Option<Instant>, queued: usize) -> bool {
+        // Never discard decoder references or the only available image.
+        // Always show the first frame after a gap and the tail of each burst.
+        if queued == 0 || last.map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_millis(8)) {
+            return true;
+        }
+        let active = self.until.lock().unwrap().is_some_and(|v| v > now);
+        if active { self.coalesced.fetch_add(1, Ordering::Relaxed); }
+        !active
+    }
+}
+
+impl BurgerDelivery {
+    fn observe(&mut self, now: Instant, gap: u64, media: u64, encoded: u64, display: usize) {
+        let old_media = std::mem::replace(&mut self.media, media);
+        let old_encoded = std::mem::replace(&mut self.encoded, encoded);
+        if media == 0 || old_media == 0 || media < old_media {
+            self.dense = 0;
+            return;
+        }
+        let source = media - old_media;
+        let sent = if encoded != 0 && old_encoded != 0 && encoded >= old_encoded {
+            encoded - old_encoded
+        } else {
+            source
+        };
+        let active = self.dense >= 5;
+        self.dense = if source <= 48 { self.dense.saturating_add(1) } else { 0 };
+        if !active || !(80..=1000).contains(&gap) { return; }
+        let extra = gap.saturating_sub(sent.max(source));
+        if gap >= 120 {
+            log::debug!("Burger frame timing: display={} source={} encoded={} arrival={} added={} ms",
+                display, source, sent, gap, extra);
+        }
+        if source > 48 || sent > 60 || extra < 80 { return; }
+        self.worst_ms = self.worst_ms.max(extra as u32);
+        let until = now + Duration::from_millis(extra.clamp(90, 320));
+        self.recover_until = Some(until);
+        *self.present.until.lock().unwrap() = Some(until);
+        // A slow encoder on an older host can give the same symptom.
+        // Require the post-encode clock for bitrate feedback.
+        if old_encoded != 0 && encoded >= old_encoded && extra >= 110 {
+            self.pending_ms = self.pending_ms.max(extra as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod burger_delivery_tests {
+    use super::*;
+
+    fn flowing(now: Instant) -> BurgerDelivery {
+        let mut delivery = BurgerDelivery::default();
+        for i in 0..8 {
+            delivery.observe(now, 7, 1000 + i*7, 1004 + i*7, 0);
+        }
+        delivery
+    }
+
+    #[test]
+    fn late_burst_keeps_first_and_last_and_stops_coalescing() {
+        let now = Instant::now();
+        let mut d = flowing(now);
+        d.observe(now, 239, 1056, 1060, 0);
+        assert_eq!(d.pending_ms, 232);
+        let before = now.checked_sub(Duration::from_millis(239));
+        assert!(d.present.should_present(now, before, 25));
+        assert!(!d.present.should_present(now + Duration::from_millis(2), Some(now), 24));
+        assert!(d.present.should_present(now + Duration::from_millis(3), Some(now), 0));
+        assert!(d.present.should_present(now + Duration::from_millis(9), Some(now), 4));
+        let later = now + Duration::from_millis(350);
+        assert!(d.present.should_present(later, Some(later), 10));
+        assert_eq!(d.present.coalesced.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn idle_slow_encoder_old_or_reset_clock_never_send_false_feedback() {
+        let now = Instant::now();
+        for (media, encoded) in [(1288,1292), (1056,1292), (0,0), (2,3), (1056,0)] {
+            let mut d = flowing(now);
+            d.observe(now, 239, media, encoded, 0);
+            assert_eq!(d.pending_ms, 0);
+        }
+        let mut d = flowing(now);
+        d.observe(now, 8, 1056, 1060, 0);
+        assert_eq!(d.pending_ms, 0);
+        assert!(d.present.should_present(now, Some(now), 5));
+    }
+}
+
+struct VideoThread {""","recover_helpers")
+    patch(io,"    burger_last_recv: Option<Instant>,",
+        "    burger_delivery: BurgerDelivery,\n    burger_last_recv: Option<Instant>,","state")
+    patch(io,"        let mut burger_last_frame: Option<Instant> = None;",
+        """        let mut burger_last_frame: Option<Instant> = None;
+        let burger_delivery = BurgerDelivery::default();
+        let burger_present = burger_delivery.present.clone();
+        let burst_queue = video_queue.clone();""","make_state")
+    patch(io,"            frame_count: frame_count.clone(),\n            burger_last_recv: None,",
+        "            frame_count: frame_count.clone(),\n            burger_delivery,\n            burger_last_recv: None,","init")
+    patch(io,"                frame_count: Default::default(),\n                burger_last_recv: None,",
+        "                frame_count: Default::default(),\n                burger_delivery: Default::default(),\n                burger_last_recv: None,","init_test")
+    patch(io,"""                    if let Some(last) = thread.burger_last_recv.replace(incoming) {
+                        let ms = incoming.duration_since(last).as_millis();""",
+        """                    let previous = thread.burger_last_recv.replace(incoming);
+                    let gap = previous.map_or(0, |last| incoming.duration_since(last).as_millis() as u64);
+                    thread.burger_delivery.observe(incoming, gap, vf.burger_media_ms, vf.burger_encoded_ms, display);
+                    if let Some(last) = previous {
+                        let ms = incoming.duration_since(last).as_millis();""","arrival")
+    patch(io,"""                *frame_count.write().unwrap() += 1;
+                let frame_now = Instant::now();""",
+        """                let frame_now = Instant::now();
+                let depth = burst_queue.read().unwrap().len();
+                if !burger_present.should_present(frame_now, burger_last_frame, depth) {
+                    return;
+                }
+                *frame_count.write().unwrap() += 1;""","present")
+    patch(io,"""            if len > 3 {
+                ctl.idle_counter = 0;""",
+        """            // A short burst of delayed frames is not evidence that this
+            // decoder cannot sustain the requested rate. Never mask overflow.
+            if len > 3 && len < client::VIDEO_QUEUE_SIZE / 2
+                && thread.burger_delivery.recover_until.is_some_and(|until| Instant::now() < until) {
+                ctl.idle_counter = 0;
+                return None;
+            }
+            if len > 3 {
+                ctl.idle_counter = 0;""","avoid_false_fps_cut")
+    patch(io,"""                Some(message::Union::TestDelay(t)) => {
+                    self.handler.handle_test_delay(t, peer).await;""",
+        """                Some(message::Union::TestDelay(mut t)) => {
+                    if !t.from_client {
+                        t.burger_transit_stall_ms = self.video_threads.values_mut()
+                            .map(|v| std::mem::take(&mut v.burger_delivery.pending_ms))
+                            .max().unwrap_or(0);
+                        if t.burger_transit_stall_ms != 0 {
+                            log::debug!("Burger delivery feedback: extra={} source={:?} send={:?} capture={:?} encode={:?} fps={:?}",
+                                t.burger_transit_stall_ms, t.burger_source_gap_ms, t.burger_send_ms,
+                                t.burger_capture_wait_ms, t.burger_max_encode_ms, t.burger_sent_fps);
+                        }
+                    }
+                    self.handler.handle_test_delay(t, peer).await;""","return_signal")
+    patch(io,"""                            let local_stats = serde_json::json!({
+                                "arrival": incoming,""",
+        """                            let transit: HashMap<_, _> = self.video_threads.iter_mut().map(|(&k,v)|
+                                (k, std::mem::take(&mut v.burger_delivery.worst_ms))).collect();
+                            let coalesced: HashMap<_, _> = self.video_threads.iter().map(|(&k,v)|
+                                (k, v.burger_delivery.present.coalesced.swap(0, Ordering::Relaxed))).collect();
+                            let local_stats = serde_json::json!({
+                                "transit": transit,
+                                "coalesced": coalesced,
+                                "arrival": incoming,""","local_metrics")
+
+
+def apply_burger_delivery_feedback() -> None:
+    """One bounded bitrate trial for repeated client-confirmed transit stalls."""
+    def patch(path, old, new, label):
+        replace_exact(pathlib.Path(path), old, new, "delivery14_" + label)
+
+    qos = "src/server/video_qos.rs"
+    conn = "src/server/connection.rs"
+    patch("libs/base/protos/message.proto", "  map<uint32, uint32> burger_source_gap_ms = 113;\n}",
+          """  map<uint32, uint32> burger_source_gap_ms = 113;
+  uint32 burger_transit_stall_ms = 114;
+}""", "reply_field")
+    # The host's own outgoing frame count gates feedback. Never use an echoed
+    # sent-fps map as proof that video is active. A missing field is zero.
+    patch(conn, """                            qos.burger_link_sample(id, ppm, backed_up);
+                            probe.burger_qos_fps = qos.fps();""",
+          """                            qos.burger_link_sample(id, ppm, backed_up);
+                            qos.burger_stream_sample(id, elapsed >= 0.5 && elapsed <= 2.5
+                                && probe.burger_sent_fps.values().any(|&fps| fps >= 12));
+                            probe.burger_qos_fps = qos.fps();""", "activity")
+    patch(conn, """                    video_service::VIDEO_QOS
+                        .lock()
+                        .unwrap()
+                        .user_network_delay(self.inner.id(), new_delay);
+                    self.network_delay = new_delay;""",
+          """                    {
+                        let mut qos = video_service::VIDEO_QOS.lock().unwrap();
+                        qos.user_network_delay(self.inner.id(), new_delay);
+                        if t.burger_transit_stall_ms > 0 && new_delay < 2000 {
+                            qos.burger_delivery_feedback(self.inner.id(), t.burger_transit_stall_ms);
+                        }
+                    }
+                    self.network_delay = new_delay;""", "reply_once")
+    patch(qos, "    burger_recovery_hold: u8,",
+          """    burger_recovery_hold: u8,
+    burger_live_windows: u8,
+    burger_first_stall: Option<Instant>,""", "viewer_state")
+    patch(qos, "// Main QoS controller structure",
+          """// One encoder is shared by viewers. Evidence must come from a
+// single viewer, but trials must never stack across viewers or displays.
+struct BurgerDeliveryTrial {
+    owner: i32,
+    started: Instant,
+    last_report: Instant,
+    ceiling: f32,
+    ineffective: bool,
+}
+
+// Main QoS controller structure""", "trial")
+    patch(qos, "    abr_config: bool,",
+          "    abr_config: bool,\n    burger_trial: Option<BurgerDeliveryTrial>,", "controller_state")
+    patch(qos, "            abr_config: true,",
+          "            abr_config: true,\n            burger_trial: None,", "controller_default")
+    patch(qos, "        self.users.remove(&id);",
+          """        self.users.remove(&id);
+        if self.burger_trial.as_ref().is_some_and(|probe| probe.owner == id) {
+            self.burger_trial = None;
+        }""", "departed_owner")
+    patch(qos, """            user.quality = quality;
+            // update ratio directly""",
+          """            user.quality = quality;
+            self.burger_trial = None;
+            for viewer in self.users.values_mut() {
+                viewer.delay.burger_first_stall = None;
+            }
+            // update ratio directly""", "manual_quality")
+    patch(qos, "    pub fn burger_link_sample(&mut self, id: i32, ppm: Option<u32>, backed_up: bool) {",
+          r"""    pub fn burger_stream_sample(&mut self, id: i32, active: bool) {
+        let enabled = self.in_vbr_state() && !self.displays.is_empty();
+        if !enabled { self.burger_trial = None; }
+        let Some(viewer) = self.users.get_mut(&id) else { return; };
+        let d = &mut viewer.delay;
+        if enabled && active {
+            d.burger_live_windows = d.burger_live_windows.saturating_add(1);
+        } else {
+            d.burger_live_windows = 0;
+            d.burger_first_stall = None;
+        }
+    }
+
+    pub fn burger_delivery_feedback(&mut self, id: i32, stall_ms: u32) {
+        if stall_ms < 100 || !self.can_reduce_bitrate() { return; }
+        let now = self.now();
+        let Some(user) = self.users.get(&id) else { return; };
+        if user.delay.burger_live_windows < 2 { return; }
+        if let Some(probe) = self.burger_trial.as_mut() {
+            if now.saturating_duration_since(probe.last_report) < Duration::from_secs(45) {
+                // A failed experiment must not stair-step down on a periodic
+                // external stall. Re-arm only after a genuinely quiet interval.
+                probe.last_report = now;
+                if probe.owner == id && now.saturating_duration_since(probe.started)
+                    >= Duration::from_secs(2) {
+                    probe.ineffective = true;
+                }
+                return;
+            }
+            self.burger_trial = None;
+        }
+        // Existing congestion recovery always wins. Never compound a cut.
+        if self.users.values().any(|u| u.delay.needs_bitrate_reduction()
+            || u.delay.burger_recovery_hold > 0 || u.delay.burger_loss_streak >= 2) {
+            return;
+        }
+        let Some(viewer) = self.users.get_mut(&id) else { return; };
+        let pending = &mut viewer.delay.burger_first_stall;
+        if let Some(first) = *pending {
+            let gap = now.saturating_duration_since(first);
+            if gap < Duration::from_millis(750) { return; }
+            if gap <= Duration::from_secs(8) {
+                *pending = None;
+                let target = self.latest_quality().ratio();
+                let ceiling = (self.ratio * 0.8).max(target * 0.70).max(self.min_ratio());
+                if ceiling >= self.ratio * 0.98 { return; }
+                self.burger_trial = Some(BurgerDeliveryTrial {
+                    owner: id, started: now, last_report: now, ceiling, ineffective: false,
+                });
+                self.ratio = ceiling;
+                log::debug!("Burger delivery bitrate trial: stall_ms={stall_ms}, ratio={ceiling:.3}");
+                return;
+            }
+        }
+        *pending = Some(now);
+    }
+
+    fn burger_trial_limit(&self, max: f32) -> f32 {
+        let Some(probe) = self.burger_trial.as_ref() else { return max; };
+        let seconds = if probe.ineffective { 10 } else { 30 };
+        if self.since(probe.started) >= Duration::from_secs(seconds) {
+            max
+        } else {
+            max.min(probe.ceiling)
+        }
+    }
+
+    pub fn burger_link_sample(&mut self, id: i32, ppm: Option<u32>, backed_up: bool) {""", "feedback")
+    patch(qos, """        let max = target_ratio * MAX_BR_MULTIPLE;
+
+        let mut v = current_ratio;""", """        // Cap recovery only. Existing loss, RTT and send-backlog reductions
+        // remain free to go lower, and retain their original cooldown.
+        let max = self.burger_trial_limit(target_ratio * MAX_BR_MULTIPLE).max(min);
+
+        let mut v = current_ratio;""", "hold_only_recovery")
+    patch(qos, """    #[test]
+    fn occasional_spikes_do_not_accumulate_congestion() {""",
+          r"""    fn burger_delivery_session() -> VideoQoS {
+        let mut q = stable_qos();
+        q.abr_config = true;
+        q.new_display("d".to_owned());
+        q.set_support_changing_quality("d", true);
+        q.burger_stream_sample(1, true);
+        q.burger_stream_sample(1, true);
+        q
+    }
+
+    #[test]
+    fn burger_delivery_requires_repeated_live_feedback_from_one_viewer() {
+        let mut q = burger_delivery_session();
+        let start = q.ratio();
+        q.users.insert(2, UserData::default());
+        q.burger_stream_sample(2, true);
+        q.burger_stream_sample(2, true);
+        q.burger_delivery_feedback(1, 200);
+        q.burger_delivery_feedback(1, 200);
+        q.advance_ms(2500);
+        q.burger_delivery_feedback(2, 220);
+        q.burger_delivery_feedback(1, 0);
+        q.burger_delivery_feedback(1, 99);
+        assert_eq!(q.ratio(), start);
+        q.burger_stream_sample(1, false);
+        q.burger_delivery_feedback(1, 220);
+        q.burger_stream_sample(1, true);
+        q.burger_stream_sample(1, true);
+        q.burger_delivery_feedback(1, 220);
+        q.advance_ms(8100);
+        q.burger_delivery_feedback(1, 220);
+        assert_eq!(q.ratio(), start);
+        q.advance_ms(3100);
+        q.burger_delivery_feedback(1, 220);
+        assert_eq!(q.ratio(), start * 0.8);
+        assert_eq!(q.fps(), FPS);
+    }
+
+    #[test]
+    fn burger_delivery_failed_trial_recovers_without_repeated_cuts() {
+        let mut q = burger_delivery_session();
+        let start = q.ratio();
+        q.burger_delivery_feedback(1, 230);
+        q.advance_ms(5000);
+        q.burger_delivery_feedback(1, 240);
+        assert_eq!(q.ratio(), start * 0.8);
+        for i in 1..=18 {
+            q.advance_ms(5000);
+            q.burger_delivery_feedback(1, 230);
+            q.update_display_data("d", 120);
+            if i == 1 { assert_eq!(q.ratio(), start * 0.8); }
+            if i >= 3 { assert_eq!(q.ratio(), start); }
+            assert_eq!(q.fps(), FPS);
+        }
+    }
+
+    #[test]
+    fn burger_delivery_respects_abr_limits_and_real_congestion() {
+        let mut q = burger_delivery_session();
+        let start = q.ratio();
+        q.abr_config = false;
+        for _ in 0..3 {
+            q.burger_delivery_feedback(1, 250);
+            q.advance_ms(2000);
+        }
+        assert_eq!(q.ratio(), start);
+        q.abr_config = true;
+        q.ratio = start * 0.8;
+        q.burger_delivery_feedback(1, 230);
+        q.advance_ms(2000);
+        q.burger_delivery_feedback(1, 220);
+        assert_eq!(q.ratio(), start * 0.7);
+        q.advance_ms(12000);
+        q.update_display_data("d", 60);
+        assert_eq!(q.ratio(), start * 0.7);
+        q.burger_link_sample(1, Some(30000), false);
+        q.burger_link_sample(1, Some(30000), false);
+        q.advance_ms(2000);
+        q.update_display_data("d", 60);
+        assert!(q.ratio() < start * 0.7);
+        q.user_image_quality(1, ImageQuality::Best.value());
+        assert_eq!(q.ratio(), BR_BEST);
+        assert!(q.burger_trial.is_none());
+    }
+
+    #[test]
+    fn occasional_spikes_do_not_accumulate_congestion() {""", "regression_tests")
+
+
 # BEGIN GPUI DESKTOP
 # Keep the native shell in its own Cargo workspace. The main engine, bridge
 # generator, Android and portable packer must continue to use Rust 1.75.
@@ -9989,7 +10969,6 @@ import 'common/widgets/peer_card.dart' as gpui_cards;
 import 'common/widgets/setting_widgets.dart' as gpui_defaults;
 import 'desktop/pages/desktop_setting_page.dart' as gpui_settings;
 import 'desktop/widgets/tabbar_widget.dart' as gpui_tab;
-import 'desktop/widgets/update_progress.dart' as gpui_update;
 import 'models/peer_model.dart' as gpui_peer;
 import 'models/peer_tab_model.dart' as gpui_tabs;
 import 'models/server_model.dart' as gpui_server;
