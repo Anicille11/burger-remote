@@ -13,6 +13,14 @@ on:
           - windows
           - android
           - ios
+      ios_runner:
+        description: "Mac image for iOS builds only"
+        required: false
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-15
 
 env:
   SCITER_RUST_VERSION: "1.75"
@@ -605,7 +613,7 @@ jobs:
     if: ${{ inputs.targets == 'ios' }}
     name: Build iPhone and iPad controller (unsigned arm64)
     needs: [generate-bridge]
-    runs-on: macos-26
+    runs-on: ${{ inputs.ios_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -683,7 +691,7 @@ jobs:
         id: native
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          key: burger-ios-arm64-26-v1-${{ env.VCPKG_COMMIT_ID }}-${{ hashFiles('vcpkg.json','res/vcpkg/**','res/vcpkg-triplets/**') }}
+          key: burger-ios-arm64-${{ inputs.ios_runner }}-v1-${{ env.VCPKG_COMMIT_ID }}-${{ hashFiles('vcpkg.json','res/vcpkg/**','res/vcpkg-triplets/**') }}
           path: ${{ env.VCPKG_ROOT }}/installed
 
       - name: Build iOS libraries
