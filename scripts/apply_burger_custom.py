@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.21").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "89").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.22").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "90").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3461,11 +3461,236 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_busy_gpu()
     apply_burger_capture_recovery()
     apply_burger_monitor_startup()
+    apply_burger_windows_direct_route()
     apply_burger_portable_update(update_base_url)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_burger_windows_direct_route() -> None:
+    """Pin only native Burger IPv4 transport sockets when Clash owns the route."""
+    common = pathlib.Path("libs/hbb_common")
+    client = common / "src/socket_client.rs"
+    replace_exact(common / "Cargo.toml", "[build-dependencies]", """[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation", "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
+] }
+
+[build-dependencies]""", "burger_interface_api")
+    replace_exact(pathlib.Path("Cargo.lock"), ' "webrtc",\n "whoami",\n "x11 2.21.0",',
+                  ' "webrtc",\n "whoami",\n "windows-sys 0.61.2",\n "x11 2.21.0",',
+                  "burger_interface_lock")
+    anchor = "pub trait IsResolvedSocketAddr {"
+    replace_exact(client, anchor, r"""#[cfg(windows)]
+pub(crate) mod burger_route {
+    use std::{net::{Ipv4Addr, SocketAddr}, os::windows::io::AsRawSocket};
+    use windows_sys::Win32::{
+        NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
+        Networking::WinSock::{AF_INET, IPPROTO_IP, IP_UNICAST_IF, setsockopt, getsockopt, WSAGetLastError},
+    };
+
+    fn public(ip: Ipv4Addr) -> bool {
+        let [a,b,c,_] = ip.octets();
+        !ip.is_private() && !ip.is_loopback() && !ip.is_link_local()
+            && !ip.is_documentation() && a != 0 && a < 224
+            && !(a == 100 && (64..128).contains(&b))
+            && !(a == 198 && (b == 18 || b == 19)) // Clash fake IP pool
+            && !(a == 192 && b == 0 && c == 0)
+    }
+
+    fn clash(alias: &str) -> bool {
+        matches!(alias.trim().to_ascii_lowercase().as_str(),
+                 "flclash" | "clash" | "mihomo" | "meta" | "clash meta" | "clash verge")
+    }
+
+    fn interface(index: u32) -> Option<MIB_IF_ROW2> {
+        let mut row = MIB_IF_ROW2::default();
+        row.InterfaceIndex = index;
+        // The caller owns the row. Windows fills it by index.
+        (unsafe { GetIfEntry2(&mut row) } == 0 && row.OperStatus == IfOperStatusUp)
+            .then_some(row)
+    }
+
+    fn physical_default() -> Option<u32> {
+        struct Routes(*mut MIB_IPFORWARD_TABLE2);
+        impl Drop for Routes {
+            fn drop(&mut self) { unsafe { FreeMibTable(self.0.cast()) } }
+        }
+        let mut ptr = std::ptr::null_mut();
+        if unsafe { GetIpForwardTable2(AF_INET, &mut ptr) } != 0 || ptr.is_null() {
+            return None;
+        }
+        let table = Routes(ptr);
+        // The OS owns NumEntries inline rows until FreeMibTable.
+        let rows = unsafe {
+            std::slice::from_raw_parts(std::ptr::addr_of!((*table.0).Table).cast::<MIB_IPFORWARD_ROW2>(),
+                                       (*table.0).NumEntries as usize)
+        };
+        rows.iter().filter_map(|r| {
+            if r.DestinationPrefix.PrefixLength != 0 || r.ValidLifetime == 0
+                || unsafe { r.NextHop.Ipv4.sin_addr.S_un.S_addr } == 0 { return None; }
+            let nic = interface(r.InterfaceIndex)?;
+            // HardwareInterface is bit zero. Exclude other tunnels, virtual switches and loopback.
+            if nic.InterfaceAndOperStatusFlags._bitfield & 1 == 0
+                || !matches!(nic.Type, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211) { return None; }
+            let mut ip = MIB_IPINTERFACE_ROW::default();
+            ip.Family = AF_INET;
+            ip.InterfaceIndex = r.InterfaceIndex;
+            if unsafe { GetIpInterfaceEntry(&mut ip) } != 0 || !ip.Connected { return None; }
+            Some((u64::from(r.Metric) + u64::from(ip.Metric), r.InterfaceIndex))
+        }).min().map(|(_,idx)| idx)
+    }
+
+    pub(super) fn server(addr: SocketAddr) -> bool {
+        (21115..=21118).contains(&addr.port()) && crate::config::RENDEZVOUS_SERVERS.iter()
+            .any(|s| s.parse::<std::net::IpAddr>().ok() == Some(addr.ip()))
+    }
+
+    pub(crate) fn select(addr: SocketAddr, punch: bool) -> Option<u32> {
+        let SocketAddr::V4(v4) = addr else { return None };
+        if !public(*v4.ip()) || (!punch && !server(addr)) || crate::config::Config::is_proxy() {
+            return None;
+        }
+        let mut best = 0;
+        if unsafe { GetBestInterface(u32::from_ne_bytes(v4.ip().octets()), &mut best) } != 0 {
+            return None;
+        }
+        let nic = interface(best)?;
+        let len = nic.Alias.iter().position(|&v| v == 0).unwrap_or(nic.Alias.len());
+        if nic.InterfaceAndOperStatusFlags._bitfield & 1 != 0
+            || !clash(&String::from_utf16_lossy(&nic.Alias[..len])) { return None; }
+        physical_default().filter(|&idx| idx != best)
+    }
+
+    pub(crate) fn pin(sock: &impl AsRawSocket, index: u32) -> std::io::Result<()> {
+        // IP_UNICAST_IF takes an IPv4 interface index in network byte order.
+        let bytes = index.to_be_bytes();
+        if unsafe { setsockopt(sock.as_raw_socket() as _, IPPROTO_IP, IP_UNICAST_IF,
+                                bytes.as_ptr(), 4) } != 0 {
+            return Err(std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+        Ok(())
+    }
+
+    pub(super) fn udp(sock: &tokio::net::UdpSocket, addr: SocketAddr) {
+        if let Some(index) = select(addr, false) {
+            match pin(sock, index) {
+                Ok(()) => log::info!("Burger route: UDP port={} Clash -> ifIndex={}", addr.port(), index),
+                Err(e) => log::warn!("Burger route: UDP using system route: {}", e),
+            }
+        }
+    }
+
+    pub(super) fn pinned(sock: &tokio::net::UdpSocket) -> bool {
+        let mut bytes = [0u8; 4];
+        let mut size = 4;
+        unsafe { getsockopt(sock.as_raw_socket() as _, IPPROTO_IP, IP_UNICAST_IF,
+                            bytes.as_mut_ptr(), &mut size) == 0 && bytes != [0; 4] }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn burger_route_scope() {
+            for a in ["127.0.0.1", "192.168.1.1", "10.0.0.1", "169.254.1.2", "100.64.1.1",
+                      "198.18.0.1", "198.19.255.254", "224.0.0.1", "255.255.255.255"] {
+                assert!(!public(a.parse().unwrap()));
+            }
+            assert!(public("1.1.1.1".parse().unwrap()));
+            assert!(clash("FlClash") && clash("Meta") && clash("Mihomo"));
+            assert!(!clash("Corporate VPN") && !clash("Ethernet"));
+            assert!(!server("1.1.1.1:21120".parse().unwrap()));
+            assert!(!server("127.0.0.1:21117".parse().unwrap()));
+        }
+    }
+}
+
+""" + anchor, "burger_route_windows")
+    replace_exact(common / "src/tcp.rs", """                let socket = new_socket(local, true)?;
+                Ok(super::timeout(ms_timeout, socket.connect(remote_addr)).await??)""",
+                  r"""                #[cfg(windows)]
+                let ms_timeout = {
+                    use crate::socket_client::burger_route;
+                    let started = std::time::Instant::now();
+                    if let Some(index) = burger_route::select(remote_addr, local_addr.is_some()) {
+                        let direct = async {
+                            let socket = new_socket(local, true)?;
+                            burger_route::pin(&socket, index)?;
+                            socket.connect(remote_addr).await
+                        };
+                        match super::timeout(ms_timeout.min(1500), direct).await {
+                            Ok(Ok(stream)) => {
+                                log::info!("Burger route: TCP port={} Clash -> ifIndex={} connected",
+                                           remote_addr.port(), index);
+                                return Ok(stream);
+                            }
+                            _ => log::warn!("Burger route: TCP port={} ifIndex={} failed, using system route",
+                                            remote_addr.port(), index),
+                        }
+                    }
+                    ms_timeout.saturating_sub(started.elapsed().as_millis() as u64)
+                };
+                let socket = new_socket(local, true)?;
+                Ok(super::timeout(ms_timeout, socket.connect(remote_addr)).await??)""",
+                  "burger_route_tcp")
+    anchor = "async fn test_target(target: &str) -> ResultType<SocketAddr> {"
+    replace_exact(client, anchor, anchor + """
+    #[cfg(windows)]
+    if let Ok(addr) = target.parse::<SocketAddr>() {
+        // A literal Burger IPv4 endpoint has no DNS alternatives to probe through TUN.
+        if addr.is_ipv4() && burger_route::server(addr) && !Config::is_proxy() {
+            return Ok(addr);
+        }
+    }""", "burger_route_literal")
+    for name, start in (("host", "test_target(target).await?"),
+                        ("viewer", "super::timeout(1000, resolve_target(target)).await??")):
+        anchor = f"""    let peer_addr = {start};
+    let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
+    let socket = UdpSocket::bind(local_addr).await?;"""
+        replace_exact(client, anchor, anchor + """
+    #[cfg(windows)]
+    burger_route::udp(&socket, peer_addr);""", "burger_route_punch_" + name)
+    replace_exact(client, """    Ok((
+        new_udp(Config::get_any_listen_addr(ipv4), ms_timeout).await?,
+        target.to_owned(),
+    ))""", """    let socket = new_udp(Config::get_any_listen_addr(ipv4), ms_timeout).await?;
+    #[cfg(windows)]
+    if let (FramedSocket::Direct(f), TargetAddr::Ip(addr)) = (&socket, &target) {
+        burger_route::udp(f.get_ref(), *addr);
+    }
+    Ok((socket, target.to_owned()))""", "burger_route_register")
+    replace_exact(client, """    Ok(Some((
+        FramedSocket::new(Config::get_any_listen_addr(v4)).await?,
+        addr.into_target_addr()?.to_owned(),
+    )))""", """    let socket = FramedSocket::new(Config::get_any_listen_addr(v4)).await?;
+    #[cfg(windows)]
+    if let FramedSocket::Direct(f) = &socket {
+        burger_route::udp(f.get_ref(), addr);
+    }
+    Ok(Some((socket, addr.into_target_addr()?.to_owned())))
+}
+
+#[cfg(windows)]
+pub async fn burger_retry_registration(socket: &mut FramedSocket) -> ResultType<()> {
+    if let FramedSocket::Direct(f) = socket {
+        if burger_route::pinned(f.get_ref()) {
+            *socket = FramedSocket::new(Config::get_any_listen_addr(true)).await?;
+            log::warn!("Burger route: no UDP registration response, retrying via system route");
+        }
+    }
+    Ok(())""", "burger_route_udp_retry")
+    anchor = """                            fails += 1;
+                            if fails >= MAX_FAILS2 {"""
+    replace_exact(pathlib.Path("src/rendezvous_mediator.rs"), anchor, """                            fails += 1;
+                            #[cfg(windows)]
+                            if fails == MAX_FAILS1 {
+                                socket_client::burger_retry_registration(&mut socket).await?;
+                            }
+                            if fails >= MAX_FAILS2 {""", "burger_route_registration_timeout")
 
 
 def apply_full_burger_rebranding(version: str, update_base_url: str) -> None:
