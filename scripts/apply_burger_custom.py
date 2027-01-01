@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.23").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "91").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.24").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "92").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -11141,6 +11141,180 @@ def _burger_windows_gpui_vendor() -> None:
                 show_error("Failed to launch", err.to_string())
             })""", "gpui_fail_fast_when_hosted")
 
+    _burger_gpui_startup(win)
+
+
+def _burger_gpui_startup(win: pathlib.Path) -> None:
+    # The vendor tree was verified against the pinned crate hash above.
+    def section(path: pathlib.Path, start: str, end: str, body: str, label: str) -> None:
+        text = path.read_text(encoding="utf-8")
+        i = text.index(start)
+        replace_exact(path, text[i:text.index(end, i)], body, label)
+
+    # Win32 can synchronously re-enter the window procedure during a DXGI
+    # resize/present. Never borrow the same RefCell again to answer a query.
+    events = win / "events.rs"
+    replace_exact(events, "        let handled = match msg {", """        if matches!(msg, WM_NCHITTEST | WM_GETMINMAXINFO | WM_NCCALCSIZE |
+            WM_SETCURSOR | WM_PAINT | WM_SHOWWINDOW | WM_MOUSEMOVE | WM_NCMOUSEMOVE |
+            WM_GPUI_FORCE_UPDATE_WINDOW) && self.state.try_borrow_mut().is_err() {
+            // Normal paints are scheduled by the next vsync.
+            return unsafe { DefWindowProcW(handle, msg, wparam, lparam) };
+        }
+        let handled = match msg {""", "gpui_reentrant_window_queries")
+
+    # Use one checked path for enumeration, primary selection and hotplug.
+    display = win / "display.rs"
+    section(display, "        let info = get_monitor_info(screen)", "    pub fn primary_monitor()",
+            """        Self::new_with_handle_and_id(screen, display_id)
+    }
+
+    pub fn new_with_handle(monitor: HMONITOR) -> Option<Self> {
+        let id = available_monitors().iter().position(|h| h.0 == monitor.0)?;
+        Self::new_with_handle_and_id(monitor, DisplayId(id as _))
+    }
+
+    fn new_with_handle_and_id(handle: HMONITOR, display_id: DisplayId) -> Option<Self> {
+        let info = get_monitor_info(handle).log_err()?;
+        let rect = info.monitorInfo.rcMonitor;
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return None;
+        }
+        let scale_factor = get_scale_factor_for_monitor(handle).unwrap_or(1.0);
+        let physical = size(DevicePixels(rect.right - rect.left), DevicePixels(rect.bottom - rect.top));
+        Some(Self {
+            handle,
+            display_id,
+            scale_factor,
+            bounds: Bounds {
+                origin: logical_point(rect.left as f32, rect.top as f32, scale_factor),
+                size: physical.to_pixels(scale_factor),
+            },
+            physical_bounds: Bounds {
+                origin: point(rect.left.into(), rect.top.into()),
+                size: physical,
+            },
+            uuid: generate_uuid(&info.szDevice),
+        })
+    }
+
+""", "gpui_checked_monitor_snapshot")
+    replace_exact(display, "    assert_eq!(dpi_x, dpi_y);",
+                  "    if dpi_x == 0 { dpi_x = dpi_y.max(USER_DEFAULT_SCREEN_DPI); }",
+                  "gpui_monitor_dpi_fallback")
+    replace_exact(display, "Some(WindowsDisplay::new_with_handle(monitor))",
+                  "WindowsDisplay::new_with_handle(monitor).or_else(|| Self::new(DisplayId(0)))",
+                  "gpui_primary_monitor_refresh")
+    replace_exact(display, """            let display = WindowsDisplay::new_with_handle(monitor);
+            display.uuid == self.uuid""",
+                  """            Self::new_with_handle(monitor).is_some_and(|display| display.uuid == self.uuid)""",
+                  "gpui_check_monitor_bounds")
+    section(display, "            .map(|(id, handle)| {", "            .collect()",
+            """            .filter_map(|(id, handle)| {
+                let screen = Self::new_with_handle_and_id(handle, DisplayId(id as _))?;
+                Some(Rc::new(screen) as Rc<dyn PlatformDisplay>)
+            })
+""", "gpui_skip_detached_monitors")
+    replace_exact(events, "lock.display = WindowsDisplay::new_with_handle(monitor);",
+                  "lock.display = WindowsDisplay::new_with_handle(monitor).unwrap_or(lock.display);",
+                  "gpui_keep_last_display")
+    replace_exact(events, "let new_display = WindowsDisplay::new_with_handle(new_monitor);",
+                  "let new_display = WindowsDisplay::new_with_handle(new_monitor)?;",
+                  "gpui_during_display_change")
+    section(win / "window.rs", "        let display = if let Some(display_id) = params.display_id",
+            "        let appearance = system_appearance()", """        let display = params.display_id
+            .and_then(WindowsDisplay::new)
+            .or_else(WindowsDisplay::primary_monitor)
+            .context("No active display")?;
+""", "gpui_window_monitor")
+    for name in ("window.rs", "platform.rs"):
+        replace_exact(win / name, "context.inner.take().unwrap()?",
+                      'context.inner.take().context("Window creation was interrupted")??',
+                      "gpui_check_creation_" + name)
+
+    # DirectWrite may return an unavailable system font, a substituted family,
+    # or a localised name with neither the user locale nor en-US.
+    dw = win / "direct_write.rs"
+    replace_exact(dw, 'anyhow::ensure!(exists.as_bool(), "No localised string for {locale}");',
+                  """if !exists.as_bool() {
+            anyhow::ensure!(unsafe { string.GetCount() } > 0, "Empty font name list");
+            locale_name_index = 0;
+        }""", "gpui_first_localised_font_name")
+    replace_exact(dw, "let font_id = lock.select_font(font);",
+                  'let font_id = lock.select_font(font).context("No matching font")?;',
+                  "gpui_fallible_font_lookup")
+    section(dw, "    fn select_font(&mut self, target_font:", "    unsafe fn find_font_id(",
+            """    fn select_font(&mut self, target_font: &Font) -> Option<FontId> {
+        let system = self.system_ui_font_name.clone();
+        let requested = font_name_with_fallbacks(target_font.family.as_ref(), system.as_ref());
+        let choices = [requested, system.as_ref(), "Segoe UI", "Microsoft YaHei UI",
+                       "Microsoft YaHei", "Arial", "Tahoma"];
+        for (index, family) in choices.iter().copied().enumerate() {
+            if family.is_empty() || choices[..index].contains(&family) {
+                continue;
+            }
+            if let Some(id) = unsafe {
+                self.find_font_id(family, target_font.weight, target_font.style,
+                    &target_font.features, target_font.fallbacks.as_ref())
+            } {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+""", "gpui_windows_font_candidates")
+    replace_exact(dw, "let font_face = &font_face.cast::<IDWriteFontFace3>().unwrap();",
+                  "let font_face = &font_face.cast::<IDWriteFontFace3>()?;",
+                  "gpui_fallible_glyph_face")
+    replace_exact(dw, "            context.text_system.select_font(&font_struct)",
+                  """            // Use the actual face selected by DirectWrite. Rematching its
+            // family can pick a different face with incompatible glyph indices.
+            let system = &mut *context.text_system;
+            let Ok(features) = (unsafe { system.generate_font_features(&font_struct.features) }) else {
+                return Ok(());
+            };
+            let id = FontId(system.fonts.len());
+            system.fonts.push(FontInfo {
+                font_family: font_struct.family.to_string(),
+                font_face: font_face.clone(),
+                features,
+                fallbacks: None,
+                is_system_font: true,
+            });
+            system.font_id_by_identifier.insert(font_identifier, id);
+            id""", "gpui_directwrite_resolved_face")
+
+    # A failed ResizeBuffers previously left a dropped back buffer and an
+    # absent view. Keep the resources explicitly empty until a retry succeeds.
+    dx = win / "directx_renderer.rs"
+    source = dx.read_text(encoding="utf-8")
+    if source.count("ManuallyDrop<ID3D11Texture2D>") != 3:
+        raise RuntimeError("unexpected GPUI render target ownership")
+    replace_exact(dx, source, source.replace("ManuallyDrop<ID3D11Texture2D>", "Option<ID3D11Texture2D>"),
+                  "gpui_optional_back_buffer")
+    section(dx, "impl Drop for DirectXResources {", "#[inline]\nfn get_comp_device", "",
+            "gpui_drop_back_buffer_once")
+    replace_exact(dx, """        ManuallyDrop::new(render_target),
+        [Some(render_target_view.unwrap())],""", """        Some(render_target),
+        [Some(render_target_view.context("Missing back buffer view")?)],""", "gpui_checked_buffer_view")
+    replace_exact(dx, """        unsafe { ManuallyDrop::drop(&mut self.resources.render_target) };
+        drop(self.resources.render_target_view[0].take().unwrap());""",
+                  """        self.resources.render_target_view[0] = None;
+        self.resources.render_target = None;""", "gpui_clear_back_buffer")
+    replace_exact(dx, "if self.resources.width == width && self.resources.height == height {",
+                  """if self.resources.width == width && self.resources.height == height
+            && self.resources.render_target_view[0].is_some() {""", "gpui_allow_resize_retry")
+    replace_exact(dx, "        self.pre_draw()?;", """        if self.resources.render_target_view[0].is_none() {
+            let pending = size(DevicePixels(self.resources.width as i32),
+                               DevicePixels(self.resources.height as i32));
+            self.resize(pending)?;
+        }
+        self.pre_draw()?;""", "gpui_recover_back_buffer")
+    replace_exact(dx, "self.resources.render_target_view[0].as_ref().unwrap(),",
+                  'self.resources.render_target_view[0].as_ref().context("Back buffer not ready")?,',
+                  "gpui_pre_draw_checked")
+
+
 def apply_gpui_desktop(version: str) -> None:
     import base64
 
@@ -11774,7 +11948,14 @@ fn palette(dark: bool) -> Palette {
     }
 }
 
-const FONT_UI: &str = "Microsoft YaHei UI";
+fn safe_start() -> bool {
+    static SAFE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SAFE.get_or_init(|| std::env::var("BURGER_GPUI_WARP").as_deref() == Ok("1"))
+}
+
+fn ui_font() -> &'static str {
+    if safe_start() { ".SystemUIFont" } else { "Microsoft YaHei UI" }
+}
 const FONT_MONO: &str = "Consolas";
 
 // ---------------------------------------------------------------------------
@@ -12082,7 +12263,10 @@ impl Desktop {
 
         cx.on_next_frame(window, move |this, window, cx| {
             this.apply_theme(initial_dark, window, cx);
-            this.target.update(cx, |input, cx| input.focus(window, cx));
+            // On a software retry let the user activate the IME with a click.
+            if !safe_start() {
+                this.target.update(cx, |input, cx| input.focus(window, cx));
+            }
             send(json!({"op":"ready"}));
         });
 
@@ -12168,7 +12352,7 @@ impl Desktop {
             cx,
         );
         let theme = Theme::global_mut(cx);
-        theme.font_family = FONT_UI.into();
+        theme.font_family = ui_font().into();
         theme.background = rgb(pal.canvas).into();
         theme.foreground = rgb(pal.ink).into();
         theme.muted_foreground = rgb(pal.muted).into();
@@ -15414,7 +15598,7 @@ impl Render for Desktop {
             .bg(rgb(pal.canvas))
             .text_color(rgb(pal.ink))
             .text_size(px(13.5))
-            .font_family(FONT_UI)
+            .font_family(ui_font())
             .line_height(px(19.))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
                 let key = &ev.keystroke;
@@ -15673,6 +15857,20 @@ fn main() {
     if std::env::args().nth(1).as_deref() != Some("--hosted") {
         return;
     }
+    // Emit a source location only. No panic payloads, full paths or IPC data.
+    // A second panic on the FFI boundary must not overwrite the first one.
+    std::panic::set_hook(Box::new(|info| {
+        static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(loc) = info.location() {
+            let name = loc.file().rsplit(['/', '\\']).next().unwrap_or("");
+            if name.ends_with(".rs") && name.len() <= 64
+                && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+                && !SENT.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                let _ = writeln!(io::stderr(), "BR_SITE {}:{}", name, loc.line());
+            }
+        }
+    }));
     Application::new().with_assets(BurgerAssets).run(|cx| {
         gpui_component::init(cx);
         let bounds = Bounds::centered(None, size(px(1020.), px(680.)), cx);
@@ -16127,19 +16325,22 @@ class _BurgerDesktop {
       final process = child;
       _process = process;
       _failure.value = software ? '软件渲染启动失败' : '图形界面启动失败';
-      // Record only a numeric status. Never persist stderr, IPC or credentials.
-      unawaited(process.exitCode.then((code) {
-        if (_process == process && !_closed && code != 0) {
-          _failure.value = '界面进程退出 0x${code.toUnsigned(32).toRadixString(16).padLeft(8, '0').toUpperCase()}';
-        }
-      }));
+      // The only diagnostic accepted from the child is a Rust source site.
+      // Never persist stderr, IPC or credentials.
+      final sitePattern = RegExp(r'^BR_SITE ([a-zA-Z0-9_.-]{1,61}\.rs:[0-9]{1,9})$');
+      String? site;
+      final diagnostics = process.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .forEach((line) {
+        site ??= sitePattern.firstMatch(line)?.group(1);
+      }).catchError((_) {});
       _closed = false;
       _auxiliary = false;
       _lastFrame = '';
       _lastPassword = '';
       _securityUnlocked = !bind.mainIsInstalled();
       process.stdin.done.catchError((_) {});
-      process.stderr.drain<void>().catchError((_) {});
       process.stdout
           .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
@@ -16187,7 +16388,12 @@ class _BurgerDesktop {
         if (!_closed) {
           final code = await process.exitCode.timeout(const Duration(milliseconds: 400), onTimeout: () => 0);
           if (_process != process) return;
-          if (code == 0) _failure.value = '界面进程已断开';
+          await diagnostics.timeout(const Duration(milliseconds: 200), onTimeout: () {});
+          if (_process != process) return;
+          final status = code == 0
+              ? '界面进程已断开'
+              : '界面进程退出 0x${code.toUnsigned(32).toRadixString(16).padLeft(8, '0').toUpperCase()}';
+          _failure.value = site == null ? status : '$status · $site';
           if (!software) _preferSoftware = true;
         }
         _process = null;
