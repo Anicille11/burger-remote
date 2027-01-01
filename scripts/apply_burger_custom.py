@@ -3562,8 +3562,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.15").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "83").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.16").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "84").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -5012,6 +5012,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_stream_recovery()
     apply_burger_delivery_feedback()
     apply_burger_capture_continuity()
+    apply_burger_high_fps_nvenc()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
 
@@ -11183,6 +11184,195 @@ mod burger_dxgi_recovery_tests {
 }
 
 """ + anchor, "recovery_tests")
+
+
+def apply_burger_high_fps_nvenc() -> None:
+    """Compile a private, pinned hwcodec copy for Windows. Never edit Cargo's git cache."""
+    if sys.platform != "win32":
+        return
+    import hashlib
+    import io
+    import subprocess
+    import tempfile
+    import zipfile
+
+    def patch(file, old, new, label):
+        replace_exact(pathlib.Path(file), old, new, "nvenc16_" + label)
+
+    rev = "ec38ebaf2454269d4c5668a57e3813c6e5541be7"
+    subrev = "8903740a1f47884906a6e347ad3d8d56304d9771"
+    root = pathlib.Path("libs/burger-hwcodec")
+    cargo = pathlib.Path(os.environ.get("CARGO_HOME", pathlib.Path.home() / ".cargo"))
+    sources = list((cargo / "git/checkouts").glob("hwcodec-*/" + rev[:7]))
+    archives = os.environ.get("BURGER_HWCODEC_ARCHIVES")
+
+    def export(name, sha, paths, digest, dest):
+        if archives:
+            raw = (pathlib.Path(archives) / (name + ".zip")).read_bytes()
+        else:
+            def archive(repo):
+                return subprocess.check_output([
+                    "git", "-C", str(repo), "-c", "core.autocrlf=false",
+                    "archive", "--format=zip", sha, *paths,
+                ])
+            raw = None
+            for folder in sources:
+                checkout = folder if name == "hwcodec" else folder / "externals"
+                if not (checkout / ".git").exists():
+                    continue
+                try:
+                    raw = archive(checkout)
+                    break
+                except subprocess.CalledProcessError:
+                    pass
+            if raw is None:
+                # Cold GitHub Actions runner. Fetch only the exact pinned revision.
+                with tempfile.TemporaryDirectory(dir=".") as tmp:
+                    subprocess.run(["git", "init", "-q", tmp], check=True)
+                    subprocess.run(["git", "-C", tmp, "fetch", "--quiet", "--no-tags", "--depth=1",
+                                    f"https://github.com/rustdesk-org/{name}.git", sha], check=True)
+                    raw = archive(tmp)
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            names = sorted(n for n in z.namelist() if not n.endswith("/"))
+            h = hashlib.sha256()
+            for n in names:
+                h.update(n.encode() + b"\0" + hashlib.sha256(z.read(n)).digest())
+            if h.hexdigest() != digest:
+                raise RuntimeError("Unexpected pinned hwcodec inputs: " + name)
+            for n in names:
+                f = dest / n
+                data = z.read(n)
+                if not f.exists() or f.read_bytes() != data:
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_bytes(data)
+
+    export("hwcodec", rev, ["Cargo.toml", "build.rs", "src", "cpp", "dev"],
+           "f56943abfa214e72ea1b848254137b02efafd7c2076dffaff75d01c0d6051b81", root)
+    export("externals", subrev, ["AMF_v1.4.35/amf/public/common", "AMF_v1.4.35/amf/public/include",
+           "MediaSDK_22.5.4/api/include", "nv-codec-headers_n12.1.14.0/include"],
+           "db202025b7d164eee3eb0b9dae2b1a89bfd08f65d7536547dd1a0f33dee1baf3", root / "externals")
+    patch("Cargo.toml", 'exclude = ["vdi/host"]',
+          'exclude = ["vdi/host", "libs/burger-hwcodec"]', "workspace")
+    patch("libs/scrap/Cargo.toml", 'git = "https://github.com/rustdesk-org/hwcodec"',
+          'path = "../burger-hwcodec"', "path")
+    patch("Cargo.lock", f'source = "git+https://github.com/rustdesk-org/hwcodec#{rev}"\n', "", "lock")
+    cpp = root / "cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp"
+    patch(cpp, "  bool init() {", """  bool burger_fast_requested_ = false;
+
+  bool init(bool allow_fast = true) {""", "init")
+    anchor = "    if ((ret = avcodec_open2(c_, codec, NULL)) < 0) {"
+    patch(cpp, anchor, r"""    // Apply at session creation, never mutate a live NVENC reference chain.
+    if (allow_fast && encoder_->driver_ == EncoderDriver::NVENC &&
+        framerate_ >= 120 && framerate_ <= 144) {
+      burger_fast_requested_ = true;
+      if (av_opt_set(c_->priv_data, "preset", "p1", 0) < 0 ||
+          av_opt_set(c_->priv_data, "tune", "ull", 0) < 0 ||
+          av_opt_set_int(c_->priv_data, "zerolatency", 1, 0) < 0 ||
+          av_opt_set_int(c_->priv_data, "rc-lookahead", 0, 0) < 0 ||
+          av_opt_set(c_->priv_data, "multipass", "disabled", 0) < 0) {
+        return false;
+      }
+    }
+""" + anchor, "options")
+    anchor = """      if (encoder->init()) {
+        return encoder.release();
+      }"""
+    patch(cpp, anchor, """      if (encoder->init()) {
+        if (encoder->burger_fast_requested_)
+          LOG_INFO(std::string("Burger NVENC P1 low latency active"));
+        return encoder.release();
+      }
+      if (encoder->burger_fast_requested_) {
+        LOG_ERROR(std::string("Burger NVENC P1 unavailable, retry default"));
+        encoder.reset();
+        encoder.reset(new FFmpegVRamEncoder(handle, luid, dataFormat, width,
+                                            height, kbs, framerate, gop));
+        if (encoder->init(false))
+          return encoder.release();
+      }""", "driver_fallback")
+
+    # A manual rate selection can arrive after the session has started. A
+    # stable change of preset takes effect on a real frame, never a repeat.
+    vram = "libs/scrap/src/common/vram.rs"
+    anchor = "pub struct VRamEncoder {\n"
+    patch(vram, anchor, r"""#[derive(Default)]
+struct BurgerPreset {
+    fast: bool,
+    pending: Option<std::time::Instant>,
+}
+
+impl BurgerPreset {
+    fn update(&mut self, fps: i32, now: std::time::Instant) {
+        if (fps >= 120) == self.fast {
+            self.pending = None;
+        } else if self.pending.is_none() {
+            self.pending = Some(now);
+        }
+    }
+
+    fn due(&mut self, fps: i32, now: std::time::Instant) -> bool {
+        if let Some(start) = self.pending {
+            if now.saturating_duration_since(start) >= std::time::Duration::from_millis(750) {
+                self.pending = None;
+                self.fast = fps >= 120;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod burger_preset_tests {
+    use super::*;
+    #[test]
+    fn high_rate_transition_only_once_on_stable_change() {
+        let mut p = BurgerPreset::default();
+        let a = std::time::Instant::now();
+        let b = a + std::time::Duration::from_millis(800);
+        p.update(90, a);
+        assert!(!p.due(90, b));
+        p.update(120, a);
+        assert!(!p.due(120, a));
+        p.update(144, a);
+        assert!(p.due(144, b));
+        p.update(120, b);
+        assert!(!p.due(120, b));
+        p.update(60, b);
+        p.update(144, b);
+        assert!(!p.due(144, b + std::time::Duration::from_secs(1)));
+        p.update(60, b);
+        assert!(p.due(60, b + std::time::Duration::from_secs(1)));
+        assert!(!p.due(60, b + std::time::Duration::from_secs(2)));
+    }
+}
+
+""" + anchor + "    burger_preset: BurgerPreset,\n", "change")
+    anchor = "                    Ok(encoder) => Ok(VRamEncoder {\n"
+    patch(vram, anchor, anchor + """                        burger_preset: BurgerPreset {
+                            fast: config.stream_fps >= 120,
+                            pending: None,
+                        },
+""", "remember")
+    anchor = "            self.ctx.d.framerate = fps;"
+    patch(vram, anchor, anchor + """
+            if self.ctx.f.vendor == Driver::NV {
+                self.burger_preset.update(fps, std::time::Instant::now());
+            }""", "manual")
+    anchor = "        match self.encoder.encode(texture, ms) {"
+    patch(vram, anchor, r"""        if self.burger_preset.pending.is_some() &&
+            self.burger_preset.due(self.ctx.d.framerate, std::time::Instant::now()) {
+            let mut next = self.ctx.clone();
+            next.d.kbitrate = self.bitrate as _;
+            match Encoder::new(next) {
+                Ok(fresh) => self.encoder = fresh,
+                Err(_) => log::warn!("Burger NVENC preset change unavailable, keeping live encoder"),
+            }
+        }
+""" + anchor, "reconfigure")
+    anchor = "                        let mut encoder = VRamEncoder {\n"
+    patch("libs/scrap/src/common/vram/repeat_tests.rs", anchor,
+          anchor + "                            burger_preset: super::BurgerPreset::default(),\n", "repeat_test")
 
 
 # BEGIN GPUI DESKTOP
