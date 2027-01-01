@@ -1,10 +1,10 @@
-name: Build Burger Remote (Windows x64 & Android)
+name: Build Burger Remote (Windows x64, Android & iOS arm64)
 
 on:
   workflow_dispatch:
     inputs:
       targets:
-        description: "Targets to build (all, windows, android)"
+        description: "Build all regular targets (Windows + Android), a single platform, or an unsigned iOS IPA"
         required: false
         default: "all"
         type: choice
@@ -12,6 +12,7 @@ on:
           - all
           - windows
           - android
+          - ios
 
 env:
   SCITER_RUST_VERSION: "1.75"
@@ -598,3 +599,146 @@ jobs:
           retention-days: 7
           path: ./BurgerOutput
           if-no-files-found: error
+
+  # Opt in explicitly. "all" continues to build the two signed release targets.
+  build-ios:
+    if: ${{ inputs.targets == 'ios' }}
+    name: Build iPhone and iPad controller (unsigned arm64)
+    needs: [generate-bridge]
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+      COCOAPODS_DISABLE_STATS: "true"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Prepare Apple toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          brew install nasm yasm
+
+      - name: Restore bridge for iOS
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: arm64
+          cache: true
+          cache-key: burger-ios-flutter-:os:-:channel:-:version:-:arch:-${{ hashFiles('.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff') }}
+
+      - name: Patch Flutter and prepare iOS SDK
+        run: |
+          sdk="$(dirname "$(dirname "$(which flutter)")")"
+          patch="$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          if ! git -C "$sdk" apply --reverse --check "$patch" 2>/dev/null; then
+            git -C "$sdk" apply "$patch"
+          fi
+          flutter precache --ios
+
+      - name: Apply Burger Remote iOS customizations
+        env:
+          BURGER_TARGET: ios
+          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+          UPDATE_BASE_URL: ${{ secrets.UPDATE_BASE_URL }}
+          UPDATE_PUB_KEY_BYTES: ${{ secrets.UPDATE_PUB_KEY_BYTES }}
+          BURGER_VERSION: ${{ env.VERSION }}
+          BURGER_BUILD_NUM: ${{ env.BUILD_NUM }}
+        run: python3 scripts/apply_burger_custom.py
+
+      - name: Prepare locked Flutter dependencies
+        working-directory: flutter
+        run: |
+          flutter pub get --enforce-lockfile
+          cd ios
+          pod install
+
+      - name: Install Rust for iPhone and iPad
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-ios
+          components: rustfmt
+
+      - name: Install pinned vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Restore iOS libraries
+        id: native
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          key: burger-ios-arm64-26-v1-${{ env.VCPKG_COMMIT_ID }}-${{ hashFiles('vcpkg.json','res/vcpkg/**','res/vcpkg-triplets/**') }}
+          path: ${{ env.VCPKG_ROOT }}/installed
+
+      - name: Build iOS libraries
+        if: steps.native.outputs.cache-hit != 'true'
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet arm64-ios --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Cache iOS libraries
+        if: steps.native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          key: ${{ steps.native.outputs.cache-primary-key }}
+          path: ${{ env.VCPKG_ROOT }}/installed
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: ios-arm64-${{ env.RUST_VERSION }}-${{ env.VCPKG_COMMIT_ID }}
+          cache-workspace-crates: 'false'
+          cache-on-failure: 'true'
+
+      - name: Build Rust static library for device
+        run: |
+          cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
+          test -s target/aarch64-apple-ios/release/liblibrustdesk.a
+
+      - name: Build unsigned release for local signing
+        working-directory: flutter
+        run: |
+          flutter build ios --release --no-pub --no-codesign --build-name="$VERSION" --build-number="$BUILD_NUM"
+
+      - name: Check device app and package unsigned IPA
+        run: |
+          app=flutter/build/ios/iphoneos/Runner.app
+          info="$app/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$info")" = com.anicille.burgerremote
+          test "$(plutil -extract CFBundleDisplayName raw "$info")" = 'Burger Remote'
+          test "$(plutil -extract CFBundleShortVersionString raw "$info")" = "$VERSION"
+          test "$(plutil -extract CFBundleVersion raw "$info")" = "$BUILD_NUM"
+          test ! -e "$app/embedded.mobileprovision"
+          for binary in Runner Frameworks/App.framework/App Frameworks/Flutter.framework/Flutter; do
+            test "$(lipo -archs "$app/$binary")" = arm64
+          done
+          mkdir -p BurgerOutput Payload
+          ditto "$app" Payload/Runner.app
+          ipa="BurgerOutput/BurgerRemote-$VERSION-ios-arm64-unsigned.ipa"
+          /usr/bin/zip -qry "$ipa" Payload
+          unzip -tq "$ipa"
+          shasum -a 256 "$ipa"
+
+      - name: Upload unsigned IPA only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: burger-remote-ios-arm64-unsigned
+          path: BurgerOutput/*.ipa
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0

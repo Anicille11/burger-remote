@@ -23,6 +23,7 @@
    Tokio runtime, 2MB TCP buffers, smooth client auto-FPS, multi-thread decode) + out-of-the-box
    configurable Ctrl+Alt+F fullscreen shortcut editable in Settings -> Keyboard Shortcuts.
 10. GPUI desktop home, peer management and quick settings in an isolated Windows x64 crate.
+11. Opt-in iOS arm64 controller for iPhone and iPad, packaged for local signing.
 """
 
 import math
@@ -115,6 +116,7 @@ def _render_burger_rgba(size: int, mode: str = "squircle") -> bytes:
       - 'squircle': rounded dark #1B1B23 badge with #353440 hairline rim + centered pixel burger
       - 'circle': circular dark #1B1B23 badge with #353440 hairline rim + centered pixel burger
       - 'adaptive_fg': transparent background, burger scaled to 56% safe zone for Android adaptive icons
+      - 'ios': opaque, edge-to-edge square for the system icon mask
       - 'mono': transparent background, pure white burger silhouette for Android status bar
     """
     grid = _burger_grid_32()
@@ -144,7 +146,7 @@ def _render_burger_rgba(size: int, mode: str = "squircle") -> bytes:
         row_off = y * size * 4
         for x in range(size):
             cx = x + 0.5
-            px = (0, 0, 0, 0)
+            px = bg_col if mode == "ios" else (0, 0, 0, 0)
 
             if mode == "squircle":
                 dx = max(abs(cx - half) - inner_half, 0.0)
@@ -184,7 +186,7 @@ def _render_burger_rgba(size: int, mode: str = "squircle") -> bytes:
     return bytes(out)
 
 
-def _encode_png(width: int, height: int, rgba: bytes) -> bytes:
+def _encode_png(width: int, height: int, rgba: bytes, *, opaque: bool = False) -> bytes:
     def chunk(tag: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(tag + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
@@ -193,9 +195,15 @@ def _encode_png(width: int, height: int, rgba: bytes) -> bytes:
     stride = width * 4
     for y in range(height):
         raw.append(0)  # Filter type 0 (None)
-        raw.extend(rgba[y * stride : (y + 1) * stride])
+        row = rgba[y * stride : (y + 1) * stride]
+        if opaque:
+            rgb = bytearray(width * 3)
+            for channel in range(3):
+                rgb[channel::3] = row[channel::4]
+            row = rgb
+        raw.extend(row)
 
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2 if opaque else 6, 0, 0, 0)
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", ihdr)
@@ -3557,6 +3565,86 @@ const backgroundEndColor = Color(0xFF1B1B23);""",
     )
 
 
+def apply_burger_ios() -> None:
+    """Patch only the device build. Use the existing mobile controller and bridge."""
+    import json
+    import plistlib
+
+    ios = pathlib.Path("flutter/ios")
+    runner = ios / "Runner"
+    bundle_id = "com.anicille.burgerremote"
+    info = runner / "Info.plist"
+    replace_exact(info, "<key>CFBundleDisplayName</key>\n\t<string>RustDesk</string>",
+                  "<key>CFBundleDisplayName</key>\n\t<string>Burger Remote</string>", "ios_display_name")
+    replace_exact(info, "<key>CFBundleName</key>\n\t<string>RustDesk</string>",
+                  "<key>CFBundleName</key>\n\t<string>Burger Remote</string>", "ios_bundle_name")
+    replace_exact(info, "<string>com.carriez.rustdesk</string>",
+                  f"<string>{bundle_id}</string>", "ios_url_name")
+    replace_exact(info, "<string>rustdesk</string>", "<string>burgerremote</string>", "ios_url_scheme")
+    replace_exact(pathlib.Path("src/common.rs"),
+                  'pub fn get_uri_prefix() -> String {\n    format!("{}://", get_app_name().to_lowercase())',
+                  'pub fn get_uri_prefix() -> String {\n    "burgerremote://".to_owned()', "ios_uri_prefix")
+    replace_exact(info, "<key>NSCameraUsageDescription</key>",
+                  "<key>NSLocalNetworkUsageDescription</key>\n"
+                  "\t<string>允许 Burger Remote 发现并直接连接同一网络中的电脑。</string>\n"
+                  "\t<key>NSCameraUsageDescription</key>", "ios_lan_permission")
+    replace_exact(info, "This app needs camera access to scan QR codes",
+                  "使用相机扫描远程连接二维码。", "ios_camera_permission")
+    replace_exact(info, "This app needs photo library access to get QR codes from image",
+                  "从你选择的图片中识别远程连接二维码。", "ios_photos_permission")
+    metadata = plistlib.loads(info.read_bytes())
+    if not metadata.get("CADisableMinimumFrameDurationOnPhone") or not metadata.get("UISupportedInterfaceOrientations~ipad"):
+        raise RuntimeError("Expected iOS high refresh support and iPad orientations")
+
+    # Debug, Profile and Release must agree. Do not inherit the upstream team's
+    # push or Wi-Fi information capabilities when signing with a personal account.
+    project = ios / "Runner.xcodeproj/project.pbxproj"
+    before = project.read_text(encoding="utf-8")
+    after = before
+    for old, new in [
+        ("PRODUCT_BUNDLE_IDENTIFIER = com.carriez.flutterHbb;", f"PRODUCT_BUNDLE_IDENTIFIER = {bundle_id};"),
+        ("\t\t\t\tDEVELOPMENT_TEAM = HZF9JMC8YN;\n", ""),
+        ("\t\t\t\tCODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;\n", ""),
+        ("${DT_TOOLCHAIN_DIR}", "${TOOLCHAIN_DIR}"),
+    ]:
+        if after.count(old) != 3:
+            raise RuntimeError(f"Unexpected iOS project settings for {old.strip()}")
+        after = after.replace(old, new)
+    replace_exact(project, before, after, "ios_runner_project")
+
+    # The signed updater serves EXE/MSI and APK packages only.
+    common = pathlib.Path("flutter/lib/common.dart")
+    replace_exact(common, "void checkUpdate() {\n  if (!isWeb) {",
+                  "void checkUpdate() {\n  if (!isWeb && !isIOS) {", "ios_no_desktop_update")
+    replace_exact(common, "Future<String?> triggerManualUpdateCheck() async {\n  if (isWeb) return null;",
+                  "Future<String?> triggerManualUpdateCheck() async {\n  if (isWeb || isIOS) return null;",
+                  "ios_no_manual_update")
+    settings = pathlib.Path("flutter/lib/mobile/pages/settings_page.dart")
+    tile = "            SettingsTile(\n                onPressed: (context) async {\n                  await triggerManualUpdateCheck();"
+    replace_exact(settings, tile, "            if (isAndroid)\n  " + tile, "ios_hide_apk_update")
+
+    # The system masks the icon. The marketing asset must not even have an alpha channel.
+    assets = runner / "Assets.xcassets"
+    icons = assets / "AppIcon.appiconset"
+    sizes = {}
+    for item in json.loads((icons / "Contents.json").read_text(encoding="utf-8"))["images"]:
+        pixels = int(float(item["size"].split("x")[0]) * int(item["scale"].rstrip("x")))
+        path = icons / item["filename"]
+        if path.parent != icons or not path.is_file() or sizes.setdefault(path, pixels) != pixels:
+            raise RuntimeError("Unexpected iOS icon entry")
+    if 1024 not in sizes.values() or 167 not in sizes.values():
+        raise RuntimeError("Missing iOS marketing or iPad Pro icon")
+    for path, size in sizes.items():
+        path.write_bytes(_encode_png(size, size, _render_burger_rgba(size, "ios"), opaque=True))
+    launch = assets / "LaunchImage.imageset"
+    for scale, suffix in [(1, ""), (2, "@2x"), (3, "@3x")]:
+        size = 104 * scale
+        (launch / f"LaunchImage{suffix}.png").write_bytes(_encode_png(size, size, _render_burger_rgba(size)))
+    replace_exact(runner / "Base.lproj/LaunchScreen.storyboard",
+                  '<image name="LaunchImage" width="168" height="185"/>',
+                  '<image name="LaunchImage" width="104" height="104"/>', "ios_launch_icon")
+
+
 def main() -> None:
     server = os.environ.get("RENDEZVOUS_SERVER", "").strip()
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
@@ -5015,6 +5103,8 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_high_fps_nvenc()
     apply_burger_frame_pacing()
     apply_burger_busy_gpu()
+    if os.environ.get("BURGER_TARGET") == "ios":
+        apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
 
