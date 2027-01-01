@@ -21,6 +21,7 @@ on:
         options:
           - macos-26
           - macos-15
+          - macos-26-intel
 
 env:
   SCITER_RUST_VERSION: "1.75"
@@ -613,7 +614,8 @@ jobs:
     if: ${{ inputs.targets == 'ios' }}
     name: Build iPhone and iPad controller (unsigned arm64)
     needs: [generate-bridge]
-    runs-on: ${{ inputs.ios_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
+    # On an Intel Mac only the compiler runs as x64. The app remains arm64.
+    runs-on: ${{ inputs.ios_runner == 'macos-26-intel' && 'macos-26-intel' || inputs.ios_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -643,7 +645,7 @@ jobs:
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          architecture: arm64
+          architecture: ${{ runner.arch == 'X64' && 'x64' || 'arm64' }}
           cache: true
           cache-key: burger-ios-flutter-:os:-:channel:-:version:-:arch:-${{ hashFiles('.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff') }}
 
@@ -709,7 +711,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: ios-arm64-${{ env.RUST_VERSION }}-${{ env.VCPKG_COMMIT_ID }}
+          shared-key: ios-arm64-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ env.VCPKG_COMMIT_ID }}
           cache-workspace-crates: 'false'
           cache-on-failure: 'true'
 
