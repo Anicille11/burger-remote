@@ -3612,6 +3612,12 @@ def apply_burger_ios() -> None:
         after = after.replace(old, new)
     replace_exact(project, before, after, "ios_runner_project")
 
+    # The FFI bridge is generated separately. Only device media libraries are
+    # linked here. vcpkg still resolves host tools such as pkgconf transitively.
+    for package in ("aom", "libjpeg-turbo", "libvpx", "libyuv", "opus"):
+        host_lib = '    {\n      "name": "' + package + '",\n      "host": true\n    },\n'
+        replace_exact(pathlib.Path("vcpkg.json"), host_lib, "", "ios_skip_host_" + package)
+
     # The signed updater serves EXE/MSI and APK packages only.
     common = pathlib.Path("flutter/lib/common.dart")
     replace_exact(common, "void checkUpdate() {\n  if (!isWeb) {",

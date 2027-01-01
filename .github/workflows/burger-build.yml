@@ -620,7 +620,6 @@ jobs:
     permissions:
       contents: read
     env:
-      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
       COCOAPODS_DISABLE_STATS: "true"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -632,6 +631,9 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+          # Host tools must run on macOS. The Xcode project and pods set iOS 15.
+          printf 'int main(void) { return 0; }\n' | cc -x c - -o "$RUNNER_TEMP/check-mac"
+          "$RUNNER_TEMP/check-mac"
           brew install nasm yasm
 
       - name: Restore bridge for iOS
@@ -698,6 +700,8 @@ jobs:
 
       - name: Build iOS libraries
         if: steps.native.outputs.cache-hit != 'true'
+        env:
+          VCPKG_BINARY_SOURCES: clear
         run: |
           "$VCPKG_ROOT/vcpkg" install --triplet arm64-ios --x-install-root="$VCPKG_ROOT/installed"
 
