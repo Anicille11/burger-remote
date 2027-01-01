@@ -3656,8 +3656,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.18").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "86").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.19").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "87").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -5109,6 +5109,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_high_fps_nvenc()
     apply_burger_frame_pacing()
     apply_burger_busy_gpu()
+    apply_burger_capture_recovery()
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
@@ -12020,6 +12021,387 @@ pub fn make_display_changed_msg("""
             return Err(BurgerDisplayChanged.into());
             #[cfg(not(windows))]
 """ + anchor, "display_switch")
+
+
+def apply_burger_capture_recovery() -> None:
+    """Avoid premature DXGI fallback, recover the original path, and cut GDI memory traffic."""
+    def patch(path, old, new, label):
+        replace_exact(pathlib.Path(path), old, new, "capture_recovery_" + label)
+
+    video = "src/server/video_service.rs"
+    dxgi = "libs/scrap/src/dxgi/mod.rs"
+    gdi = "libs/scrap/src/dxgi/gdi.rs"
+    io = "src/client/io_loop.rs"
+
+    # GetDIBits requires an unselected bitmap. Request a top-down BI_RGB DIB
+    # directly instead of mirroring and rotating an entire bottom-up image.
+    patch(gdi, """            let res = SelectObject(dc, bmp as _);
+            if res.is_null() || res == HGDI_ERROR {
+                DeleteDC(screen_dc);
+                DeleteDC(dc);
+                DeleteObject(bmp as _);
+                return Err("Can't select Windows buffer".into());
+            }
+            Ok(Self {""", "            Ok(Self {", "select_per_blit")
+    patch(gdi, """            let res = BitBlt(""", """            let original = SelectObject(self.dc, self.bmp as _);
+            if original.is_null() || original == HGDI_ERROR {
+                return Err("Can't select Windows buffer".into());
+            }
+            let res = BitBlt(""", "select")
+    patch(gdi, """            if res == 0 {
+                return Err("Failed to copy screen to Windows buffer".into());
+            }
+
+            let stride = self.width * PIXEL_WIDTH;
+            let size: usize = (stride * self.height) as usize;
+            let mut data1: Vec<u8> = Vec::with_capacity(size);
+            data1.set_len(size);
+            data.resize(size, 0);""", """            let restored = SelectObject(self.dc, original);
+            if restored.is_null() || restored == HGDI_ERROR || res == 0 {
+                return Err("Failed to copy screen to Windows buffer".into());
+            }
+            let size = self.width as usize * self.height as usize * PIXEL_WIDTH as usize;
+            data.resize(size, 0);""", "restore")
+    patch(gdi, "                    biHeight: self.height as _,",
+          "                    biHeight: -self.height, // top-down BGRA", "top_down")
+    patch(gdi, "                    biSizeImage: (self.width * self.height * PIXEL_WIDTH) as _,",
+          "                    biSizeImage: size as _,", "image_size")
+    patch(gdi, """            if res == 0 {
+                return Err("GetDIBits failed".into());
+            }
+            crate::common::ARGBMirror(
+                data.as_ptr(),
+                stride,
+                data1.as_mut_ptr(),
+                stride,
+                self.width,
+                self.height,
+            );
+            crate::common::ARGBRotate(
+                data1.as_ptr(),
+                stride,
+                data.as_mut_ptr(),
+                stride,
+                self.width,
+                self.height,
+                crate::RotationMode::kRotate180,
+            );""", """            if res != self.height {
+                return Err("Incomplete GDI screen read".into());
+            }""", "complete_scanlines")
+    patch(dxgi, """                            crate::would_block_if_equal(
+                                &mut self.saved_raw_data,
+                                &self.gdi_buffer,
+                            )?;
+                            &self.gdi_buffer""", """                            if self.saved_raw_data == self.gdi_buffer {
+                                return Err(io::ErrorKind::WouldBlock.into());
+                            }
+                            // Keep the delivered buffer as the comparison image.
+                            mem::swap(&mut self.saved_raw_data, &mut self.gdi_buffer);
+                            &self.saved_raw_data""", "swap")
+    anchor = "impl Drop for CapturerGDI {"
+    patch(gdi, anchor, r"""#[cfg(test)]
+mod burger_gdi_tests {
+    use super::*;
+
+    #[test]
+    fn gdi_top_down_graphics_and_buffer_reuse() {
+        // Draw into a private compatible bitmap. No desktop pixels are read.
+        let name: Vec<u16> = "DISPLAY\0".encode_utf16().collect();
+        let mut c = CapturerGDI::new(&name, 7, 5).unwrap();
+        unsafe {
+            let src = CreateCompatibleDC(c.screen_dc);
+            assert!(!src.is_null());
+            let bmp = CreateCompatibleBitmap(c.screen_dc, 7, 5);
+            assert!(!bmp.is_null());
+            let old = SelectObject(src, bmp as _);
+            assert!(!old.is_null() && old != HGDI_ERROR);
+            DeleteDC(c.screen_dc);
+            c.screen_dc = src;
+            let mut pixels = Vec::new();
+            for n in [17u32, 71, 71, 200] {
+                let previous = pixels.as_ptr();
+                for y in 0..5 {
+                    for x in 0..7 {
+                        let color = n | ((x as u32 * 30) << 8) | ((y as u32 * 40) << 16);
+                        assert_ne!(winapi::um::wingdi::SetPixelV(src, x, y, color), 0);
+                    }
+                }
+                c.frame(&mut pixels).unwrap();
+                assert_eq!(pixels.len(), 7 * 5 * 4);
+                if n != 17 { assert_eq!(pixels.as_ptr(), previous); }
+                for (i, p) in pixels.chunks_exact(4).enumerate() {
+                    assert_eq!(&p[..3], &[(i / 7 * 40) as u8, (i % 7 * 30) as u8, n as u8]);
+                }
+            }
+            SelectObject(src, old);
+            DeleteObject(bmp as _);
+        }
+    }
+}
+
+""" + anchor, "test_readback")
+
+    # A timeout only means "nothing changed before this poll deadline". Use
+    # elapsed startup time, not a count of fast polls at 120/144 Hz. Probe a
+    # fallback at most once per backoff interval, including across SWITCHes.
+    anchor = "    #[cfg(windows)]\n    fn burger_rebind_dxgi(&mut self) -> bool {"
+    patch("libs/scrap/src/common/mod.rs", anchor, """    #[cfg(windows)]
+    fn burger_probe_dxgi(&mut self) -> bool {
+        false
+    }
+""" + anchor, "probe_trait")
+    anchor = "    fn burger_rebind_dxgi(&mut self) -> bool {"
+    patch("libs/scrap/src/common/dxgi.rs", anchor, """    fn burger_probe_dxgi(&mut self) -> bool {
+        self.inner.burger_probe_dxgi()
+    }
+
+""" + anchor, "probe_forward")
+    anchor = "    pub(crate) fn burger_rebind_dxgi(&mut self) -> bool {"
+    patch(dxgi, anchor, r"""    // Keep the GDI context live on every failure. Probe only the output we
+    // already own. Do not map, send or record any pixels from the probe.
+    pub(crate) fn burger_probe_dxgi(&mut self) -> bool {
+        if !self.is_gdi() || self.device.is_null() || self.display.inner.is_null()
+            || self.display.gdi || self.output_texture {
+            return false;
+        }
+        unsafe {
+            if (*self.device.0).GetDeviceRemovedReason() != S_OK { return false; }
+            // One duplication per output per process. Discard the failed one.
+            let _ = self.release_frame();
+            self.texture = ComPtr(ptr::null_mut());
+            self.surface = ComPtr(ptr::null_mut());
+            self.hdr = None;
+            self.duplication = ComPtr(ptr::null_mut());
+            let mut output: DXGI_OUTPUT_DESC = mem::zeroed();
+            if (*self.display.inner.0).GetDesc(&mut output) != S_OK
+                || !Self::burger_same_output(&self.display.desc, &output) {
+                return false;
+            }
+            let mut raw = ptr::null_mut();
+            let hr = Self::duplicate_output(&self.display, self.device.0, &mut raw);
+            let probe = ComPtr(raw);
+            if hr != S_OK || probe.is_null() { return false; }
+            let mut info: DXGI_OUTDUPL_FRAME_INFO = mem::zeroed();
+            let mut frame = ptr::null_mut();
+            let hr = (*probe.0).AcquireNextFrame(24, &mut info, &mut frame);
+            let image = ComPtr(frame);
+            if hr != S_OK { return false; }
+            let present = !image.is_null() && *info.LastPresentTime.QuadPart() != 0
+                && info.AccumulatedFrames != 0;
+            drop(image);
+            (*probe.0).ReleaseFrame() == S_OK && present
+                && (*self.device.0).GetDeviceRemovedReason() == S_OK
+                && (*self.display.inner.0).GetDesc(&mut output) == S_OK
+                && Self::burger_same_output(&self.display.desc, &output)
+        }
+    }
+
+""" + anchor, "probe_present")
+    anchor = "#[cfg(windows)]\nstruct DxgiRecoveryState {"
+    patch(video, anchor, r"""#[cfg(windows)]
+fn burger_no_first_frame(polls: u32, waited: Duration, recovering: bool) -> bool {
+    let grace = if recovering { DXGI_RECOVERY_FRAME_GRACE } else { Duration::from_millis(500) };
+    polls >= 4 && waited >= grace
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct BurgerCaptureRetry {
+    next: Option<Instant>,
+    probes: u32,
+}
+
+#[cfg(windows)]
+impl BurgerCaptureRetry {
+    fn due(&mut self, now: Instant) -> bool {
+        let next = self.next.get_or_insert(now + Duration::from_secs(8));
+        if now < *next { return false; }
+        self.probes = self.probes.saturating_add(1);
+        let seconds = match self.probes { 1 => 30, 2 => 90, _ => 300 };
+        *next = now + Duration::from_secs(seconds);
+        true
+    }
+}
+
+#[cfg(all(windows, test))]
+mod burger_capture_tests {
+    use super::*;
+
+    #[test]
+    fn first_frame_grace_is_independent_of_fast_polls() {
+        for fps in [60, 120, 144] {
+            assert!(!burger_no_first_frame(4, Duration::from_millis(4000 / fps), false));
+        }
+        assert!(!burger_no_first_frame(0, Duration::from_secs(9), false));
+        assert!(!burger_no_first_frame(100, Duration::from_millis(499), false));
+        assert!(burger_no_first_frame(4, Duration::from_millis(500), false));
+        assert!(!burger_no_first_frame(70, Duration::from_millis(1999), true));
+        assert!(burger_no_first_frame(70, Duration::from_secs(2), true));
+    }
+
+    #[test]
+    fn retry_budget_survives_restarts_without_a_probe_loop() {
+        let mut r = BurgerCaptureRetry::default();
+        let t = Instant::now();
+        assert!(!r.due(t));
+        for n in [8, 38, 128, 428, 728] {
+            assert!(!r.due(t + Duration::from_secs(n - 1)));
+            assert!(r.due(t + Duration::from_secs(n)));
+            assert!(!r.due(t + Duration::from_secs(n)));
+        }
+    }
+}
+
+""" + anchor, "grace_and_budget")
+    patch(video, "    fallback_pending: bool,", """    fallback_pending: bool,
+    retry: BurgerCaptureRetry,""", "retry_state")
+    patch(video, "            fallback_pending: false,", """            fallback_pending: false,
+            retry: BurgerCaptureRetry::default(),""", "retry_init")
+    patch(video, """    // ACCESS_LOST marks the next successful capturer creation as a recovery. This timestamp is
+    // consumed once and temporarily holds off the normal WouldBlock-to-GDI fallback, giving the
+    // replacement DXGI capturer time to produce its first frame. Normal startup is unaffected.
+    let dxgi_recovery_started = dxgi_recovery_state
+        .lock()
+        .unwrap()
+        .take_restart_pending()
+        .then(Instant::now);""", """    let burger_recovering = dxgi_recovery_state.lock().unwrap().take_restart_pending();""", "recovery_grace")
+    patch(video, """    let mut try_gdi = 1;""", """    let mut try_gdi = 1u32;
+    #[cfg(windows)]
+    let mut burger_retry_clock = start;
+    #[cfg(windows)]
+    let mut burger_retry_cleared = false;""", "clock")
+    patch(video, """            VRamEncoder::set_fallback_gdi(sp.name(), true);""", """            // The next run must actually open GDI before encoder selection.
+            // get_encoder_config already disables VRAM for a live GDI source
+            // and Raii restores it on drop. A process-wide flag left behind
+            // here used to disable texture encoding past the next reconnect.
+            dxgi_recovery_state.lock().unwrap().fallback_pending = true;""", "scoped_fallback")
+    patch(video, """                    #[cfg(feature = "vram")]
+                    if try_gdi == 1 && !c.is_gdi() {
+                        VRamEncoder::set_fallback_gdi(sp.name(), false);
+                    }
+                    try_gdi = 0;""", """                    try_gdi = 0;""", "no_stale_global")
+    patch(video, """                if dxgi_recovery_started
+                    .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
+                    .unwrap_or(true)
+                {
+                    if try_gdi > 0 && !c.is_gdi() {
+                        if try_gdi > 3 {
+                            c.set_gdi();
+                            try_gdi = 0;
+                            log::info!("No image, fall back to gdi");
+                        }
+                        try_gdi += 1;
+                    }
+                }""", """                if try_gdi != 0 && !c.is_gdi() {
+                    if burger_no_first_frame(try_gdi, start.elapsed(), burger_recovering) {
+                        if !c.set_gdi() { bail!("SWITCH"); }
+                        log::info!("No first image after {:?}, fall back to GDI", start.elapsed());
+                        try_gdi = 0;
+                    } else {
+                        try_gdi = try_gdi.saturating_add(1);
+                    }
+                }""", "startup_timeout")
+    anchor = """        frame_controller.reset();
+        burger_pre_peak = burger_pre_peak.max(burger_pre_start.elapsed().as_millis() as u32);"""
+    patch(video, anchor, r"""        #[cfg(windows)]
+        if vs.source.is_monitor() && !last_portable_service_running
+            && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+            && c._capturer_privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+            && now.duration_since(burger_retry_clock) >= Duration::from_secs(1)
+        {
+            burger_retry_clock = now;
+            if c.is_gdi() {
+                burger_retry_cleared = false;
+                let due = dxgi_recovery_state.lock().unwrap().retry.due(now);
+                if due && scrap::codec::enable_directx_capture()
+                    && !crate::platform::windows::desktop_changed()
+                    && c.burger_probe_dxgi()
+                {
+                    if crate::platform::windows::desktop_changed() { bail!("Desktop changed"); }
+                    check_privacy_mode_changed(&sp, display_idx, &c)?;
+                    log::info!("Burger GDI recovery: DXGI presented a fresh image, reopening video");
+                    dxgi_recovery_state.lock().unwrap().restart_pending = true;
+                    // Re-enter the same full, bounded setup used for geometry
+                    // changes. Never pass a GDI buffer into a texture encoder.
+                    return Err(BurgerDisplayChanged.into());
+                }
+            } else if !burger_retry_cleared && try_gdi == 0 && start.elapsed() >= Duration::from_secs(30) {
+                dxgi_recovery_state.lock().unwrap().retry = BurgerCaptureRetry::default();
+                burger_retry_cleared = true;
+            }
+        }
+
+""" + anchor, "reopen_only_on_present")
+    patch(video, 'log::debug!("Burger display restart: geometry changed");',
+          'log::debug!("Burger display restart: capture path or geometry changed");', "restart_log")
+
+    # Optional per-monitor telemetry. Never infer host capture from viewer GPU decoding.
+    anchor = "    static ref BURGER_GPU_STATE: Mutex<HashMap<usize, u32>> = Default::default();"
+    patch(video, anchor, anchor + """
+    static ref BURGER_CAPTURE_PATH: Mutex<HashMap<usize, u32>> = Default::default();""", "path_map")
+    anchor = "pub fn burger_gpu_states() -> HashMap<u32, u32> {"
+    patch(video, anchor, """pub fn burger_capture_paths() -> HashMap<u32, u32> {
+    BURGER_CAPTURE_PATH.lock().unwrap().iter().map(|(&k, &v)| (k as u32, v)).collect()
+}
+
+""" + anchor, "path_get")
+    anchor = "        BURGER_GPU_STATE.lock().unwrap().remove(&self.display_idx);"
+    patch(video, anchor, anchor + """
+        BURGER_CAPTURE_PATH.lock().unwrap().remove(&self.display_idx);""", "path_clear")
+    anchor = "    let mut burger_retry_cleared = false;"
+    patch(video, anchor, anchor + """
+    #[cfg(windows)]
+    let mut burger_path = 0u32;""", "path_init")
+    anchor = """        #[cfg(windows)]
+        let paced = dxgi_monitor && spf <= Duration::from_micros(8334);"""
+    patch(video, anchor, """        #[cfg(windows)]
+        if vs.source.is_monitor() && !last_portable_service_running
+            && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+            && c._capturer_privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+        {
+            #[cfg(feature = "vram")]
+            let texture = encoder.input_texture();
+            #[cfg(not(feature = "vram"))]
+            let texture = false;
+            let path = if c.is_gdi() { 3 } else if texture { 1 } else { 2 };
+            if path != burger_path {
+                BURGER_CAPTURE_PATH.lock().unwrap().insert(display_idx, path);
+                burger_path = path;
+                log::debug!("Burger monitor capture path: display={} path={}", display_idx, path);
+            }
+        }
+""" + anchor, "path_set")
+    anchor = "  map<uint32, uint32> burger_gpu_state = 115;"
+    patch("libs/base/protos/message.proto", anchor, anchor + """
+  // Windows monitor: 1 DXGI texture, 2 DXGI system memory, 3 GDI. Omitted if unknown.
+  map<uint32, uint32> burger_capture_path = 116;""", "proto")
+    anchor = "                            probe.burger_gpu_state = video_service::burger_gpu_states();"
+    patch("src/server/connection.rs", anchor, anchor + """
+                            probe.burger_capture_path = video_service::burger_capture_paths();""", "test_delay")
+    patch(io, """                            || t.burger_gpu_state.values().any(|&v| v == 1)""",
+          """                            || t.burger_gpu_state.values().any(|&v| v == 1)
+                            || t.burger_capture_fps.iter().any(|(k, &fps)| (5..20).contains(&fps) &&
+                                t.burger_capture_wait_ms.get(k).copied().unwrap_or(0) >= 32)""", "slow_capture")
+    patch(io, 'write={:?} gpu={:?}",', 'write={:?} gpu={:?} path={:?}",', "path_log")
+    patch(io, "t.burger_fetch_wait_ms, t.burger_send_ms, t.burger_gpu_state);",
+          "t.burger_fetch_wait_ms, t.burger_send_ms, t.burger_gpu_state, t.burger_capture_path);", "path_value")
+    anchor = '                    "capture": &t.burger_capture_fps,'
+    patch("src/ui_session_interface.rs", anchor, anchor + """
+                    "path": &t.burger_capture_path,""", "path_json")
+    model = "flutter/lib/models/model.dart"
+    patch(model, "final int? selected, requested, cap, hz, queue, sent, target;",
+          "final int? selected, requested, cap, hz, queue, sent, target, capturePath;", "sample_path")
+    patch(model, "this.sent, this.target, this.capture, this.recv, this.drop,",
+          "this.sent, this.target, this.capture, this.recv, this.drop, this.capturePath,", "path_ctor")
+    anchor = "      renderMode: forDisplay(local['render']),"
+    patch(model, anchor, anchor + """
+      capturePath: multi ? null : forDisplay(host['path']),""", "path_sample")
+    overlay = "flutter/lib/common/widgets/overlay.dart"
+    patch(overlay, """      final format = [d.codecFormat, d.chroma, render]""", """      final capture = const <int, String>{1: 'DXGI', 2: 'DXGI-RAM', 3: 'GDI'}[last?.capturePath];
+      final format = [capture, d.codecFormat, d.chroma, render]""", "path_ui")
+    patch(overlay, """    text(route, 13, 16, 12, _white, bold: true, maxWidth: 146);
+    text(format, 313, 16, 11.5, _muted, align: 1, maxWidth: 152);""", """    text(route, 13, 16, 12, _white, bold: true, maxWidth: 106);
+    text(format, 313, 16, 11.5, _muted, align: 1, maxWidth: 190);""", "header_width")
 
 
 # BEGIN GPUI DESKTOP
