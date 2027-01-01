@@ -38,7 +38,23 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      # This bridge is generated from the unmodified upstream checkout.
+      # Require matching sources and tools, without any partial restore key.
+      - name: Restore generated bridge
+        id: bridge
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          key: bridge-3.22.3-v1-${{ env.RUST_VERSION }}-${{ env.FLUTTER_RUST_BRIDGE_VERSION }}-${{ env.CARGO_EXPAND_VERSION }}-${{ hashFiles('src/**/*.rs', 'libs/**/*.rs', 'libs/**/*.proto', 'Cargo.lock', '**/Cargo.toml', 'flutter/pubspec.*', '.github/patches/flutter_3.22_bridge_pubspec.lock.diff') }}
+          path: |
+            src/bridge_generated.rs
+            src/bridge_generated.io.rs
+            flutter/lib/generated_bridge.dart
+            flutter/lib/generated_bridge.freezed.dart
+            flutter/macos/Runner/bridge_generated.h
+            flutter/ios/Runner/bridge_generated.h
+
       - name: Install prerequisites
+        if: steps.bridge.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -y
           sudo apt-get install -y \
@@ -58,6 +74,7 @@ jobs:
             wget
 
       - name: Install Rust toolchain
+        if: steps.bridge.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -65,6 +82,7 @@ jobs:
           components: "rustfmt"
 
       - name: Install flutter
+        if: steps.bridge.outputs.cache-hit != 'true'
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
@@ -72,6 +90,7 @@ jobs:
           cache: true
 
       - name: Install flutter rust bridge deps
+        if: steps.bridge.outputs.cache-hit != 'true'
         shell: bash
         run: |
           cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
@@ -81,9 +100,19 @@ jobs:
           pushd flutter && flutter pub get --enforce-lockfile && popd
 
       - name: Run flutter rust bridge
+        if: steps.bridge.outputs.cache-hit != 'true'
         run: |
           ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
           cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Validate generated bridge files
+        run: |
+          test -s src/bridge_generated.rs
+          test -s src/bridge_generated.io.rs
+          test -s flutter/lib/generated_bridge.dart
+          test -s flutter/lib/generated_bridge.freezed.dart
+          test -s flutter/macos/Runner/bridge_generated.h
+          test -s flutter/ios/Runner/bridge_generated.h
 
       - name: Upload bridge artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -338,7 +367,6 @@ jobs:
               abi: arm64-v8a,
               target: aarch64-linux-android,
               flutter-target: android-arm64,
-              ndk-script: ./flutter/ndk_arm64.sh,
               libcpp-arch: aarch64-linux-android,
             }
     steps:
@@ -400,6 +428,19 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
+      # Fingerprint dependency manifests before the version substitutions.
+      - name: Identify Android dependency inputs
+        id: deps
+        run: echo "hash=${{ hashFiles('Cargo.lock', '**/Cargo.toml', '**/.cargo/config*', 'vcpkg.json', 'flutter/ndk_arm64.sh', 'flutter/build_android_deps.sh') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Android dependency downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          key: gradle-arm64-jdk17-${{ env.ANDROID_FLUTTER_VERSION }}-${{ hashFiles('flutter/android/**/*.gradle*', 'flutter/android/gradle/wrapper/gradle-wrapper.properties', 'flutter/pubspec.lock') }}
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2
+
       - name: Apply Burger Remote server & key customizations
         env:
           RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
@@ -415,12 +456,18 @@ jobs:
         with:
           channel: "stable"
           flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+          cache: true
+          cache-key: burger-android-flutter-:os:-:channel:-:version:-:arch:-${{ hashFiles('.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff') }}
 
       - name: Patch flutter
         run: |
           cd $(dirname $(dirname $(which flutter)))
           if [[ "3.24.5" == ${{env.ANDROID_FLUTTER_VERSION}} ]]; then
-            git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+            patch="$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+            if ! git apply --reverse --check "$patch" 2>/dev/null; then
+              git apply --check "$patch"
+              git apply "$patch"
+            fi
           fi
 
       - name: Get Flutter packages (lockfile enforced)
@@ -479,14 +526,24 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
           components: "rustfmt"
 
+      - name: Cache ARM64 Rust dependencies and cargo-ndk
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: arm64-deps-${{ env.RUST_VERSION }}-${{ env.NDK_VERSION }}-${{ env.CARGO_NDK_VERSION }}-${{ env.VCPKG_COMMIT_ID }}-${{ steps.deps.outputs.hash }}
+          add-rust-environment-hash-key: 'false'
+          cache-workspace-crates: 'false'
+          cache-bin: 'true'
+
       - name: Build rustdesk lib
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           rustup target add ${{ matrix.job.target }}
-          cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
-          ${{ matrix.job.ndk-script }}
+          if ! cargo ndk --version 2>/dev/null | grep -Fq "$CARGO_NDK_VERSION"; then
+            cargo install cargo-ndk --version "=$CARGO_NDK_VERSION" --locked
+          fi
+          cargo ndk --platform 21 --target "${{ matrix.job.target }}" build --locked --release --lib --features flutter,hwcodec
           mkdir -p ./flutter/android/app/src/main/jniLibs/${{ matrix.job.abi }}
           cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/${{ matrix.job.abi }}/librustdesk.so
 
@@ -503,7 +560,7 @@ jobs:
           cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/${{ matrix.job.libcpp-arch }}/libc++_shared.so ./flutter/android/app/src/main/jniLibs/${{ matrix.job.abi }}/
           cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/${{ matrix.job.abi }}/librustdesk.so
           pushd flutter
-          flutter build apk --release --target-platform ${{ matrix.job.flutter-target }} --split-per-abi
+          flutter build apk --release --no-pub --target-platform ${{ matrix.job.flutter-target }} --split-per-abi
           mv build/app/outputs/flutter-apk/app-${{ matrix.job.abi }}-release.apk ../BurgerRemote-${{ env.VERSION }}-android-${{ matrix.job.abi }}.apk
           popd
           mkdir -p signed-apk

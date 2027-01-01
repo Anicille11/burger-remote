@@ -4994,6 +4994,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_audio_sync()
     apply_burger_video_pacing()
     apply_burger_stream_latency()
+    apply_burger_packaging()
 
     # =========================================================================
     # 9. Complete Burger Remote rebranding (UI i18n, Windows shortcuts/ARP/service, EXE & MSI)
@@ -9942,6 +9943,16 @@ pub fn burger_max_encode_ms() -> HashMap<u32, u32> {""", "controls_getter")
       text('${stageNames[i]} $value', cols[i % 4], i < 4 ? 313 : 330, 10,
           n != null && n >= (i == 3 ? 80 : 50) ? _colors[2] : _light, maxWidth: 73);
     }""", "stage_panel")
+
+
+def apply_burger_packaging() -> None:
+    """Use the same fast, lossless release packaging in local and CI builds."""
+    replace_exact(pathlib.Path("libs/portable/generate.py"),
+        'help="compression level, default is 11, highest", default=11)',
+        'help="compression level, default is 5", default=5)', "portable_fast_brotli")
+    replace_exact(pathlib.Path("res/msi/Package/Package.wxs"),
+        'Cabinet="cab1.cab" EmbedCab="yes" CompressionLevel="high"',
+        'Cabinet="cab1.cab" EmbedCab="yes" CompressionLevel="medium"', "msi_fast_cabinet")
 
 
 # BEGIN GPUI DESKTOP
