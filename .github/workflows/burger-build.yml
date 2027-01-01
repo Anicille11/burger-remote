@@ -23,8 +23,8 @@ env:
   FLUTTER_VERSION: "3.24.5"
   ANDROID_FLUTTER_VERSION: "3.24.5"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
-  VERSION: "1.5.17"
-  BUILD_NUM: "85"
+  VERSION: "1.5.18"
+  BUILD_NUM: "86"
   NDK_VERSION: "r28c"
 
 jobs:
@@ -139,7 +139,7 @@ jobs:
 
   build-windows-x64:
     if: ${{ (inputs.targets || 'all') == 'all' || inputs.targets == 'windows' }}
-    name: Build Windows x64 (Burger Remote 1.5.17)
+    name: Build Windows x64 (Burger Remote 1.5.18)
     needs: [build-RustDeskTempTopMostWindow, generate-bridge]
     runs-on: windows-2022
     steps:
@@ -355,7 +355,7 @@ jobs:
 
   build-android:
     if: ${{ (inputs.targets || 'all') == 'all' || inputs.targets == 'android' }}
-    name: Build Android ${{ matrix.job.abi }} (Burger Remote 1.5.17)
+    name: Build Android ${{ matrix.job.abi }} (Burger Remote 1.5.18)
     needs: [generate-bridge]
     runs-on: ubuntu-24.04
     strategy:

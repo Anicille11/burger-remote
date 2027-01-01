@@ -3562,8 +3562,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.17").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "85").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.18").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "86").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -5014,6 +5014,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_capture_continuity()
     apply_burger_high_fps_nvenc()
     apply_burger_frame_pacing()
+    apply_burger_busy_gpu()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
 
@@ -11640,6 +11641,289 @@ impl BurgerPresentation {
     }
 
 """ + anchor, "tests")
+
+
+def apply_burger_busy_gpu() -> None:
+    """Limit contention on a DXGI monitor device after repeated late hardware frames."""
+    def patch(path, old, new, label):
+        replace_exact(pathlib.Path(path), old, new, "busy_gpu_" + label)
+
+    video = "src/server/video_service.rs"
+    io = "src/client/io_loop.rs"
+    anchor = """    #[cfg(windows)]
+    fn burger_rebind_dxgi(&mut self) -> bool {"""
+    patch("libs/scrap/src/common/mod.rs", anchor, """    #[cfg(windows)]
+    fn burger_gpu_priority(&mut self, _active: bool) -> bool {
+        false
+    }
+""" + anchor, "trait")
+    anchor = "    fn burger_rebind_dxgi(&mut self) -> bool {"
+    patch("libs/scrap/src/common/dxgi.rs", anchor, """    fn burger_gpu_priority(&mut self, active: bool) -> bool {
+        self.inner.burger_gpu_priority(active)
+    }
+
+""" + anchor, "forward")
+    anchor = "    pub(crate) fn burger_rebind_dxgi(&mut self) -> bool {"
+    patch("libs/scrap/src/dxgi/mod.rs", anchor, r"""    // Only the D3D11 device owned by this capturer. Never change the process,
+    // game, adapter or global priority. A lost device naturally drops the hint.
+    pub(crate) fn burger_gpu_priority(&mut self, active: bool) -> bool {
+        if self.device.is_null() || (active && (self.is_gdi() || !self.output_texture
+            || self.duplication.is_null())) {
+            return false;
+        }
+        // IDXGIDevice::SetGPUThreadPriority, absolute flag and the lowest
+        // soft real-time band. This band still yields to normal rendering.
+        const SOFT: i32 = (1 << 30) | 16;
+        unsafe {
+            let mut raw: *mut IDXGIDevice = ptr::null_mut();
+            let hr = (*self.device.0).QueryInterface(
+                &IID_IDXGIDevice, &mut raw as *mut _ as *mut *mut _);
+            if hr != S_OK || raw.is_null() { return false; }
+            let dx = ComPtr(raw);
+            if active {
+                // Do not override an existing non-default device policy.
+                let mut current = 0;
+                if (*dx.0).GetGPUThreadPriority(&mut current) != S_OK || current != 0 {
+                    return false;
+                }
+            }
+            // GetGPUThreadPriority returns the relative value even after a
+            // successful absolute request. Explicitly reset on the way out.
+            (*dx.0).SetGPUThreadPriority(if active { SOFT } else { 0 }) == S_OK
+        }
+    }
+
+""" + anchor, "device")
+    anchor = "#[derive(Default)]\nstruct BurgerVideoTiming {"
+    patch(video, anchor, r"""#[cfg(all(windows, feature = "vram"))]
+#[derive(Default)]
+struct BurgerGpuBudget {
+    late: u16,
+    active: bool,
+    disabled: bool,
+    last: Option<Instant>,
+    last_pressure: Option<Instant>,
+}
+
+#[cfg(all(windows, feature = "vram"))]
+impl BurgerGpuBudget {
+    // Budget only fresh frames. An isolated keyframe, idle desktop, delayed
+    // network write or a single DXGI rebind cannot turn on priority.
+    fn sample(&mut self, now: Instant, eligible: bool, work: Option<Duration>,
+        budget: Duration) -> Option<bool> {
+        if self.disabled { return None; }
+        let idle = self.last.is_some_and(|t| now.saturating_duration_since(t)
+            >= Duration::from_millis(600));
+        if idle || !eligible {
+            self.late = 0;
+            self.last = None;
+            self.last_pressure = None;
+            if std::mem::take(&mut self.active) { return Some(false); }
+        }
+        if !eligible { return None; }
+        let work = work?;
+        self.last = Some(now);
+        self.late = (self.late << 1) | u16::from(work >= budget);
+        if !self.active && self.late.count_ones() >= 4 {
+            self.active = true;
+            self.last_pressure = Some(now);
+            return Some(true);
+        }
+        if self.active {
+            if work >= budget * 3 / 5 {
+                self.last_pressure = Some(now);
+            } else if self.last_pressure.is_some_and(|t| now.saturating_duration_since(t)
+                >= Duration::from_secs(3)) {
+                self.active = false;
+                self.late = 0;
+                self.last_pressure = None;
+                return Some(false);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(all(test, windows, feature = "vram"))]
+mod burger_gpu_tests {
+    use super::*;
+    fn run(g: &mut BurgerGpuBudget, now: Instant, ms: u64, eligible: bool) -> Option<bool> {
+        g.sample(now, eligible, Some(Duration::from_millis(ms)), Duration::from_micros(6944))
+    }
+    #[test]
+    fn gated_by_real_overruns_and_recent_motion() {
+        let mut g = BurgerGpuBudget::default();
+        let t = Instant::now();
+        for i in 0..32 {
+            let now = t + Duration::from_millis(9 * i);
+            assert_eq!(run(&mut g, now, 16, false), None);
+            assert_eq!(run(&mut g, now, if i == 0 { 180 } else { 3 }, true), None);
+        }
+        for i in 0..4 {
+            let now = t + Duration::from_millis(300 + 10*i);
+            assert_eq!(run(&mut g, now, 9, true), (i == 3).then_some(true));
+        }
+        assert_eq!(run(&mut g, t + Duration::from_millis(351), 14, true), None);
+        assert_eq!(run(&mut g, t + Duration::from_millis(361), 14, false), Some(false));
+        assert_eq!(run(&mut g, t + Duration::from_millis(371), 14, false), None);
+    }
+    #[test]
+    fn idle_and_sustained_headroom_release_priority() {
+        let t = Instant::now();
+        for idle in [false, true] {
+            let mut g = BurgerGpuBudget::default();
+            for i in 0..4 {
+                run(&mut g, t + Duration::from_millis(i*10), 9, true);
+            }
+            assert!(g.active);
+            if idle {
+                assert_eq!(g.sample(t + Duration::from_secs(1), true, None,
+                    Duration::from_millis(7)), Some(false));
+            } else {
+                for i in 1..300 {
+                    assert_eq!(run(&mut g, t + Duration::from_millis(30+i*10), 3, true), None);
+                }
+                assert_eq!(run(&mut g, t + Duration::from_millis(3030), 3, true), Some(false));
+            }
+            assert!(!g.active);
+        }
+    }
+    #[test]
+    fn stalls_cannot_accumulate_across_idle_or_a_disabled_device() {
+        let mut g = BurgerGpuBudget::default();
+        let t = Instant::now();
+        for i in 0..10 { assert_eq!(run(&mut g, t + Duration::from_secs(i), 88, true), None); }
+        g.disabled = true;
+        for i in 0..20 { assert_eq!(run(&mut g, t + Duration::from_secs(10)
+            + Duration::from_millis(8*i), 15, true), None); }
+    }
+}
+
+""" + anchor, "budget")
+    anchor = "    let mut burger_timing = BurgerVideoTiming::default();"
+    patch(video, anchor, anchor + """
+    #[cfg(all(windows, feature = "vram"))]
+    let mut gpu_budget = BurgerGpuBudget::default();""", "state")
+    anchor = "        let mut fresh = None;"
+    patch(video, anchor, anchor + """
+        #[cfg(all(windows, feature = "vram"))]
+        let mut gpu_work = None;""", "reset")
+    anchor = "                    burger_max_encode_ms = burger_max_encode_ms.max(enc_start.elapsed().as_millis() as u32);"
+    patch(video, anchor, """                    let encode_elapsed = enc_start.elapsed();
+                    #[cfg(all(windows, feature = "vram"))]
+                    if !result.send_conn_ids.is_empty() { gpu_work = Some(encode_elapsed); }
+                    burger_max_encode_ms = burger_max_encode_ms.max(encode_elapsed.as_millis() as u32);""", "duration")
+    anchor = "        let mut fetched_conn_ids = HashSet::new();"
+    patch(video, anchor, r"""        #[cfg(all(windows, feature = "vram"))]
+        {
+            let candidate = paced && burger_timing.encoder_fps >= 120 && encoder.input_texture()
+                && !c.is_gdi() && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+                && c._capturer_privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID;
+            if let Some(raise) = gpu_budget.sample(Instant::now(), candidate, gpu_work, spf) {
+                let accepted = c.burger_gpu_priority(raise);
+                if !accepted {
+                    gpu_budget.disabled = true;
+                    gpu_budget.active = false;
+                }
+                let state = if !accepted { 2 } else { raise as u32 };
+                BURGER_GPU_STATE.lock().unwrap().insert(display_idx, state);
+                log::debug!("Burger GPU scheduling: display={} requested={} accepted={}",
+                    display_idx, raise, accepted);
+            }
+        }
+
+""" + anchor, "apply")
+    anchor = "    static ref BURGER_VIDEO_WAITS: Mutex<HashMap<usize, (u32, u32)>> = Default::default();"
+    patch(video, anchor, anchor + """
+    static ref BURGER_GPU_STATE: Mutex<HashMap<usize, u32>> = Default::default();""", "states")
+    anchor = "pub fn burger_capture_wait_ms() -> HashMap<u32, u32> {"
+    patch(video, anchor, """pub fn burger_gpu_states() -> HashMap<u32, u32> {
+    BURGER_GPU_STATE.lock().unwrap().iter().map(|(&k, &v)| (k as u32, v)).collect()
+}
+
+""" + anchor, "report")
+    anchor = "        BURGER_VIDEO_WAITS.lock().unwrap().remove(&self.display_idx);"
+    patch(video, anchor, anchor + """
+        BURGER_GPU_STATE.lock().unwrap().remove(&self.display_idx);""", "clear")
+    anchor = "  uint32 burger_transit_stall_ms = 114;"
+    patch("libs/base/protos/message.proto", anchor, anchor + """
+  // 0 normal, 1 capture device scheduling requested successfully, 2 unavailable
+  map<uint32, uint32> burger_gpu_state = 115;""", "proto")
+    anchor = "                            probe.burger_capture_fps = video_service::burger_capture_fps();"
+    patch("src/server/connection.rs", anchor, anchor + """
+                            probe.burger_gpu_state = video_service::burger_gpu_states();""", "probe")
+    anchor = "                        if t.burger_transit_stall_ms != 0 {"
+    patch(io, anchor, r"""                        // Preserve time-aligned native host counters even if a
+                        // stall never reaches the network feedback threshold.
+                        if t.burger_max_encode_ms.values().any(|&v| v >= 16)
+                            || t.burger_send_ms.values().any(|&v| v >= 32)
+                            || t.burger_fetch_wait_ms.values().any(|&v| v >= 32)
+                            || t.burger_gpu_state.values().any(|&v| v == 1)
+                            || t.burger_capture_fps.iter().any(|(k, &fps)| fps >= 15 &&
+                                t.burger_source_gap_ms.get(k).copied().unwrap_or(0) >= 40) {
+                            log::debug!("Burger host sample: capture={:?} sent={:?} source={:?} acquire={:?} checks={:?} encode={:?} fetch={:?} write={:?} gpu={:?}",
+                                t.burger_capture_fps, t.burger_sent_fps, t.burger_source_gap_ms,
+                                t.burger_capture_wait_ms, t.burger_checks_ms, t.burger_max_encode_ms,
+                                t.burger_fetch_wait_ms, t.burger_send_ms, t.burger_gpu_state);
+                        }
+""" + anchor, "log")
+    anchor = """                display, source, sent, gap, extra);
+        }
+        if source > 48 || sent > 60 { return; }"""
+    patch(io, anchor, r"""                display, source, sent, gap, extra);
+        }
+        if gap >= 48 && old_encoded >= old_media && encoded >= media {
+            // Before/after timestamps for the same frame use one host clock.
+            log::debug!("Burger encode span: display={} previous={} current={} between={} arrival={} ms",
+                display, old_encoded - old_media, encoded - media, media.saturating_sub(old_encoded), gap);
+        }
+        if source > 48 || sent > 60 { return; }""", "span")
+
+    # The SWITCH for a confirmed display geometry change is a planned rebuild.
+    # One immediate restart avoids both sleeps. Keep error backoff on repetition.
+    anchor = "fn run(vs: VideoService) -> ResultType<()> {"
+    patch(video, anchor, r"""#[cfg(windows)]
+#[derive(Debug)]
+struct BurgerDisplayChanged;
+#[cfg(windows)]
+impl std::fmt::Display for BurgerDisplayChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SWITCH")
+    }
+}
+#[cfg(windows)]
+impl std::error::Error for BurgerDisplayChanged {}
+
+fn run(vs: VideoService) -> ResultType<()> {
+    #[cfg(windows)]
+    {
+        match run_once(vs.clone()) {
+            Err(e) if e.is::<BurgerDisplayChanged>() && vs.source.is_monitor() && vs.sp.ok() => {
+                // run_once has already dropped the old encoder and capturer.
+                // Re-check desktop, privacy and mode on the normal startup path.
+                crate::platform::windows::try_change_desktop();
+                log::debug!("Burger display restart: geometry changed");
+                run_once(vs)
+            }
+            result => result,
+        }
+    }
+    #[cfg(not(windows))]
+    run_once(vs)
+}
+
+fn run_once(vs: VideoService) -> ResultType<()> {""", "display_restart")
+    anchor = """            bail!("SWITCH");
+        }
+    }
+    Ok(())
+}
+
+pub fn make_display_changed_msg("""
+    patch(video, anchor, """            #[cfg(windows)]
+            return Err(BurgerDisplayChanged.into());
+            #[cfg(not(windows))]
+""" + anchor, "display_switch")
 
 
 # BEGIN GPUI DESKTOP
