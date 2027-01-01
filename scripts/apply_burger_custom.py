@@ -3656,8 +3656,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.19").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "87").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.20").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "88").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -5110,6 +5110,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_frame_pacing()
     apply_burger_busy_gpu()
     apply_burger_capture_recovery()
+    apply_burger_portable_update(update_base_url)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
@@ -12402,6 +12403,473 @@ mod burger_capture_tests {
     patch(overlay, """    text(route, 13, 16, 12, _white, bold: true, maxWidth: 146);
     text(format, 313, 16, 11.5, _muted, align: 1, maxWidth: 152);""", """    text(route, 13, 16, 12, _white, bold: true, maxWidth: 106);
     text(format, 313, 16, 11.5, _muted, align: 1, maxWidth: 190);""", "header_width")
+
+
+def apply_burger_portable_update(update_base_url: str) -> None:
+    """Update the downloaded Windows launcher, independently of the MSI/EXE install."""
+    def patch(path, old, new, label):
+        replace_exact(pathlib.Path(path), old, new, "portable_update_" + label)
+
+    pack = "libs/portable/src/main.rs"
+    ffi = "src/flutter_ffi.rs"
+    host = "flutter/lib/burger_gpui.dart"
+    ui = "burger-gpui/src/main.rs"
+    # Never mix a running portable DLL, a previous release, and installer
+    # payloads in the upstream shared extraction directory. Do not purge
+    # unrelated releases or files selected by the user.
+    patch(pack, "            dir.join(app_dir_name(&reader.exe))", """            #[cfg(windows)]
+            let dir = dir.join("BurgerRemote").join(if _args.is_empty() {
+                "Portable"
+            } else {
+                "Setup"
+            }).join(env!("CARGO_PKG_VERSION"));
+            dir.join(app_dir_name(&reader.exe))""", "versioned_extraction")
+    patch(pack, """    let mut cmd = Command::new(path);
+    cmd.args(args);""", """    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    {
+        cmd.env_remove("BURGER_PORTABLE_LAUNCHER");
+        if args.is_empty() && exe.is_absolute() {
+            cmd.env("BURGER_PORTABLE_LAUNCHER", &exe);
+        }
+    }
+    cmd.args(args);""", "remember_outer_exe")
+    # Stop before launching an old/partially extracted program if a file was
+    # locked, the directory was read-only, or extraction ran out of space.
+    patch("libs/portable/src/bin_reader.rs",
+          "    pub fn write_to_file(&self, prefix: &Path) {",
+          "    pub fn write_to_file(&self, prefix: &Path) -> std::io::Result<()> {", "write_result")
+    patch("libs/portable/src/bin_reader.rs", """                println!("skip {}", &self.path);
+                return;""", """                println!("skip {}", &self.path);
+                return Ok(());""", "skip_matching")
+    patch("libs/portable/src/bin_reader.rs", """        let _ = fs::write(p, self.decompress());""",
+          """        let bytes = self.decompress();
+        if format!("{:x}", md5::compute(&bytes)).as_bytes() != self.md5_code {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid package file"));
+        }
+        fs::write(p, bytes)""", "fail_closed")
+    patch(pack, "        file.write_to_file(&dir);", """        if let Err(err) = file.write_to_file(&dir) {
+            eprintln!("Burger Remote extraction failed: {err}");
+            return None;
+        }""", "no_partial_launch")
+
+    # The launcher is gone by the time its extracted GUI checks for updates.
+    # Only replace a byte-for-byte official signed launcher, never the running
+    # program or a user-provided target. No UAC, external shell or taskkill.
+    anchor = "fn create_download_temp_file(final_path: &Path) -> ResultType<(std::fs::File, PathBuf)> {"
+    patch("src/updater/download.rs", anchor, r"""#[cfg(windows)]
+mod burger_launcher {
+    use std::{
+        ffi::OsStr,
+        fs::{File, OpenOptions},
+        io::{self, Read},
+        os::windows::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}},
+        path::Path,
+    };
+    use crate::update_hash::verify_sha256_reader;
+
+    fn checked_file(path: &Path) -> io::Result<File> {
+        // Reject reparse points, device paths and alternate data streams.
+        use std::path::{Component, Prefix};
+        let local = matches!(path.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+        if !local || !path.is_absolute() || path.components().any(|c| match c {
+            Component::ParentDir => true,
+            Component::Normal(s) => s.to_string_lossy().contains(':'),
+            _ => false,
+        }) || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let f = OpenOptions::new().read(true).share_mode(1 | 4) // read and delete, deny writers
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(path)?;
+        let m = f.metadata()?;
+        if !m.is_file() || m.file_attributes() & 0x400 != 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(f)
+    }
+
+    fn matches_file(f: &mut File, size: u64, hash: &str) -> io::Result<bool> {
+        Ok(f.metadata()?.len() == size && verify_sha256_reader(f, hash).is_ok())
+    }
+
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(Some(0)).collect()
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReplaceFileW(target: *const u16, replacement: *const u16, backup: *const u16,
+            flags: u32, exclude: *mut std::ffi::c_void, reserved: *mut std::ffi::c_void) -> i32;
+    }
+
+    // Keep the original file in place until the full replacement is verified.
+    // ReplaceFileW retains its DACL and alternate streams (including Zone.Identifier).
+    pub(super) fn replace(target: &Path, download: &Path, before: (u64, &str),
+                          after: (u64, &str), nonce: u64) -> io::Result<()> {
+        let mut old = checked_file(target)?;
+        if matches_file(&mut old, after.0, after.1)? { return Ok(()); }
+        if !matches_file(&mut old, before.0, before.1)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut src = checked_file(download)?;
+        let tmp = target.with_file_name(format!(".burger-update-{}-{nonce:016x}.tmp", std::process::id()));
+        let mut output = OpenOptions::new().read(true).write(true).share_mode(0)
+            .create_new(true).open(&tmp)?;
+        let result = (move || -> io::Result<()> {
+            if io::copy(&mut (&mut src).take(after.0.saturating_add(1)), &mut output)? != after.0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            output.sync_all()?;
+            if !matches_file(&mut output, after.0, after.1)? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        })();
+        let result = result.and_then(|()| {
+            let mut current = checked_file(target)?;
+            if !matches_file(&mut current, before.0, before.1)? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let (a, b) = (wide(target.as_os_str()), wide(tmp.as_os_str()));
+            let ok = unsafe { ReplaceFileW(a.as_ptr(), b.as_ptr(), std::ptr::null(), 0,
+                                           std::ptr::null_mut(), std::ptr::null_mut()) };
+            if ok == 0 { return Err(io::Error::last_os_error()); }
+            let mut updated = checked_file(target)?;
+            if !matches_file(&mut updated, after.0, after.1)? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        });
+        if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+        result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        fn hash(b: &[u8]) -> String {
+            crate::update_hash::sha256_reader_hex(&mut io::Cursor::new(b)).unwrap()
+        }
+        #[test]
+        fn portable_reopen_reads_new_bytes_and_never_replaces_another_file() {
+            let dir = std::env::temp_dir().join(format!("burger-reopen-test-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let exe = dir.join("汉堡 远程 (1).exe");
+            let download = dir.join("new.exe");
+            let (v1, v2) = (b"one", b"two");
+            let (h1, h2) = (hash(v1), hash(v2));
+            let a = (3, h1.as_str());
+            let b = (3, h2.as_str());
+            fs::write(&exe, v1).unwrap();
+            fs::write(&download, v2).unwrap();
+            for bad in [(4, h2.as_str()), (2, h2.as_str()), (3, h1.as_str())] {
+                assert!(replace(&exe, &download, a, bad, 1).is_err() || bad == a);
+                assert_eq!(fs::read(&exe).unwrap(), v1);
+            }
+            fs::write(&download, b"bad").unwrap();
+            assert!(replace(&exe, &download, a, b, 2).is_err());
+            fs::write(&download, v2).unwrap();
+            fs::write(&exe, b"xyz").unwrap();
+            assert!(replace(&exe, &download, a, b, 3).is_err());
+            assert_eq!(fs::read(&exe).unwrap(), b"xyz");
+            fs::write(&exe, v1).unwrap();
+            let lock = OpenOptions::new().read(true).share_mode(1).open(&exe).unwrap();
+            assert!(replace(&exe, &download, a, b, 4).is_err());
+            drop(lock);
+            assert_eq!(fs::read(&exe).unwrap(), v1);
+            replace(&exe, &download, a, b, 5).unwrap();
+            assert_eq!(fs::read(&exe).unwrap(), v2);
+            replace(&exe, &download, a, b, 6).unwrap();
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+            fs::remove_file(exe).unwrap();
+            fs::remove_file(download).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn burger_replace_launcher(target: &Path, download: &Path,
+    old: &crate::update_metadata::VerifiedUpdateArtifact, new: &crate::update_metadata::VerifiedUpdateArtifact,
+) -> ResultType<()> {
+    burger_launcher::replace(target, download, (old.size, &old.sha256),
+        (new.size, &new.sha256), hbb_common::rand::random())?;
+    Ok(())
+}
+
+""" + anchor, "verified_replace")
+
+    # Resolve the signed descriptor for the original package independently
+    # of the pending download. Reusing the one-entry cache for both would
+    # accidentally invalidate the approved new URL.
+    anchor = "mod artifact;\nmod download;"
+    patch("src/updater.rs", anchor, anchor + r"""
+
+#[cfg(windows)]
+pub(crate) fn burger_portable_path() -> Option<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(std::env::var_os("BURGER_PORTABLE_LAUNCHER")?);
+    let name = std::env::var_os(crate::common::PORTABLE_APPNAME_RUNTIME_ENV_KEY)?;
+    if path.is_absolute() && path.file_name()? == name.as_os_str()
+        && !crate::platform::windows::is_cur_exe_the_installed() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn burger_update_portable(download_url: &str) -> hbb_common::ResultType<()> {
+    let Some(target) = burger_portable_path() else { hbb_common::bail!("Portable launcher missing"); };
+    if crate::platform::windows::is_root() || crate::platform::windows::is_elevated(None)? {
+        hbb_common::bail!("Run the portable launcher as a regular user");
+    }
+    let next = artifact::verified_update_artifact_for_download_url(download_url)?;
+    if hbb_common::get_version_number(&next.version) <= hbb_common::get_version_number(crate::VERSION)
+        || !next.url.ends_with("-windows-x86_64.exe") {
+        hbb_common::bail!("Expected newer Windows x64 executable");
+    }
+    let Some(download) = artifact::get_update_download_file_from_url(&next.url) else {
+        hbb_common::bail!("Invalid update path");
+    };
+    let page = format!("@ORIGIN@/releases/tag/{}", crate::VERSION);
+    let old = artifact::verified_update_artifact_from_release_page_url(
+        &page, &artifact::current_update_artifact_query(false))?;
+    if old.version != crate::VERSION || !old.url.ends_with("-windows-x86_64.exe") {
+        hbb_common::bail!("Not an official portable release");
+    }
+    download::burger_replace_launcher(&target, &download, &old, &next)?;
+    log::info!("Burger portable launcher updated to {} for next launch", next.version);
+    Ok(())
+}
+""".replace("@ORIGIN@", update_base_url), "validate_original")
+    # Native Windows selection must not probe an absent uninstall key for
+    # a portable copy, even if a separate installed copy exists on this PC.
+    patch(ffi, """    let update_msi = crate::platform::windows::is_msi_installed()? && !crate::is_custom_client();""",
+          """    let update_msi = crate::updater::burger_portable_path().is_none()
+        && crate::platform::windows::is_installed() && !crate::is_custom_client()
+        && crate::platform::windows::is_msi_installed()?;""", "format")
+    anchor = "pub fn main_get_common(key: String) -> String {"
+    patch(ffi, anchor, anchor + r"""
+    #[cfg(windows)]
+    {
+        if key == "burger-portable-launch" {
+            return crate::updater::burger_portable_path().is_some().to_string();
+        }
+        if key == "burger-latest-verified-url" {
+            // Refresh on click as well as startup. Do not let a stale banner
+            // select an intermediate version or trust a URL from the shell.
+            if let Err(e) = crate::common::do_check_software_update() {
+                log::warn!("Burger latest version unavailable: {e}");
+                return "error:check".to_owned();
+            }
+            let latest = crate::common::SOFTWARE_UPDATE_URL.lock().unwrap().clone();
+            if latest.is_empty() { return "current".to_owned(); }
+            return match verified_update_artifact_for_release_page_url(&latest) {
+                Ok(a) if hbb_common::get_version_number(&a.version)
+                    > hbb_common::get_version_number(crate::VERSION) => a.url,
+                _ => "error:verification".to_owned(),
+            };
+        }
+        if let Some(url) = key.strip_prefix("burger-portable-apply-") {
+            return match crate::updater::burger_update_portable(url) {
+                Ok(()) => "applied".to_owned(),
+                Err(e) => {
+                    log::warn!("Burger portable update failed: {e}");
+                    "error:portable".to_owned()
+                }
+            };
+        }
+    }""", "latest_verified")
+    patch(ffi, """    if key.starts_with("verified-download-url-") {""", """    if key.starts_with("verified-download-url-") || key == "burger-latest-verified-url"
+        || key.starts_with("burger-portable-apply-") {""", "no_sync_io")
+    patch("src/common.rs", """    if get_version_number(&latest_release_version) > get_version_number(crate::VERSION) {
+        #[cfg(feature = "flutter")]""", """    if get_version_number(&latest_release_version) > get_version_number(crate::VERSION) {
+        // Reads triggered by the event must see the same version as the URL.
+        *SOFTWARE_UPDATE_URL.lock().unwrap() = response_url.clone();
+        #[cfg(feature = "flutter")]""", "publish_before_event")
+    patch("src/common.rs", """        *SOFTWARE_UPDATE_URL.lock().unwrap() = response_url;
+    } else {
+        clear_software_update_url();""", """    } else {
+        clear_software_update_url();""", "avoid_stale_write")
+    # Ensure later installation attempts cannot overwrite newer bits using
+    # a file kept in a download directory while an old shell was open.
+    patch("src/common.rs", "    let latest_release_response: ResultType<_> = match client.post(&url).json(&request).send().await",
+          """    let latest_release_response: ResultType<_> = match client.post(&url)
+        .header("Cache-Control", "no-cache")
+        .timeout(std::time::Duration::from_secs(12)).json(&request).send().await""", "refresh_tag")
+    patch("src/common.rs", "                match client.post(&url).json(&request).send().await {",
+          """                match client.post(&url).header("Cache-Control", "no-cache")
+                    .timeout(std::time::Duration::from_secs(12)).json(&request).send().await {""", "refresh_tag_retry")
+    # Enable the new host-managed flow only for an official launcher. Keep
+    # installer semantics intact when the installed client opened normally.
+    patch(host, "  static const String _updateBaseUrl = '" + update_base_url + "';", r"""  static const _portableAutoKey = 'enable-burger-portable-auto-update';
+  late final bool _portableLauncher =
+      bind.mainGetCommonSync(key: 'burger-portable-launch') == 'true';
+  String _attemptedPortablePage = '';
+  String _appliedPortablePage = '';
+  DateTime _nextUpdateCheck = DateTime.now().add(const Duration(hours: 4));
+
+  bool get _autoPortable => _portableLauncher &&
+      mainGetLocalBoolOptionSync(kOptionEnableCheckUpdate) &&
+      mainGetLocalBoolOptionSync(_portableAutoKey);
+
+  void _checkPortableUpdate() {
+    if (!active || !_portableLauncher || _updatePhase != 'idle') return;
+    if (DateTime.now().isAfter(_nextUpdateCheck)) {
+      _nextUpdateCheck = DateTime.now().add(const Duration(hours: 4));
+      if (mainGetLocalBoolOptionSync(kOptionEnableCheckUpdate)) {
+        bind.mainGetSoftwareUpdateUrl();
+      }
+    }
+    final page = stateGlobal.updateUrl.value;
+    if (page.isNotEmpty && _autoPortable && _appliedPortablePage.isEmpty &&
+        page != _attemptedPortablePage) {
+      _beginUpdate(page, automatic: true);
+    }
+  }""", "auto_settings")
+    patch(host, "      _timer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());",
+          """      _timer = Timer.periodic(const Duration(seconds: 2), (_) {
+        _checkPortableUpdate();
+        _refresh();
+      });""", "auto_tick")
+    patch(host, "    (kOptionAllowAutoUpdate, '自动安装更新', true),",
+          """    (kOptionAllowAutoUpdate, '自动安装更新', true),
+    (_portableAutoKey, '自动更新便携版（下次打开生效）', false),""", "show_toggle")
+    patch(host, "        if (key == kOptionAllowAutoUpdate && !installed) {",
+          """        if ((key == kOptionAllowAutoUpdate && (!installed || _portableLauncher)) ||
+            (key == _portableAutoKey && !_portableLauncher)) {""", "toggle_mode")
+    patch(host, """  void _beginUpdate(String releasePage) {
+    if (_updatePhase != 'idle' && _updatePhase != 'error') return;
+    final epoch = ++_updateEpoch;""", """  void _beginUpdate(String releasePage, {bool automatic = false}) {
+    if (_updatePhase != 'idle' && _updatePhase != 'error') return;
+    if (_portableLauncher) _attemptedPortablePage = releasePage;
+    final epoch = ++_updateEpoch;""", "serialize_update")
+    patch(host, """_downloadUpdate(epoch, releasePage)""", """_downloadUpdate(epoch, automatic)""", "auto_mode")
+    patch(host, """Future<void> _downloadUpdate(int epoch, String releasePage) async {""",
+          """Future<void> _downloadUpdate(int epoch, bool automatic) async {""", "auto_arg")
+    patch(host, """      final url = await bind.mainGetCommon(
+        key: 'verified-download-url-$releasePage',
+      );
+      if (!current()) return;
+      final uri = Uri.tryParse(url);""",
+          """      final url = await bind.mainGetCommon(key: 'burger-latest-verified-url');
+      if (!current()) return;
+      if (url == 'current') {
+        _setUpdate('idle');
+        return;
+      }
+      if (_portableLauncher && stateGlobal.updateUrl.value.isNotEmpty) {
+        _attemptedPortablePage = stateGlobal.updateUrl.value;
+      }
+      final uri = Uri.tryParse(url);""", "refresh_on_click")
+    patch(host, """          _readyUpdateUrl = url;
+          _setUpdate('ready', percent: 100);""", """          if (_portableLauncher) {
+            if (automatic && !_autoPortable) {
+              _setUpdate('idle');
+              return;
+            }
+            failure = '无法替换原 EXE，请确认文件可写并用普通权限运行';
+            _setUpdate('installing', percent: 100);
+            final result = await bind.mainGetCommon(key: 'burger-portable-apply-$url');
+            if (!current()) return;
+            if (result != 'applied') throw StateError('portable');
+            _appliedPortablePage = _attemptedPortablePage;
+            _setUpdate('applied', percent: 100);
+            return;
+          }
+          _readyUpdateUrl = url;
+          _setUpdate('ready', percent: 100);""", "apply_outer")
+    patch(host, """    if (_updatePhase != 'ready' || url == null || !bind.mainIsInstalled()) {""",
+          """    if (_portableLauncher || _updatePhase != 'ready' ||
+        url == null || !bind.mainIsInstalled()) {""", "no_install_for_portable")
+    anchor = "      // Only errors are sent as global events. A successful installation"
+    patch(host, anchor, """      final latest = await bind.mainGetCommon(key: 'burger-latest-verified-url');
+      if (!active || epoch != _updateEpoch) return;
+      if (latest != url) {
+        if (latest == 'current') {
+          _setUpdate('idle');
+        } else if (latest.startsWith('http://') || latest.startsWith('https://')) {
+          _setUpdate('idle');
+          _beginUpdate(stateGlobal.updateUrl.value);
+        } else {
+          _setUpdate('error', error: '无法验证最新版本，请重试');
+        }
+        return;
+      }
+""" + anchor, "refresh_before_install")
+    patch(host, """          if (bind.mainIsInstalled()) {
+            _beginUpdate(stateGlobal.updateUrl.value);
+          } else {
+            final ver = bind.mainGetNewVersion();
+            final uri = Uri.parse(
+              '$_updateBaseUrl/releases/download/$ver/BurgerRemote-$ver-windows-x86_64.exe',
+            );
+            await gpui_url.launchUrl(uri);
+            reply['text'] = '已打开新版本下载链接';
+          }""", """          if (_portableLauncher || bind.mainIsInstalled()) {
+            _beginUpdate(stateGlobal.updateUrl.value);
+          } else {
+            reply.addAll({'error': true, 'text': '请从下载的 Burger Remote EXE 启动更新'});
+          }""", "no_browser")
+    patch("flutter/lib/main.dart", "import 'package:url_launcher/url_launcher.dart' as gpui_url;\n", "", "remove_unused_import")
+    patch(host, """        'installed': installed,""", """        'installed': installed,
+        'portable_update': _portableLauncher,""", "mode_snapshot")
+    patch(host, """            stateGlobal.updateUrl.value.isEmpty ? '' : bind.mainGetNewVersion(),""",
+          """            stateGlobal.updateUrl.value.isEmpty ||
+            (_appliedPortablePage.isNotEmpty && _updatePhase != 'applied')
+                ? '' : bind.mainGetNewVersion(),""", "dismiss_applied")
+    patch(host, """          final result = await triggerManualUpdateCheck();
+          reply['error'] = result == null;""", """          if (_appliedPortablePage.isNotEmpty) {
+            reply['text'] = '原 EXE 已更新，退出后重新打开即可';
+            break;
+          }
+          final result = await triggerManualUpdateCheck();
+          reply['error'] = result == null;""", "no_repeat_prompt")
+
+    patch(ui, "    Ready,\n    Installing,\n    Error,", "    Ready,\n    Installing,\n    Applied,\n    Error,", "applied_phase")
+    patch(ui, """            Self::Installing | Self::Idle => (None, None),""", """            Self::Applied => (Some(("知道了", "update_close")), None),
+            Self::Installing | Self::Idle => (None, None),""", "applied_action")
+    patch(ui, "    installed: bool,", "    installed: bool,\n    portable_update: bool,", "portable_state")
+    patch(ui, """        if self.installed { self.update_phase } else { UpdatePhase::Idle }""",
+          """        if self.portable_update {
+            // Portable updates never launch the system installer.
+            if self.update_phase == UpdatePhase::Ready { UpdatePhase::Idle } else { self.update_phase }
+        } else if self.installed { self.update_phase } else { UpdatePhase::Idle }""", "portable_visibility")
+    patch(ui, """        if !self.state.installed {
+            return UpdatePhase::Idle;
+        }""", """        if !self.state.installed && !self.state.portable_update {
+            return UpdatePhase::Idle;
+        }""", "progress_visibility")
+    patch(ui, """            UpdatePhase::Installing => format!("正在安装{suffix}"),""",
+          """            UpdatePhase::Installing if self.portable_update => format!("正在更新便携版{suffix}"),
+            UpdatePhase::Installing => format!("正在安装{suffix}"),
+            UpdatePhase::Applied => format!("原 EXE 已更新{suffix}，下次打开生效"),""", "applied_status")
+    patch(ui, """            UpdatePhase::Ready => icon("circle-check", 16., pal.good),""",
+          """            UpdatePhase::Ready | UpdatePhase::Applied => icon("circle-check", 16., pal.good),""", "applied_icon")
+    patch(ui, """if s.installed { "升级至" } else { "下载" }""",
+          """if s.installed || s.portable_update { "升级至" } else { "下载" }""", "about_button")
+    patch(ui, """if self.state.installed { "更新" } else { "下载" }""",
+          """if self.state.installed || self.state.portable_update { "更新" } else { "下载" }""", "banner_button")
+    anchor = """        assert_eq!(portable.native_update(), Idle);"""
+    patch(ui, anchor, anchor + r"""
+        for installed in [true, false] {
+            for (phase, expected) in [("downloading", Downloading), ("ready", Idle),
+                                      ("installing", Installing), ("applied", Applied), ("error", Error)] {
+                let s: State = serde_json::from_value(json!({
+                    "installed":installed, "portable_update":true, "update_phase":phase
+                })).unwrap();
+                let flow = s.native_update();
+                assert_eq!(flow, expected);
+                assert_ne!(flow.actions().1.map(|v| v.1), Some("update_install"));
+                if flow == Applied {
+                    assert!(s.update_status(flow).contains("下次打开生效"));
+                    assert_eq!(flow.actions().0.map(|v| v.1), Some("update_close"));
+                }
+            }
+        }""", "test_visibility")
 
 
 # BEGIN GPUI DESKTOP
