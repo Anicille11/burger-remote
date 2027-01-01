@@ -3562,8 +3562,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.12").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "80").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.13").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "81").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -4991,6 +4991,9 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     # =========================================================================
     apply_high_bitrate_low_stutter_and_shortcut_fixes()
     apply_stream_monitor()
+    apply_burger_audio_sync()
+    apply_burger_video_pacing()
+    apply_burger_stream_latency()
 
     # =========================================================================
     # 9. Complete Burger Remote rebranding (UI i18n, Windows shortcuts/ARP/service, EXE & MSI)
@@ -9164,6 +9167,781 @@ class _BurgerChart extends CustomPainter {
       old.displayFps != displayFps;
 }""", "quality_chart")
 # END BURGER STREAM MONITOR
+
+
+def apply_burger_audio_sync() -> None:
+    """Keep live desktop sound near the decoded video while preserving voice and old peers."""
+    def patch(rel, old, new, label):
+        replace_exact(pathlib.Path(rel), old, new, "av_" + label)
+
+    proto = "libs/base/protos/message.proto"
+    client = "src/client.rs"
+    io = "src/client/io_loop.rs"
+    video = "src/server/video_service.rs"
+    sound = "src/server/audio_service.rs"
+
+    # An independent, monotonic host clock for both media types. Never alter
+    # codec PTS or compare wall clocks between machines. Zero means unavailable.
+    patch(proto, "  int32 display = 14;\n}",
+          "  int32 display = 14;\n  uint64 burger_media_ms = 101;\n}", "video_time")
+    patch(proto, "message AudioFrame { \n  bytes data = 1; \n}",
+          "message AudioFrame {\n  bytes data = 1;\n  uint64 burger_media_ms = 101;\n}", "audio_time")
+    patch("src/server.rs", "pub mod audio_service;",
+          """pub mod audio_service;
+
+pub(crate) fn burger_media_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}""", "host_clock")
+    patch(video, "    let first = *first_frame;",
+          """    let burger_media_ms = crate::server::burger_media_ms();
+    let first = *first_frame;""", "video_encoder_clock")
+    patch(video, "            vf.display = display as _;",
+          """            vf.display = display as _;
+            vf.burger_media_ms = burger_media_ms;""", "video_stamp")
+    patch(sound, "    if !encoder.should_encode(data) {",
+          """    let burger_media_ms = crate::server::burger_media_ms();
+    if !encoder.should_encode(data) {""", "audio_encoder_clock")
+    patch(sound, "                        msg_out.set_audio_frame(AudioFrame {\n                            data: data.into(),",
+          """                        msg_out.set_audio_frame(AudioFrame {
+                            burger_media_ms: burger_media_ms
+                                .saturating_sub(((n - 1 - i) as u64) * 10).max(1),
+                            data: data.into(),""", "android_audio_stamp")
+    patch(sound, "            msg_out.set_audio_frame(AudioFrame {\n                data: data.into(),",
+          """            msg_out.set_audio_frame(AudioFrame {
+                burger_media_ms,
+                data: data.into(),""", "desktop_audio_stamp")
+    patch("src/server/connection.rs", """                    if latency > 1000 {
+                        match &msg.union {
+                            Some(message::Union::AudioFrame(_)) => {""",
+          """                    let audio_limit_ms = if !conn.voice_calling && conn.is_authed_remote_conn() {
+                        100
+                    } else {
+                        1000
+                    };
+                    if latency > audio_limit_ms {
+                        match &msg.union {
+                            Some(message::Union::AudioFrame(_)) => {""", "drop_stale_desktop_sound")
+
+    patch(client, "/// Audio handler for the [`Client`].",
+          r"""// Per-connection phase reference. A missing timestamp, a frozen or
+// idle desktop, or a distant timestamp falls back to the bounded PCM policy.
+#[derive(Default)]
+pub struct BurgerAvClock {
+    video: Mutex<Option<(u64, std::time::Instant)>>,
+    voice: std::sync::atomic::AtomicBool,
+    #[cfg(not(target_os = "linux"))]
+    pcm: Mutex<Option<(std::sync::Weak<Mutex<ringbuf::HeapRb<f32>>>, usize)>>,
+}
+
+impl BurgerAvClock {
+    fn decoded(&self, stamp: u64) {
+        if stamp == 0 { return; }
+        let now = std::time::Instant::now();
+        let mut slot = self.video.lock().unwrap();
+        if let Some((last, when)) = *slot {
+            // Multiple display decoders may complete out of order.
+            if stamp < last && now.duration_since(when).as_millis() < 120 { return; }
+        }
+        *slot = Some((stamp, now));
+    }
+
+    fn target_ms(&self, audio: u64) -> usize {
+        if audio == 0 { return 36; }
+        let Some((video, when)) = *self.video.lock().unwrap() else { return 36; };
+        let aged = when.elapsed().as_millis() as u64;
+        if aged > 120 || audio.abs_diff(video) > 250 { return 36; }
+        // A small tolerance covers encoder framing and callback granularity.
+        // Do not make audio wait for a stalled video decoder.
+        let lead = audio as i128 - video as i128 - aged.min(20) as i128;
+        (32 + lead).clamp(20, 55) as usize
+    }
+
+    pub(crate) fn audio_ms(&self) -> Option<u32> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            if self.voice.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+            let (weak, rate) = self.pcm.try_lock().ok()?.clone()?;
+            let queue = weak.upgrade()?;
+            let count = queue.try_lock().ok()?.occupied_len();
+            return Some(((count * 1000 + rate / 2) / rate.max(1)) as u32);
+        }
+        #[cfg(target_os = "linux")]
+        None
+    }
+}
+
+/// Audio handler for the [`Client`].""", "session_clock")
+    patch(io, "    audio_sender: MediaSender,",
+          """    audio_sender: MediaSender,
+    burger_av: Arc<crate::client::BurgerAvClock>,""", "session_av")
+    patch(io, """        Self {
+            handler,
+            audio_sender: crate::client::start_audio_thread(),""",
+          """        let burger_av = Arc::new(crate::client::BurgerAvClock::default());
+        Self {
+            handler,
+            audio_sender: crate::client::start_audio_thread_with_clock(Some(burger_av.clone())),
+            burger_av,""", "audio_session")
+    patch(io, """                    if !self.handler.lc.read().unwrap().disable_audio.v {
+                        self.audio_sender""",
+          """                    if !self.handler.lc.read().unwrap().disable_audio.v {
+                        self.burger_av.voice.store(self.stop_voice_call_sender.is_some(),
+                            std::sync::atomic::Ordering::Relaxed);
+                        self.audio_sender""", "voice_preserve")
+    patch(io, """        crate::client::start_video_thread(
+            self.handler.clone(),""",
+          """        crate::client::start_video_thread(
+            self.handler.clone(),
+            self.burger_av.clone(),""", "video_session")
+    patch(client, """pub fn start_video_thread<F, T>(
+    session: Session<T>,""",
+          """pub fn start_video_thread<F, T>(
+    session: Session<T>,
+    burger_av: Arc<BurgerAvClock>,""", "decoder_clock")
+    patch(client, """                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                                Ok(true) => {
+                                    video_callback(""",
+          """                            let burger_stamp = vf.burger_media_ms;
+                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                                Ok(true) => {
+                                    burger_av.decoded(burger_stamp);
+                                    video_callback(""", "decoded_reference")
+    patch(client, "pub fn start_audio_thread() -> MediaSender {",
+          """pub fn start_audio_thread() -> MediaSender {
+    start_audio_thread_with_clock(None)
+}
+
+fn start_audio_thread_with_clock(av: Option<Arc<BurgerAvClock>>) -> MediaSender {""",
+          "voice_thread")
+    patch(client, "                        audio_handler.handle_frame(*af);",
+          """                        if let Some(clock) = av.as_deref()
+                            .filter(|clock| !clock.voice.load(std::sync::atomic::Ordering::Relaxed)) {
+                            audio_handler.handle_timed_frame(*af, Some(clock));
+                        } else {
+                            audio_handler.handle_frame(*af);
+                        }""", "remote_playback")
+    patch(client, "    pub fn handle_frame(&mut self, frame: AudioFrame) {",
+          """    pub fn handle_frame(&mut self, frame: AudioFrame) {
+        self.handle_timed_frame(frame, None);
+    }
+
+    fn handle_timed_frame(&mut self, frame: AudioFrame, clock: Option<&BurgerAvClock>) {""",
+          "timed_playback")
+    patch(client, "                self.audio_buffer.append_pcm(&buffer);",
+          """                if let Some(clock) = clock {
+                    let mut buffer = buffer;
+                    self.audio_buffer.append_desktop_pcm(&mut buffer, self.device_channel as usize,
+                        self.sample_rate.1 as usize, clock, frame.burger_media_ms);
+                } else {
+                    self.audio_buffer.append_pcm(&buffer);
+                }""", "desktop_queue")
+    patch(client, "    fn try_shrink(&mut self, having: usize) {",
+          r"""    fn append_desktop_pcm(&self, pcm: &mut [f32], channels: usize, hz: usize,
+                          clock: &BurgerAvClock, stamp: u64) {
+        if channels == 0 || hz == 0 { return; }
+        let frames = pcm.len() / channels;
+        if frames == 0 { return; }
+        let target = hz * clock.target_ms(stamp) / 1000;
+        {
+            let mut slot = clock.pcm.lock().unwrap();
+            *slot = Some((Arc::downgrade(&self.0), hz * channels));
+        }
+        // The real-time output callback never waits for either clock or PCM.
+        // Compress only surplus packets, without holding the PCM lock.
+        let queued = self.0.lock().unwrap().occupied_len() / channels;
+        let total = queued + frames;
+        let hard = (hz * 80 / 1000).max(target + hz * 32 / 1000);
+        let gently = total > target + hz * 10 / 1000 && total <= hard;
+        let kept = if gently && frames >= 67 {
+            // Spread ~1.5% catch-up across one block, preserving both endpoints
+            // and using identical phase on every output channel.
+            let out = frames - frames * 15 / 1000;
+            for i in 1..out {
+                let pos = i * (frames - 1);
+                let a = pos / (out - 1);
+                let b = (a + 1).min(frames - 1);
+                let w = (pos % (out - 1)) as f32 / (out - 1) as f32;
+                for ch in 0..channels {
+                    pcm[i * channels + ch] =
+                        pcm[a * channels + ch] * (1.0 - w) + pcm[b * channels + ch] * w;
+                }
+            }
+            out
+        } else {
+            frames
+        };
+        let mut queue = self.0.lock().unwrap();
+        let before = queue.occupied_len() / channels;
+        if before + kept > hard {
+            // Drop complete old frames only. The existing output writer fades
+            // over the discontinuity instead of jumping to the next sample.
+            let skip = before.saturating_sub(target.saturating_sub(kept));
+            if skip != 0 {
+                queue.skip(skip * channels);
+                self.signal_discontinuity();
+            }
+        }
+        queue.push_slice_overwrite(&pcm[..kept * channels]);
+    }
+
+    fn try_shrink(&mut self, having: usize) {""", "bounded_desktop_pcm")
+
+
+def apply_burger_video_pacing() -> None:
+    """Keep capture on a stable cadence without adding encoder work to the frame period."""
+    service = pathlib.Path("src/server/video_service.rs")
+
+    def patch(old, new, label):
+        replace_exact(service, old, new, "video13_" + label)
+
+    # One auto-reset high-resolution timer per video service. Older Windows
+    # versions fall back to the existing 1 ms clock request and sleep.
+    patch("struct VideoFrameController {", r"""#[cfg(windows)]
+struct BurgerFrameTimer(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl BurgerFrameTimer {
+    fn new() -> Self {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateWaitableTimerExW(
+                attrs: *const std::ffi::c_void, name: *const u16, flags: u32, access: u32,
+            ) -> *mut std::ffi::c_void;
+        }
+        const HIGH_RESOLUTION: u32 = 2;
+        const SYNCHRONIZE: u32 = 0x00100000;
+        const TIMER_MODIFY_STATE: u32 = 2;
+        Self(unsafe { CreateWaitableTimerExW(
+            std::ptr::null(), std::ptr::null(), HIGH_RESOLUTION, SYNCHRONIZE | TIMER_MODIFY_STATE,
+        ) })
+    }
+
+    fn wait(&self, time: Duration) -> bool {
+        if self.0.is_null() || time.is_zero() {
+            return false;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetWaitableTimer(
+                timer: *mut std::ffi::c_void, due: *const i64, period: i32,
+                callback: *const std::ffi::c_void, arg: *mut std::ffi::c_void, resume: i32,
+            ) -> i32;
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, timeout: u32) -> u32;
+        }
+        // Negative values are relative deadlines in 100 ns units.
+        let due = -((time.as_nanos() / 100).max(1) as i64);
+        unsafe {
+            SetWaitableTimer(self.0, &due, 0, std::ptr::null(), std::ptr::null_mut(), 0) != 0
+                && WaitForSingleObject(self.0, time.as_millis() as u32 + 2) == 0
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BurgerFrameTimer {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0); }
+        }
+    }
+}
+
+#[derive(Default)]
+struct BurgerVideoTiming {
+    capture: u32,
+    fetch: u32,
+    encoder_fps: u32,
+}
+
+struct VideoFrameController {""", "frame_timer")
+    patch("    static ref BURGER_MAX_ENCODE_MS: Arc<Mutex<HashMap<usize, u32>>> = Default::default();",
+          """    static ref BURGER_MAX_ENCODE_MS: Arc<Mutex<HashMap<usize, u32>>> = Default::default();
+    static ref BURGER_VIDEO_WAITS: Mutex<HashMap<usize, (u32, u32)>> = Default::default();""",
+          "wait_store")
+    patch("pub fn burger_max_encode_ms() -> HashMap<u32, u32> {",
+          """pub fn burger_capture_wait_ms() -> HashMap<u32, u32> {
+    BURGER_VIDEO_WAITS.lock().unwrap().iter()
+        .map(|(&idx, &(ms, _))| (idx as u32, ms)).collect()
+}
+
+pub fn burger_fetch_wait_ms() -> HashMap<u32, u32> {
+    BURGER_VIDEO_WAITS.lock().unwrap().iter()
+        .map(|(&idx, &(_, ms))| (idx as u32, ms)).collect()
+}
+
+pub fn burger_max_encode_ms() -> HashMap<u32, u32> {""", "wait_stats")
+    patch("        BURGER_MAX_ENCODE_MS.lock().unwrap().remove(&self.display_idx);",
+          """        BURGER_MAX_ENCODE_MS.lock().unwrap().remove(&self.display_idx);
+        BURGER_VIDEO_WAITS.lock().unwrap().remove(&self.display_idx);""", "clear_waits")
+    patch("    let mut burger_deadline = Instant::now();",
+          """    let burger_service_name = sp.name();
+    let mut burger_timing = BurgerVideoTiming::default();
+    #[cfg(windows)]
+    let burger_timer = BurgerFrameTimer::new();
+    let mut burger_deadline = Instant::now();""", "pacing_state")
+    patch("""            &mut burger_max_encode_ms,
+            &mut second_instant,
+            display_idx,
+            &sp.name(),""",
+          """            &mut burger_max_encode_ms,
+            &mut burger_timing,
+            &mut second_instant,
+            display_idx,
+            &burger_service_name,""", "timing_arg")
+    patch("""    max_encode_ms: &mut u32,
+    second_instant: &mut Instant,""",
+          """    max_encode_ms: &mut u32,
+    timing: &mut BurgerVideoTiming,
+    second_instant: &mut Instant,""", "timing_param")
+
+    # The graphics driver can block when reconfiguring an encoder. The socket
+    # writer and other displays also use VIDEO_QOS, so release it first.
+    patch("""    allow_err!(encoder.set_framerate(video_qos.highest_fps().clamp(30, 144)));
+    if *ratio != video_qos.ratio() {
+        *ratio = video_qos.ratio();
+        if encoder.support_changing_quality() {
+            allow_err!(encoder.set_quality(*ratio));
+            video_qos.store_bitrate(encoder.bitrate());
+        } else {
+            // Now only vaapi doesn't support changing quality
+            if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {
+                log::info!("switch to change quality");
+                bail!("SWITCH");
+            }
+        }
+    }""",
+          """    let encoder_fps = video_qos.highest_fps().clamp(30, 144);
+    let target = video_qos.ratio();
+    let switch_quality = *ratio != target && !video_qos.in_vbr_state()
+        && !video_qos.latest_quality().is_custom();""", "snapshot_qos")
+    patch("""        BURGER_CAPTURE_FPS.lock().unwrap().insert(display_idx, cap_fps);
+        BURGER_MAX_ENCODE_MS.lock().unwrap().insert(display_idx, enc_peak);
+        video_qos.update_display_data(&name, *send_counter);
+        *send_counter = 0;
+    }
+    drop(video_qos);
+    Ok(())""",
+          """        video_qos.update_display_data(name, *send_counter);
+        *send_counter = 0;
+        drop(video_qos);
+        let waits = (std::mem::take(&mut timing.capture), std::mem::take(&mut timing.fetch));
+        BURGER_CAPTURE_FPS.lock().unwrap().insert(display_idx, cap_fps);
+        BURGER_MAX_ENCODE_MS.lock().unwrap().insert(display_idx, enc_peak);
+        BURGER_VIDEO_WAITS.lock().unwrap().insert(display_idx, waits);
+    } else {
+        drop(video_qos);
+    }
+    if timing.encoder_fps != encoder_fps {
+        allow_err!(encoder.set_framerate(encoder_fps));
+        timing.encoder_fps = encoder_fps;
+    }
+    if *ratio != target {
+        *ratio = target;
+        if encoder.support_changing_quality() {
+            allow_err!(encoder.set_quality(target));
+            let bitrate = encoder.bitrate();
+            VIDEO_QOS.lock().unwrap().store_bitrate(bitrate);
+        } else if switch_quality {
+            log::info!("switch to change quality");
+            bail!("SWITCH");
+        }
+    }
+    Ok(())""", "publish_waits")
+
+    # Limit DXGI to the unused part of this slot. Portable capture passes
+    # its timeout through shared memory as the producer frame rate instead.
+    patch("        let res = match c.frame(spf) {",
+          """        let capture_start = Instant::now();
+        #[cfg(windows)]
+        let capture_timeout = if vs.source.is_monitor() && !last_portable_service_running && !c.is_gdi() {
+            (burger_deadline + spf).saturating_duration_since(capture_start)
+                .clamp(Duration::from_millis(1), spf)
+        } else {
+            spf
+        };
+        #[cfg(not(windows))]
+        let capture_timeout = spf;
+        let res = match {
+            let frame = c.frame(capture_timeout);
+            burger_timing.capture = burger_timing.capture.max(capture_start.elapsed().as_millis() as u32);
+            frame
+        } {""", "capture_budget")
+    patch("""                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    static_refresh.on_frame(&frame);
+                    let enc_start = Instant::now();""",
+          """                    let enc_start = Instant::now();
+                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    static_refresh.on_frame(&frame);""", "include_conversion")
+    patch("""        self.rt.block_on(async {
+            let mut receiver_guard = receiver.lock().await;""",
+          """        // On direct connections the writer may already have taken this frame.
+        // Consume ready acknowledgements without entering the runtime in that case.
+        if let Ok(mut ready) = receiver.try_lock() {
+            while let Ok((id, _)) = ready.try_recv() {
+                if self.send_conn_ids.contains(&id) {
+                    fetched_conn_ids.insert(id);
+                }
+            }
+            if fetched_conn_ids.len() >= self.send_conn_ids.len() {
+                return;
+            }
+        }
+        self.rt.block_on(async {
+            let mut receiver_guard = receiver.lock().await;""", "ready_ack")
+    patch("        while wait_begin.elapsed().as_millis() < timeout_millis as _ {",
+          """        while !frame_controller.send_conn_ids.is_empty()
+            && wait_begin.elapsed().as_millis() < timeout_millis as _
+        {""", "skip_empty_wait")
+    patch("""        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+
+        burger_deadline += spf;
+        let end = Instant::now();
+        if end > burger_deadline {
+            // Do not replay missed slots after a stall or an idle screen.
+            burger_deadline = end;
+        } else {
+            let remaining = burger_deadline.duration_since(end);
+            if remaining > Duration::from_millis(1) {
+                std::thread::sleep(remaining - Duration::from_micros(850));
+            }
+            while Instant::now() < burger_deadline {
+                std::thread::yield_now();
+            }
+        }""",
+          """        if !frame_controller.send_conn_ids.is_empty() {
+            burger_timing.fetch = burger_timing.fetch.max(wait_begin.elapsed().as_millis() as u32);
+            DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        }
+
+        // Keep the absolute phase through small overshoots. No backlog is
+        // replayed after a real stall, and the next slot is never < half a frame.
+        burger_deadline += spf;
+        let end = Instant::now();
+        if end.saturating_duration_since(burger_deadline) >= spf / 2 {
+            burger_deadline = end;
+        } else if end < burger_deadline {
+            #[cfg(windows)]
+            let waited = burger_timer.wait(
+                burger_deadline.duration_since(end).saturating_sub(Duration::from_micros(120)),
+            );
+            #[cfg(not(windows))]
+            let waited = false;
+            if !waited {
+                let remaining = burger_deadline.saturating_duration_since(Instant::now());
+                if remaining > Duration::from_millis(1) {
+                    std::thread::sleep(remaining - Duration::from_micros(600));
+                }
+            }
+            while Instant::now() < burger_deadline {
+                std::thread::yield_now();
+            }
+        }""", "stable_phase")
+
+    # Hardware encoders do not accept I444 input. Skip this per-frame peer
+    # map lock entirely for them and inspect borrowed entries for VP9/AV1.
+    replace_exact(pathlib.Path("libs/scrap/src/common/codec.rs"),
+        """    pub fn use_i444(config: &EncoderCfg) -> bool {
+        let decodings = PEER_DECODINGS.lock().unwrap().clone();""",
+        """    pub fn use_i444(config: &EncoderCfg) -> bool {
+        #[cfg(feature = "hwcodec")]
+        if matches!(config, EncoderCfg::HWRAM(_)) {
+            return false;
+        }
+        #[cfg(feature = "vram")]
+        if matches!(config, EncoderCfg::VRAM(_)) {
+            return false;
+        }
+        let decodings = PEER_DECODINGS.lock().unwrap();""", "video13_skip_hw_i444")
+
+
+def apply_burger_stream_latency() -> None:
+    """Avoid re-opening graphics devices during streaming. Expose actual stage timings."""
+    def patch(rel, old, new, label):
+        replace_exact(pathlib.Path(rel), old, new, "latency_" + label)
+
+    win = "src/platform/windows.rs"
+    display = "src/server/display_service.rs"
+    service = "src/server/video_service.rs"
+    conn = "src/server/connection.rs"
+    io = "src/client/io_loop.rs"
+    qos = "src/server/video_qos.rs"
+
+    patch(win, """pub fn desktop_changed() -> bool {
+    unsafe { inputDesktopSelected() == FALSE }
+}""", r"""pub fn desktop_changed() -> bool {
+    // This must inspect the calling capture thread, not the display worker.
+    unsafe {
+        let desktop = GetThreadDesktop(winapi::um::processthreadsapi::GetCurrentThreadId());
+        let mut active: BOOL = FALSE;
+        if !desktop.is_null() && GetUserObjectInformationW(
+            desktop as HANDLE, UOI_IO as i32, (&mut active as *mut BOOL).cast(),
+            mem::size_of::<BOOL>() as DWORD, null_mut(),
+        ) != FALSE {
+            return active == FALSE;
+        }
+        inputDesktopSelected() == FALSE
+    }
+}
+
+pub(crate) type BurgerLayout = Vec<(String, usize, i32, i32, i32, i32, u32)>;
+
+pub(crate) fn burger_layout() -> Option<BurgerLayout> {
+    unsafe extern "system" fn monitor(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let mut m: MONITORINFOEXW = mem::zeroed();
+        m.cbSize = mem::size_of::<MONITORINFOEXW>() as DWORD;
+        if GetMonitorInfoW(h, (&mut m as *mut MONITORINFOEXW).cast()) == FALSE {
+            return FALSE;
+        }
+        let r = m.rcMonitor;
+        let len = m.szDevice.iter().position(|&v| v == 0).unwrap_or(m.szDevice.len());
+        let name = String::from_utf16_lossy(&m.szDevice[..len]);
+        (*(data as *mut BurgerLayout)).push((name, h as usize, r.left, r.top, r.right, r.bottom, m.dwFlags));
+        TRUE
+    }
+    let mut layout = BurgerLayout::new();
+    let ok = unsafe { EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(monitor),
+        (&mut layout as *mut BurgerLayout) as LPARAM) };
+    if ok == FALSE || layout.is_empty() { return None; }
+    layout.sort_unstable();
+    Some(layout)
+}""", "thread_desktop_topology")
+
+    patch(display, """fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
+    while sp.ok() {""", r"""#[cfg(windows)]
+lazy_static::lazy_static! {
+    static ref BURGER_HZ: Mutex<HashMap<u32, u32>> = Default::default();
+}
+
+#[cfg(windows)]
+pub(super) fn burger_panel_hz() -> HashMap<u32, u32> {
+    BURGER_HZ.try_lock().map(|v| v.clone()).unwrap_or_default()
+}
+
+fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
+    #[cfg(windows)]
+    let mut previous_layout = None;
+    #[cfg(windows)]
+    let mut last_hz: Option<std::time::Instant> = None;
+    while sp.ok() {""", "background_display_state")
+    patch(display, """        if let Some(msg_out) = check_get_displays_changed_msg() {
+            sp.send(msg_out);""", r"""        #[cfg(not(windows))]
+        let changed = check_get_displays_changed_msg();
+        #[cfg(windows)]
+        let changed = {
+            // Preserve the service's hotplug polling interval, but avoid spinning
+            // up a DXGI factory and walking every adapter when nothing changed.
+            let layout = crate::platform::windows::burger_layout();
+            let refresh = layout.is_none() || layout != previous_layout ||
+                !SYNC_DISPLAYS.lock().unwrap().is_synced ||
+                TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed);
+            let msg = if refresh {
+                match try_get_displays() {
+                    Ok(displays) => {
+                        check_update_displays(&displays);
+                        previous_layout = if displays.is_empty() { None } else { layout };
+                        get_displays_msg()
+                    }
+                    Err(_) => { previous_layout = None; None }
+                }
+            } else {
+                get_displays_msg()
+            };
+            if refresh || last_hz.map_or(true, |at| at.elapsed() >= Duration::from_secs(2)) {
+                let displays = get_sync_displays();
+                let hz = displays.iter().enumerate().filter_map(|(idx, d)|
+                    crate::platform::windows::burger_refresh_rate(&d.name)
+                        .map(|value| (idx as u32, value))).collect();
+                *BURGER_HZ.lock().unwrap() = hz;
+                last_hz = Some(std::time::Instant::now());
+            }
+            msg
+        };
+        if let Some(msg_out) = changed {
+            sp.send(msg_out);""", "avoid_dxgi_polling")
+    patch(conn, """                                for (idx, d) in display_service::get_sync_displays().iter().enumerate() {
+                                    if let Some(hz) = crate::platform::windows::burger_refresh_rate(&d.name) {
+                                        probe.burger_panel_hz.insert(idx as u32, hz);
+                                    }
+                                }""", """                                probe.burger_panel_hz = display_service::burger_panel_hz();""", "no_driver_probe_on_writer")
+
+    patch("libs/base/protos/message.proto", "  uint32 burger_tcp_loss_events_plus_one = 108;",
+          """  uint32 burger_tcp_loss_events_plus_one = 108;
+  map<uint32, uint32> burger_capture_wait_ms = 109;
+  map<uint32, uint32> burger_fetch_wait_ms = 110;
+  map<uint32, uint32> burger_send_ms = 111;
+  map<uint32, uint32> burger_checks_ms = 112;
+  map<uint32, uint32> burger_source_gap_ms = 113;""", "video_stages")
+    patch(service, "    static ref BURGER_MAX_ENCODE_MS: Arc<Mutex<HashMap<usize, u32>>> = Default::default();",
+          """    static ref BURGER_MAX_ENCODE_MS: Arc<Mutex<HashMap<usize, u32>>> = Default::default();
+    static ref BURGER_CHECKS: Mutex<HashMap<usize, (u32, u32)>> = Default::default();""", "controls")
+    patch(service, "pub fn burger_max_encode_ms() -> HashMap<u32, u32> {", """pub fn burger_checks() -> (HashMap<u32, u32>, HashMap<u32, u32>) {
+    let values = BURGER_CHECKS.lock().unwrap();
+    (values.iter().map(|(&d, &(ms, _))| (d as u32, ms)).collect(),
+     values.iter().filter_map(|(&d, &(_, ms))| (ms > 0).then_some((d as u32, ms))).collect())
+}
+
+pub fn burger_max_encode_ms() -> HashMap<u32, u32> {""", "controls_getter")
+    patch(service, "        BURGER_MAX_ENCODE_MS.lock().unwrap().remove(&self.display_idx);",
+          """        BURGER_MAX_ENCODE_MS.lock().unwrap().remove(&self.display_idx);
+        BURGER_CHECKS.lock().unwrap().remove(&self.display_idx);""", "controls_clean")
+    patch(service, """    while sp.ok() {
+        #[cfg(windows)]
+        check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;""",
+          """    let mut burger_check_clock = Instant::now();
+    let mut burger_pre_peak = 0u32;
+    let mut burger_source_gap = 0u32;
+    let mut burger_last_source: Option<Instant> = None;
+    while sp.ok() {
+        let burger_pre_start = Instant::now();
+        #[cfg(windows)]
+        check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;""", "controls_start")
+    patch(service, """        frame_controller.reset();
+
+        let time = now - start;""",
+          """        frame_controller.reset();
+        burger_pre_peak = burger_pre_peak.max(burger_pre_start.elapsed().as_millis() as u32);
+        if burger_check_clock.elapsed() >= Duration::from_secs(1) {
+            BURGER_CHECKS.lock().unwrap().insert(display_idx, (burger_pre_peak, burger_source_gap));
+            burger_pre_peak = 0;
+            burger_source_gap = 0;
+            burger_check_clock = Instant::now();
+        }
+
+        let time = now - start;""", "controls_peak")
+    patch(service, "                    burger_capture_counter += 1;", """                    burger_capture_counter += 1;
+                    let captured_at = Instant::now();
+                    if let Some(prev) = burger_last_source.replace(captured_at) {
+                        let gap = captured_at.duration_since(prev).as_millis();
+                        if gap <= 500 { burger_source_gap = burger_source_gap.max(gap as u32); }
+                    }""", "source_gap")
+    patch(conn, "        let mut burger_window = Instant::now();", """        let mut burger_window = Instant::now();
+        let mut burger_send_ms = std::collections::HashMap::<u32, u32>::new();
+        let mut burger_slow_writes = 0u32;""", "writer_clock")
+    patch(conn, """                Some((instant, value)) = rx_video.recv() => {
+                    if !conn.video_ack_required {""",
+          """                Some((instant, value)) = rx_video.recv() => {
+                    let burger_write_start = Instant::now();
+                    if !conn.video_ack_required {""", "writer_start")
+    patch(conn, "                        *burger_sent.entry(vf.display as u32).or_default() += 1;",
+          """                        *burger_sent.entry(vf.display as u32).or_default() += 1;
+                        let ms = burger_write_start.elapsed().as_millis() as u32;
+                        let peak = burger_send_ms.entry(vf.display as u32).or_default();
+                        *peak = (*peak).max(ms);
+                        if ms >= 16 { burger_slow_writes = burger_slow_writes.saturating_add(1); }""", "writer_measure")
+    patch(conn, "                            probe.burger_max_encode_ms = video_service::burger_max_encode_ms();",
+          """                            probe.burger_max_encode_ms = video_service::burger_max_encode_ms();
+                            probe.burger_capture_wait_ms = video_service::burger_capture_wait_ms();
+                            probe.burger_fetch_wait_ms = video_service::burger_fetch_wait_ms();
+                            probe.burger_send_ms = std::mem::take(&mut burger_send_ms);
+                            (probe.burger_checks_ms, probe.burger_source_gap_ms) = video_service::burger_checks();""", "host_stages")
+    # Require repeated slow writes, not an isolated keyframe, before limiting bitrate.
+    patch(conn, "                            qos.burger_link_sample(id, ppm);",
+          """                            let backed_up = std::mem::take(&mut burger_slow_writes) >= 3;
+                            qos.burger_link_sample(id, ppm, backed_up);""", "writer_pressure")
+    patch(qos, "    pub fn burger_link_sample(&mut self, id: i32, ppm: Option<u32>) {",
+          "    pub fn burger_link_sample(&mut self, id: i32, ppm: Option<u32>, backed_up: bool) {", "pressure_arg")
+    patch(qos, "            Some(n) if n >= 15_000 => d.burger_loss_streak.saturating_add(1),",
+          "            _ if backed_up || ppm.is_some_and(|n| n >= 15_000) => d.burger_loss_streak.saturating_add(1),", "pressure_response")
+    patch("src/ui_session_interface.rs", '                    "encode": &t.burger_max_encode_ms,',
+          """                    "encode": &t.burger_max_encode_ms,
+                    "wait": &t.burger_capture_wait_ms,
+                    "fetch": &t.burger_fetch_wait_ms,
+                    "send_ms": &t.burger_send_ms,
+                    "check": &t.burger_checks_ms,
+                    "source_gap": &t.burger_source_gap_ms,""", "host_fields")
+    patch(io, '                                "gap": gaps,', """                                "gap": gaps,
+                                "audio_ms": self.burger_av.audio_ms(),""", "audio_queue")
+
+
+    # Arrival is measured on the receiving loop before touching the decode queue.
+    patch(io, "    burger_recv_count: Arc<std::sync::atomic::AtomicU32>,",
+          """    burger_last_recv: Option<Instant>,
+    burger_in_gap: u32,
+    burger_recv_count: Arc<std::sync::atomic::AtomicU32>,""", "arrival_state")
+    patch(io, "            burger_recv_count,\n            burger_drop_count,",
+          """            burger_last_recv: None,
+            burger_in_gap: 0,
+            burger_recv_count,
+            burger_drop_count,""", "arrival_init")
+    patch(io, "                burger_recv_count: Default::default(),",
+          """                burger_last_recv: None,
+                burger_in_gap: 0,
+                burger_recv_count: Default::default(),""", "arrival_test")
+    patch(io, "                    thread.burger_recv_count.fetch_add(1, Ordering::Relaxed);",
+          """                    thread.burger_recv_count.fetch_add(1, Ordering::Relaxed);
+                    let incoming = Instant::now();
+                    if let Some(last) = thread.burger_last_recv.replace(incoming) {
+                        let ms = incoming.duration_since(last).as_millis();
+                        if ms <= 500 { thread.burger_in_gap = thread.burger_in_gap.max(ms as u32); }
+                    }""", "arrival_time")
+    patch(io, "                            let local_stats = serde_json::json!({",
+          """                            let incoming: HashMap<_, _> = self.video_threads.iter_mut()
+                                .filter_map(|(&k, v)| {
+                                    let gap = std::mem::take(&mut v.burger_in_gap);
+                                    (gap != 0).then_some((k, gap))
+                                }).collect();
+                            let local_stats = serde_json::json!({
+                                "arrival": incoming,""", "arrival_report")
+    patch(io, """                            self.handler.update_quality_status(QualityStatus {
+                                burger_local: Some(local_stats.to_string()),""",
+          """                            if gaps.values().any(|&v| v >= 80) && recv.values().any(|&n| n >= 20) {
+                                log::debug!("Burger video interval: {}", local_stats);
+                            }
+                            self.handler.update_quality_status(QualityStatus {
+                                burger_local: Some(local_stats.to_string()),""", "stall_log")
+
+    model = "flutter/lib/models/model.dart"
+    overlay = "flutter/lib/common/widgets/overlay.dart"
+    patch(model, "  final int? selected, requested, cap, hz, queue, sent, target;",
+          """  final int? selected, requested, cap, hz, queue, sent, target;
+  final int? checksMs, captureMs, fetchMs, sendMs, sourceGapMs, arrivalMs, audioMs;""", "sample_fields")
+    patch(model, "      this.tcpRtt, this.renderMode, this.gapMs, this.encodeMs, this.lossEvents,",
+          """      this.tcpRtt, this.renderMode, this.gapMs, this.encodeMs, this.lossEvents,
+      this.checksMs, this.captureMs, this.fetchMs, this.sendMs, this.sourceGapMs, this.arrivalMs, this.audioMs,""", "sample_values")
+    patch(model, "      encodeMs: forDisplay(host['encode']),",
+          """      encodeMs: forDisplay(host['encode']),
+      checksMs: forDisplay(host['check']),
+      captureMs: forDisplay(host['wait']),
+      fetchMs: forDisplay(host['fetch']),
+      sendMs: forDisplay(host['send_ms']),
+      sourceGapMs: forDisplay(host['source_gap']),
+      arrivalMs: forDisplay(local['arrival']),
+      audioMs: number(local['audio_ms']),""", "ingest_stages")
+    patch(overlay, "final height = (bounds.height - 64).clamp(1.0, 304.0).toDouble();",
+          "final height = (bounds.height - 64).clamp(1.0, 343.0).toDouble();", "stage_height")
+    patch(overlay, "child: CustomPaint(size: const Size(326, 304), painter: _BurgerChart(",
+          "child: CustomPaint(size: const Size(326, 343), painter: _BurgerChart(", "stage_canvas")
+    patch(overlay, """    text('${t("目标", "Tgt")} $target', 313, 290, 10.5, _muted, align: 1, maxWidth: 78);""",
+          r"""    text('${t("目标", "Tgt")} $target', 313, 290, 10.5, _muted, align: 1, maxWidth: 78);
+    canvas.drawLine(const Offset(12, 301), const Offset(314, 301), ruler);
+    // Keep the worst stage timings visible through short stalls. Use the
+    // newest PCM depth rather than the maximum, so recovery is visible too.
+    int? recentPeak(int? Function(BurgerSample) value) {
+      if (last == null) return null;
+      int? peak;
+      for (final sample in samples.reversed) {
+        if (last.timeMs - sample.timeMs > 5000) break;
+        final n = value(sample);
+        if (n != null && (peak == null || n > peak)) peak = n;
+      }
+      return peak;
+    }
+    final stageNames = [t('取帧','Grab'), t('排队','Queue'), t('写入','Write'), t('音频','Audio'),
+        t('检查','Check'), t('源间隔','Source'), t('到帧','Arrival'), t('出帧','Output')];
+    final stageValues = [recentPeak((p) => p.captureMs), recentPeak((p) => p.fetchMs),
+        recentPeak((p) => p.sendMs), last?.audioMs, recentPeak((p) => p.checksMs),
+        recentPeak((p) => p.sourceGapMs), recentPeak((p) => p.arrivalMs), recentPeak((p) => p.gapMs)];
+    for (var i = 0; i < stageValues.length; i++) {
+      final n = stageValues[i];
+      final value = n == null ? '—' : '${n}ms';
+      text('${stageNames[i]} $value', cols[i % 4], i < 4 ? 313 : 330, 10,
+          n != null && n >= (i == 3 ? 80 : 50) ? _colors[2] : _light, maxWidth: 73);
+    }""", "stage_panel")
 
 
 # BEGIN GPUI DESKTOP
