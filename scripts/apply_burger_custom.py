@@ -3562,8 +3562,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.14").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "82").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.15").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "83").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -5011,6 +5011,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_native_update_ui()
     apply_burger_stream_recovery()
     apply_burger_delivery_feedback()
+    apply_burger_capture_continuity()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
 
@@ -10933,6 +10934,255 @@ struct BurgerDeliveryTrial {
 
     #[test]
     fn occasional_spikes_do_not_accumulate_congestion() {""", "regression_tests")
+
+
+def apply_burger_capture_continuity() -> None:
+    """Keep a healthy Windows GPU encoder alive across same-output DXGI access loss."""
+    def patch(file, old, new, label):
+        replace_exact(pathlib.Path(file), old, new, "capture15_" + label)
+
+    dxgi = "libs/scrap/src/dxgi/mod.rs"
+    service = "src/server/video_service.rs"
+    patch("libs/scrap/src/common/mod.rs", "    fn is_gdi(&self) -> bool;", """    fn is_gdi(&self) -> bool;
+    #[cfg(windows)]
+    fn burger_rebind_dxgi(&mut self) -> bool {
+        false
+    }""", "trait")
+    patch("libs/scrap/src/common/dxgi.rs", """    fn is_gdi(&self) -> bool {
+        self.inner.is_gdi()
+    }""", """    fn is_gdi(&self) -> bool {
+        self.inner.is_gdi()
+    }
+
+    fn burger_rebind_dxgi(&mut self) -> bool {
+        self.inner.burger_rebind_dxgi()
+    }""", "monitor")
+    patch(dxgi, """        #[allow(invalid_value)]
+        let mut desc = unsafe { mem::MaybeUninit::uninit().assume_init() };""",
+          """        let mut desc: DXGI_OUTDUPL_DESC = unsafe { mem::zeroed() };""", "initial_mode")
+    patch(dxgi, "    fastlane: bool,", """    fastlane: bool,
+    burger_mode: DXGI_OUTDUPL_DESC,""", "mode")
+    patch(dxgi, "            fastlane: desc.DesktopImageInSystemMemory == TRUE",
+          """            burger_mode: desc,
+            fastlane: desc.DesktopImageInSystemMemory == TRUE""", "remember")
+    patch(dxgi, "        self.fastlane = desc.DesktopImageInSystemMemory == TRUE;",
+          """        self.burger_mode = desc;
+        self.fastlane = desc.DesktopImageInSystemMemory == TRUE;""", "hdr_fallback")
+    anchor = "    /// Probe duplication access without copying or mapping desktop pixels."
+    patch(dxgi, anchor, r"""    // An ACCESS_LOST invalidates the duplication interface, not necessarily
+    // the D3D11 device. Never reuse it for a different desktop output.
+    fn burger_same_output(a: &DXGI_OUTPUT_DESC, b: &DXGI_OUTPUT_DESC) -> bool {
+        let (x, y) = (&a.DesktopCoordinates, &b.DesktopCoordinates);
+        a.AttachedToDesktop != FALSE && b.AttachedToDesktop != FALSE
+            && !a.Monitor.is_null() && a.Monitor == b.Monitor && a.Rotation == b.Rotation
+            && a.DeviceName.split(|c| *c == 0).next() == b.DeviceName.split(|c| *c == 0).next()
+            && (x.left, x.top, x.right, x.bottom) == (y.left, y.top, y.right, y.bottom)
+    }
+
+    fn burger_same_mode(a: &DXGI_OUTDUPL_DESC, b: &DXGI_OUTDUPL_DESC) -> bool {
+        let (x, y) = (&a.ModeDesc, &b.ModeDesc);
+        a.Rotation == b.Rotation && x.Width == y.Width && x.Height == y.Height
+            && x.Format == y.Format && x.ScanlineOrdering == y.ScanlineOrdering
+            && x.Scaling == y.Scaling && x.RefreshRate.Numerator == y.RefreshRate.Numerator
+            && x.RefreshRate.Denominator == y.RefreshRate.Denominator
+    }
+
+    pub(crate) fn burger_rebind_dxgi(&mut self) -> bool {
+        if self.is_gdi() || self.duplication.is_null() || self.device.is_null()
+            || self.display.inner.is_null() || self.display.gdi {
+            return false;
+        }
+        unsafe {
+            if (*self.device.0).GetDeviceRemovedReason() != S_OK {
+                return false;
+            }
+            // ReleaseFrame itself can report ACCESS_LOST. It has already
+            // advanced frame_state even when the error came from Unmap.
+            if let Err(e) = self.release_frame() {
+                if e.kind() != io::ErrorKind::ConnectionReset {
+                    return false;
+                }
+            }
+            self.texture = ComPtr(ptr::null_mut());
+            self.surface = ComPtr(ptr::null_mut());
+            self.hdr = None;
+            self.duplication = ComPtr(ptr::null_mut());
+
+            let mut output: DXGI_OUTPUT_DESC = mem::zeroed();
+            if (*self.display.inner.0).GetDesc(&mut output) != S_OK
+                || !Self::burger_same_output(&self.display.desc, &output) {
+                return false;
+            }
+            let mut raw = ptr::null_mut();
+            let hr = Self::duplicate_output(&self.display, self.device.0, &mut raw);
+            let duplicate = ComPtr(raw);
+            if hr != S_OK || duplicate.is_null() {
+                hbb_common::log::debug!("Burger DXGI rebind unavailable: hr={:#x}", hr as u32);
+                return false;
+            }
+            let mut mode: DXGI_OUTDUPL_DESC = mem::zeroed();
+            (*duplicate.0).GetDesc(&mut mode);
+            if !Self::burger_same_mode(&self.burger_mode, &mode)
+                || (*self.device.0).GetDeviceRemovedReason() != S_OK
+                || (*self.display.inner.0).GetDesc(&mut output) != S_OK
+                || !Self::burger_same_output(&self.display.desc, &output) {
+                return false;
+            }
+            self.fastlane = mode.DesktopImageInSystemMemory == TRUE
+                && mode.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT;
+            self.burger_mode = mode;
+            self.duplication = duplicate;
+            true
+        }
+    }
+
+""" + anchor, "rebind")
+    anchor = "impl Drop for Capturer {"
+    patch(dxgi, anchor, r"""#[cfg(test)]
+mod burger_dxgi_tests {
+    use super::*;
+
+    #[test]
+    fn same_monitor_only() {
+        let mut a: DXGI_OUTPUT_DESC = unsafe { mem::zeroed() };
+        a.AttachedToDesktop = TRUE;
+        a.Monitor = 1usize as HMONITOR;
+        a.DeviceName[0] = 65;
+        a.DesktopCoordinates.right = 2800;
+        let mut b = a;
+        assert!(Capturer::burger_same_output(&a, &b));
+        b.DeviceName[0] = 66;
+        assert!(!Capturer::burger_same_output(&a, &b));
+        b = a;
+        b.Monitor = 2usize as HMONITOR;
+        assert!(!Capturer::burger_same_output(&a, &b));
+        b = a;
+        b.AttachedToDesktop = FALSE;
+        assert!(!Capturer::burger_same_output(&a, &b));
+        b = a;
+        b.DesktopCoordinates.left += 1;
+        assert!(!Capturer::burger_same_output(&a, &b));
+        b = a;
+        b.Rotation = DXGI_MODE_ROTATION_ROTATE90;
+        assert!(!Capturer::burger_same_output(&a, &b));
+    }
+
+    #[test]
+    fn mode_change_forces_rebuild() {
+        let mut a: DXGI_OUTDUPL_DESC = unsafe { mem::zeroed() };
+        a.ModeDesc.Width = 2800;
+        a.ModeDesc.Height = 1968;
+        a.ModeDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let mut b = a;
+        b.DesktopImageInSystemMemory = TRUE;
+        assert!(Capturer::burger_same_mode(&a, &b));
+        b.ModeDesc.Width = 1920;
+        assert!(!Capturer::burger_same_mode(&a, &b));
+        b = a;
+        b.ModeDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        assert!(!Capturer::burger_same_mode(&a, &b));
+        b = a;
+        b.ModeDesc.RefreshRate.Numerator = 144;
+        assert!(!Capturer::burger_same_mode(&a, &b));
+    }
+}
+
+""" + anchor, "mode_tests")
+    anchor = "    let mut burger_last_source: Option<Instant> = None;"
+    patch(service, anchor, anchor + """
+    #[cfg(windows)]
+    let mut burger_rebound: Option<Instant> = None;""", "pending")
+    anchor = "                    let captured_at = Instant::now();"
+    patch(service, anchor, anchor + r"""
+                    #[cfg(windows)]
+                    if let Some(started) = burger_rebound.take() {
+                        if crate::platform::windows::desktop_changed() {
+                            bail!("Desktop changed");
+                        }
+                        dxgi_recovery_state.lock().unwrap().take_restart_pending();
+                        log::debug!(
+                            "Burger DXGI resumed: first frame in {} ms, gap {} ms, encoder retained",
+                            started.elapsed().as_millis(),
+                            burger_last_source.map(|t| captured_at.duration_since(t).as_millis()).unwrap_or(0)
+                        );
+                    }""", "resume")
+    anchor = """            Err(ref e) if e.kind() == WouldBlock => {
+                #[cfg(windows)]
+                if dxgi_recovery_started"""
+    patch(service, anchor, r"""            Err(ref e) if e.kind() == WouldBlock => {
+                #[cfg(windows)]
+                if let Some(started) = burger_rebound {
+                    // Do not drain old YUV or repeat an encoder texture from the
+                    // invalidated desktop. A new duplication must yield a frame.
+                    if started.elapsed() >= Duration::from_millis(150) {
+                        log::warn!("Burger DXGI rebind produced no frame, restart capture");
+                        bail!("SWITCH");
+                    }
+                    burger_deadline = Instant::now();
+                    continue;
+                }
+                #[cfg(windows)]
+                if dxgi_recovery_started""", "skip_stale")
+    anchor = """                let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {
+                    dxgi_recovery_state.lock().unwrap().next_attempt()
+                } else {
+                    None
+                };"""
+    patch(service, anchor, anchor + r"""
+                #[cfg(windows)]
+                if recovery_attempt.is_some() && burger_rebound.is_none()
+                    && vs.source.is_monitor() && !last_portable_service_running
+                    && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+                    && c._capturer_privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+                    && !crate::platform::windows::desktop_changed()
+                {
+                    // Keep the original restart budget, but avoid a SWITCH,
+                    // service sleeps, display scan and encoder reset when only
+                    // the duplication object was lost. Do not hold its mutex
+                    // over driver calls. A second loss before a frame goes cold.
+                    let started = Instant::now();
+                    if c.burger_rebind_dxgi() {
+                        if crate::platform::windows::desktop_changed() {
+                            bail!("Desktop changed");
+                        }
+                        check_privacy_mode_changed(&sp, display_idx, &c)?;
+                        burger_rebound = Some(started);
+                        burger_deadline = Instant::now();
+                        continue;
+                    }
+                }""", "in_place")
+    anchor = "type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;"
+    patch(service, anchor, r"""#[cfg(all(windows, test))]
+mod burger_dxgi_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn regular_five_second_losses_recover_without_fallback() {
+        let mut state = DxgiRecoveryState::new();
+        for n in 0..60 {
+            if let Some(t) = state.window_started.as_mut() {
+                *t -= Duration::from_secs(5);
+            }
+            assert!(state.next_attempt().is_some(), "loss {}", n);
+            assert!(state.take_restart_pending());
+            assert!(!state.take_restart_pending());
+            assert!(!state.take_fallback_pending());
+        }
+    }
+
+    #[test]
+    fn rapid_failures_cannot_spin() {
+        let mut state = DxgiRecoveryState::new();
+        for n in 1..=DXGI_RECOVERY_LIMIT {
+            assert_eq!(state.next_attempt(), Some(n));
+        }
+        assert_eq!(state.next_attempt(), None);
+        assert!(state.take_fallback_pending());
+        assert!(!state.take_fallback_pending());
+    }
+}
+
+""" + anchor, "recovery_tests")
 
 
 # BEGIN GPUI DESKTOP
