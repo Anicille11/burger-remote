@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.30").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "98").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.31").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "99").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3467,11 +3467,357 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_session_and_capture()
     apply_burger_udp_direct()
     apply_burger_video_window()
+    apply_burger_pacing()
     apply_burger_portable_update(update_base_url)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_burger_pacing() -> None:
+    """Space desktop datagrams on congested UDP paths and bound bursts."""
+    def patch(file: str, old: str, new: str, label: str) -> None:
+        replace_exact(pathlib.Path(file), old, new, 'burger_pacing_' + label)
+
+    patch('src/kcp_stream.rs', r'''pub struct KcpStream {''',
+          r'''// Applied only by the sender of a negotiated desktop after measured delivery
+// pressure. A separate budget per socket leaves other peers at their own rate.
+#[derive(Default)]
+struct BurgerPacer {
+    due: Option<tokio::time::Instant>,
+    busy: Option<tokio::time::Instant>,
+}
+
+impl BurgerPacer {
+    fn sent(&mut self, now: tokio::time::Instant, bytes: usize, kbps: u32) {
+        if kbps == 0 {
+            *self = Self::default();
+            return;
+        }
+        // ACKs and tiny input/audio packets consume no pacing credit.
+        if bytes < 256 { return; }
+        let due = self.due.unwrap_or(now);
+        if now.saturating_duration_since(due) > std::time::Duration::from_millis(3) {
+            self.busy = None;
+        }
+        let start = *self.busy.get_or_insert(now);
+        let mut rate = (kbps as u64 * 3 / 2).clamp(2800, 180000);
+        // Drain long keyframes and retransmit traffic faster, before local
+        // pacing starts to look like packet loss to KCP.
+        let busy_ms = now.saturating_duration_since(start).as_millis();
+        if busy_ms >= 16 { rate *= 2; }
+        if busy_ms >= 36 { rate *= 2; }
+        let cost = |n: usize| std::time::Duration::from_micros(((n as u64 + 28)*8000 + rate - 1)/rate);
+        // Carry timing error so a coarse timer cannot reduce steady throughput.
+        // At most two extra datagrams of credit can accumulate across idle time.
+        let earliest = now.checked_sub(cost(2800)).unwrap_or(now);
+        self.due = Some(due.max(earliest) + cost(bytes));
+    }
+}
+
+
+pub struct KcpStream {
+    burger_rate: Arc<std::sync::atomic::AtomicU32>,''', 'pacer')
+
+    patch('src/kcp_stream.rs', r'''impl KcpStream {''',
+          r'''impl KcpStream {
+    pub fn burger_pace_video(&self, kbps: u32) {
+        self.burger_rate.store(kbps, std::sync::atomic::Ordering::Relaxed);
+    }
+''', 'set_rate')
+
+    patch('src/kcp_stream.rs', r'''    pub async fn accept(
+        udp_socket: Arc<UdpSocket>,
+        timeout: std::time::Duration,
+        init_packet: Option<BytesMut>,
+    ) -> ResultType<(Self, Stream)> {
+        let mut endpoint = KcpEndpoint::new();
+        Self::apply_kcp_config(&mut endpoint);
+        endpoint.run().await;
+
+        let (input, output) = (
+            endpoint.input_sender(),
+            endpoint
+                .output_receiver()
+                .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
+        );
+        let (stop_sender, stop_receiver) = oneshot::channel();
+        if let Some(packet) = init_packet {
+            if packet.len() >= std::mem::size_of::<KcpPacketHeader>() {
+                input.send(packet.into()).await?;
+            }
+        }
+        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+
+        let conn_id = tokio::time::timeout(timeout, endpoint.accept()).await??;
+        if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
+            Ok((
+                Self {
+                    endpoint,
+                    conn_id,
+                    stop_sender: Some(stop_sender),
+                },
+                Self::create_framed(stream, udp_socket.local_addr().ok()),
+            ))
+        } else {
+            Err(anyhow::anyhow!("Failed to create KcpStream"))
+        }
+    }
+
+''',
+          r'''    pub async fn accept(
+        udp_socket: Arc<UdpSocket>,
+        timeout: std::time::Duration,
+        init_packet: Option<BytesMut>,
+    ) -> ResultType<(Self, Stream)> {
+        let mut endpoint = KcpEndpoint::new();
+        Self::apply_kcp_config(&mut endpoint);
+        endpoint.run().await;
+
+        let (input, output) = (
+            endpoint.input_sender(),
+            endpoint
+                .output_receiver()
+                .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
+        );
+        let (stop_sender, stop_receiver) = oneshot::channel();
+        if let Some(packet) = init_packet {
+            if packet.len() >= std::mem::size_of::<KcpPacketHeader>() {
+                input.send(packet.into()).await?;
+            }
+        }
+        let burger_rate = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver, burger_rate.clone()).await;
+
+        let conn_id = tokio::time::timeout(timeout, endpoint.accept()).await??;
+        if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
+            Ok((
+                Self {
+                    endpoint,
+                    conn_id,
+                    stop_sender: Some(stop_sender),
+                    burger_rate,
+                },
+                Self::create_framed(stream, udp_socket.local_addr().ok()),
+            ))
+        } else {
+            Err(anyhow::anyhow!("Failed to create KcpStream"))
+        }
+    }
+
+''', 'connect_rate_accept')
+
+    patch('src/kcp_stream.rs', r'''    pub async fn connect(
+        udp_socket: Arc<UdpSocket>,
+        timeout: std::time::Duration,
+    ) -> ResultType<(Self, Stream)> {
+        let mut endpoint = KcpEndpoint::new();
+        Self::apply_kcp_config(&mut endpoint);
+        endpoint.run().await;
+
+        let (input, output) = (
+            endpoint.input_sender(),
+            endpoint
+                .output_receiver()
+                .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
+        );
+        let (stop_sender, stop_receiver) = oneshot::channel();
+        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+
+        let conn_id = endpoint.connect(timeout, 0, 0, Bytes::new()).await?;
+        if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
+            Ok((
+                Self {
+                    endpoint,
+                    conn_id,
+                    stop_sender: Some(stop_sender),
+                },
+                Self::create_framed(stream, udp_socket.local_addr().ok()),
+            ))
+        } else {
+            Err(anyhow::anyhow!("Failed to create KcpStream"))
+        }
+    }
+
+''',
+          r'''    pub async fn connect(
+        udp_socket: Arc<UdpSocket>,
+        timeout: std::time::Duration,
+    ) -> ResultType<(Self, Stream)> {
+        let mut endpoint = KcpEndpoint::new();
+        Self::apply_kcp_config(&mut endpoint);
+        endpoint.run().await;
+
+        let (input, output) = (
+            endpoint.input_sender(),
+            endpoint
+                .output_receiver()
+                .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
+        );
+        let (stop_sender, stop_receiver) = oneshot::channel();
+        let burger_rate = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver, burger_rate.clone()).await;
+
+        let conn_id = endpoint.connect(timeout, 0, 0, Bytes::new()).await?;
+        if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
+            Ok((
+                Self {
+                    endpoint,
+                    conn_id,
+                    stop_sender: Some(stop_sender),
+                    burger_rate,
+                },
+                Self::create_framed(stream, udp_socket.local_addr().ok()),
+            ))
+        } else {
+            Err(anyhow::anyhow!("Failed to create KcpStream"))
+        }
+    }
+
+''', 'connect_rate_connect')
+
+    patch('src/kcp_stream.rs', r'''        mut stop_receiver: oneshot::Receiver<()>,
+    ) {
+        let udp = udp_socket.clone();
+        tokio::spawn(async move {''',
+          r'''        mut stop_receiver: oneshot::Receiver<()>,
+        burger_rate: Arc<std::sync::atomic::AtomicU32>,
+    ) {
+        let udp = udp_socket.clone();
+        tokio::spawn(async move {
+            let mut pacer = BurgerPacer::default();''', 'pace_task')
+
+    patch('src/kcp_stream.rs', r'''                    Some(data) = output.recv() => {
+                        if let Err(e) = udp.send(&data.inner()).await {''',
+          r'''                    // Drive receive and shutdown while waiting. Never sleep inside
+                    // the socket write arm or block incoming control traffic.
+                    Some(data) = async {
+                        if let Some(due) = pacer.due {
+                            if due > tokio::time::Instant::now() {
+                                tokio::time::sleep_until(due).await;
+                            }
+                        }
+                        output.recv().await
+                    } => {
+                        let payload = data.inner();
+                        let rate = burger_rate.load(std::sync::atomic::Ordering::Relaxed);
+                        if let Err(e) = udp.send(&payload).await {''', 'pace_ready')
+
+    patch('src/kcp_stream.rs', r'''                        }
+                    }
+                    result = udp.recv_from(&mut buf) => {''',
+          r'''                        } else if rate != 0 || pacer.due.is_some() {
+                            pacer.sent(tokio::time::Instant::now(), payload.len(), rate);
+                        }
+                    }
+                    result = udp.recv_from(&mut buf) => {''', 'pace_after_send')
+
+    patch('libs/base/protos/message.proto', r'''  map<uint32, uint32> burger_capture_path = 116;''',
+          r'''  map<uint32, uint32> burger_capture_path = 116;
+  uint32 burger_udp_pace_kbps = 117;
+  uint32 burger_video_ack_peak_ms = 118;''', 'diagnostics')
+
+    patch('src/server/connection.rs', r'''    best_ms: Option<u32>,
+    stalls: u32,''',
+          r'''    best_ms: Option<u32>,
+    stalls: u32,
+    pacing_until: Option<Instant>,
+    ack_peak: u32,''', 'pressure_clock')
+
+    patch('src/server/connection.rs', r'''    fn acknowledge(&mut self, seq: u64, now: Instant) {
+        if seq <= self.received || seq > self.serial { return; }
+        self.received = seq;''',
+          r'''    fn pacing(&self, now: Instant) -> bool {
+        self.pacing_until.is_some_and(|end| end > now)
+    }
+    fn acknowledge(&mut self, seq: u64, now: Instant) {
+        if seq <= self.received || seq > self.serial { return; }
+        let outstanding = self.serial - self.received;
+        self.received = seq;''', 'check_pressure')
+
+    patch('src/server/connection.rs', r'''                self.best_ms = Some(self.best_ms.unwrap_or(100).min(elapsed.max(1)));''',
+          r'''                // A slow RTT on an otherwise idle desktop is not evidence of a burst.
+                // Require at least four unread frames and a measured baseline.
+                self.ack_peak = self.ack_peak.max(elapsed);
+                if outstanding >= 4 && self.best_ms.is_some_and(|base| elapsed >= base + 65) {
+                    self.pacing_until = Some(now + Duration::from_secs(45));
+                }
+                self.best_ms = Some(self.best_ms.unwrap_or(2000).min(elapsed.max(1)));''', 'arm_pacing')
+
+    patch('src/server/connection.rs', r'''                                        burger_flight.acknowledge(msg_in.burger_video_receipt, Instant::now());''',
+          r'''                                        let now = Instant::now();
+                                        let was_active = burger_flight.pacing(now);
+                                        burger_flight.acknowledge(msg_in.burger_video_receipt, now);
+                                        if !was_active && burger_flight.pacing(now) {
+                                            if let Some(kcp) = conn.burger_kcp.as_ref() {
+                                                let target = video_service::VIDEO_QOS.lock().unwrap().bitrate();
+                                                kcp.burger_pace_video(target);
+                                                log::debug!("Burger UDP: smoothing bursts, video_kbps={} receipt_ms={}", target, burger_flight.ack_peak);
+                                            }
+                                        }''', 'activate')
+
+    patch('src/server/connection.rs', r'''                            probe.burger_qos_fps = qos.fps();''',
+          r'''                            probe.burger_qos_fps = qos.fps();
+                            if let Some(kcp) = conn.burger_kcp.as_ref() {
+                                let pace = if flow && burger_flight.pacing(Instant::now()) {
+                                    probe.target_bitrate
+                                } else { 0 };
+                                kcp.burger_pace_video(pace);
+                                probe.burger_udp_pace_kbps = pace;
+                                probe.burger_video_ack_peak_ms = std::mem::take(&mut burger_flight.ack_peak);
+                            }''', 'adjust')
+
+    patch('src/client/io_loop.rs', r'''                                t.target_bitrate, t.burger_qos_fps);''',
+          r'''                                t.target_bitrate, t.burger_qos_fps);
+                            if t.burger_video_ack_peak_ms > 0 || t.burger_udp_pace_kbps > 0 {
+                                log::debug!("Burger UDP pressure: video_kbps={} ack_peak_ms={}",
+                                    t.burger_udp_pace_kbps, t.burger_video_ack_peak_ms);
+                            }''', 'report')
+
+    patch('src/client/io_loop.rs', r'''    burger_last_recv: Option<Instant>,''',
+          r'''    burger_last_recv: Option<Instant>,
+    burger_last_frame_bytes: usize,''', 'record_bytes')
+
+    patch('src/client/io_loop.rs', r'''            burger_last_recv: None,
+            burger_in_gap: 0,''',
+          r'''            burger_last_recv: None,
+            burger_last_frame_bytes: 0,
+            burger_in_gap: 0,''', 'init_bytes_0')
+
+    patch('src/client/io_loop.rs', r'''                burger_last_recv: None,
+                burger_in_gap: 0,''',
+          r'''                burger_last_recv: None,
+                burger_last_frame_bytes: 0,
+                burger_in_gap: 0,''', 'init_bytes_1')
+
+    patch('src/client/io_loop.rs', r'''                    thread.burger_delivery.observe(incoming, gap, vf.burger_media_ms, vf.burger_encoded_ms, display);''',
+          r'''                    let previous_bytes = std::mem::replace(&mut thread.burger_last_frame_bytes, data.len());
+                    if self.burger_udp_live && gap >= 100 && previous_bytes != 0 {
+                        log::debug!("Burger UDP frame: prior_bytes={previous_bytes} bytes={} gap_ms={gap}", data.len());
+                    }
+                    thread.burger_delivery.observe(incoming, gap, vf.burger_media_ms, vf.burger_encoded_ms, display);''', 'frame_size')
+
+    patch('src/server/connection.rs', r'''    fn hold_capture_until_ack_and_ignore_invalid_receipts() {''',
+          r'''    fn pace_only_after_a_loaded_rtt_spike() {
+        let mut g = BurgerFlight::default();
+        let t = Instant::now();
+        g.sent(0, t, t);
+        g.acknowledge(1, t + Duration::from_millis(17));
+        g.sent(0, t, t);
+        g.acknowledge(2, t + Duration::from_millis(300));
+        assert!(!g.pacing(t));
+        let start = t + Duration::from_secs(1);
+        for _ in 0..4 { g.sent(0, start, start); }
+        g.acknowledge(3, start + Duration::from_millis(80));
+        assert!(!g.pacing(start));
+        g.sent(0, start, start);
+        g.acknowledge(4, start + Duration::from_millis(95));
+        assert!(g.pacing(start + Duration::from_secs(1)));
+        assert!(!g.pacing(start + Duration::from_secs(46)));
+    }
+    #[test]
+    fn hold_capture_until_ack_and_ignore_invalid_receipts() {''', 'pressure_test')
 
 
 def apply_burger_video_window() -> None:
