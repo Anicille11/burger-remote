@@ -18708,6 +18708,7 @@ import 'package:flutter/foundation.dart' show Factory;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import '../../common.dart';
 import '../../common/hbbs/hbbs.dart' show RequestException;
 import '../../consts.dart';
@@ -18741,7 +18742,7 @@ class _BurgerMobileState extends State<BurgerMobileHome> with WidgetsBindingObse
   final _fields=<String,String>{'remote':'','query':'','email':'','code':'','peer':'','alias':''};
   Set<String> _favorites={};
   List<Map<String,dynamic>> _contacts=[], _sessions=[];
-  final _user=gFFI.userModel;
+  late final _user=gFFI.userModel;
   int get _now => DateTime.now().millisecondsSinceEpoch;
   bool get _signed => !bind.isDisableAccount() && _user.isLogin && _owner.isNotEmpty;
   bool get _lan => gFFI.peerTabModel.isVisibleEnabled[2];
@@ -18829,10 +18830,13 @@ class _BurgerMobileState extends State<BurgerMobileHome> with WidgetsBindingObse
   List<Map<String,dynamic>> _rows(){
     if(!_isList || (_page!='connect' && !_signed))return [];
     if(_kind=='sessions')return _sessions;
-    if(_kind=='contacts')return [for(final item in _contacts) {
+    if(_kind=='contacts') {
+      final online=gFFI.abModel.currentAbPeers.where((p)=>p.online).map((p)=>p.id).toSet();
+      return [for(final item in _contacts) {
       ...item,'current':item['id']==_me,'fav':_favorites.contains(item['id']),
-      'online':gFFI.abModel.currentAbPeers.any((p)=>p.id==item['id'] && p.online),
-    }];
+      'online':online.contains(item['id']),
+      }];
+    }
     final List<Peer> list;
     switch(_kind){
       case 'recent': list=gFFI.recentPeersModel.peers;break;
@@ -18952,9 +18956,9 @@ class _BurgerMobileState extends State<BurgerMobileHome> with WidgetsBindingObse
     _kind=kind??(page=='devices'?(bind.isDisableGroupPanel()?'contacts':'devices'):page=='sessions'?'sessions':'recent');
     if(_isList)unawaited(_load());
   }
-  Future<bool> _back()async{
+  Future<bool> _back({bool fromButton=false})async{
     if(await _channel?.invokeMethod<bool>('back')==true)return false;
-    if(_busy || !_active)return false;
+    if((_busy && !fromButton) || !_active)return false;
     if(_confirm.isNotEmpty){_confirm='';}
     else if(_expanded.isNotEmpty){_expanded='';}
     else if(_search){_search=false;_fields['query']='';}
@@ -18994,7 +18998,7 @@ class _BurgerMobileState extends State<BurgerMobileHome> with WidgetsBindingObse
         if(arg=='lan'&&!_lan)return;
         _go(_page,arg);return;
       case 'back':
-        _busy=false;await _back();return;
+        await _back(fromButton:true);return;
       case 'edit':await _edit(arg);return;
       case 'search':_search=true;_expanded='';_confirm='';await _edit('query');return;
       case 'endSearch':_search=false;_fields['query']='';return;
