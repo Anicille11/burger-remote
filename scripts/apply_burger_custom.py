@@ -2217,8 +2217,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.41").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "109").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.42").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "110").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3654,6 +3654,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_pacing()
     apply_burger_fresh_stream()
     apply_burger_ack_bursts()
+    apply_burger_android_view()
     apply_burger_portable_update(update_base_url)
     apply_burger_accounts(update_host)
     apply_burger_book_preferences()
@@ -3894,6 +3895,807 @@ static void ikcp_update_ack(ikcpcb *kcp, IINT32 rtt)''', 'burst_backoff')
     }
     #[test]
     fn pace_only_after_a_loaded_rtt_spike() {''', 'burst_single_test')
+
+
+def apply_burger_android_view() -> None:
+    """Bound Android video latency without changing the bridge or wire format."""
+    def patch(name, before, after, label):
+        replace_exact(pathlib.Path(name), before, after, 'burger_view_' + label)
+
+    codec = 'libs/scrap/src/common/codec.rs'
+    client = 'src/client.rs'
+    io = 'src/client/io_loop.rs'
+    model = 'flutter/lib/models/model.dart'
+    chart = 'flutter/lib/common/widgets/overlay.dart'
+    page = 'flutter/lib/mobile/pages/remote_page.dart'
+    activity = 'flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainActivity.kt'
+    bridge = 'flutter/android/app/src/main/kotlin/ffi.kt'
+
+    # PEER_DECODINGS is locked by Encoder::update. Remember a short-lived loss
+    # of HEVC eligibility, not a user's explicit codec choice. Never change
+    # the reported capabilities or carry a preference into the next session.
+    patch(codec, 'impl Encoder {', r'''// Encoder negotiation can be called several times for the same capability
+// update. Count transitions, not calls. An explicit preference wins.
+struct BurgerCodecHistory {
+    avc_since: Option<Instant>,
+}
+impl BurgerCodecHistory {
+    const fn new() -> Self { Self { avc_since: None } }
+    fn observe(&mut self, now: Instant, connected: bool, auto: bool, was_hevc: bool,
+               avc: bool, hevc: bool) -> bool {
+        if !connected || !auto || !avc {
+            self.avc_since = None;
+            return false;
+        }
+        if !hevc && (was_hevc || self.avc_since.is_some()) {
+            self.avc_since = Some(now);
+        }
+        if self.avc_since.map_or(false, |at| now.saturating_duration_since(at).as_secs() >= 45) {
+            self.avc_since = None;
+        }
+        self.avc_since.is_some()
+    }
+}
+#[cfg(test)]
+mod burger_codec_history_tests {
+    use super::*;
+    #[test]
+    fn one_fallback_then_steady_during_ten_second_oscillation() {
+        let t = Instant::now();
+        let mut h = BurgerCodecHistory::new();
+        let mut hevc = true;
+        let mut switches = 0;
+        for i in 0..180 {
+            let allowed = i % 10 < 3;
+            let hold = h.observe(t + std::time::Duration::from_secs(i), true, true, hevc, true, allowed);
+            let next = allowed && !hold;
+            switches += (next != hevc) as usize;
+            hevc = next;
+        }
+        assert_eq!(switches, 1);
+        assert!(!h.observe(t + std::time::Duration::from_secs(225), true, true, false, true, true));
+    }
+    #[test]
+    fn new_session_manual_choice_or_no_avc_release_the_guard() {
+        for (connected, auto, avc) in [(false,true,true),(true,false,true),(true,true,false)] {
+            let mut h = BurgerCodecHistory::new();
+            let t = Instant::now();
+            assert!(!h.observe(t,true,true,false,true,false));
+            assert!(h.observe(t,true,true,true,true,false));
+            assert!(!h.observe(t,connected,auto,false,avc,true));
+            assert!(!h.observe(t,true,true,false,true,true));
+        }
+    }
+}
+
+impl Encoder {''', 'auto_guard')
+    patch(codec, '''        if h265_useable {
+            auto_codec = CodecFormat::H265;
+        }''', r'''        static BURGER_HISTORY: Mutex<BurgerCodecHistory> = Mutex::new(BurgerCodecHistory::new());
+        let keep_avc = BURGER_HISTORY.lock().unwrap().observe(
+            Instant::now(), !decodings.is_empty(), matches!(preference, PreferCodec::Auto),
+            *format == CodecFormat::H265, h264_useable, h265_useable,
+        );
+        if h265_useable && !keep_avc {
+            auto_codec = CodecFormat::H265;
+        }''', 'avoid_codec_flap')
+
+    # Retain long gaps in their own series. Source idle time does not count
+    # towards the measured extra transit delay and cannot throttle rendering.
+    patch(io, 'if ms <= 500 { thread.burger_in_gap = thread.burger_in_gap.max(ms as u32); }',
+          'thread.burger_in_gap = thread.burger_in_gap.max(ms.min(u32::MAX as u128) as u32);', 'arrival')
+    patch(io, '''                    if gap <= 500 {
+                        burger_max_gap_ms.fetch_max(gap, Ordering::Relaxed);
+                    }''', '''                    burger_max_gap_ms.fetch_max(gap, Ordering::Relaxed);''', 'output')
+    patch(client, 'pending: std::collections::VecDeque<T>,',
+          'pending: std::collections::VecDeque<(T, std::time::Instant)>,', 'stamp_queue')
+    patch(client, '        self.pending.push_back(frame);',
+          '        self.pending.push_back((frame, now));', 'stamp_push')
+    patch(client, '''    pub fn pop(&mut self, generation: u64) -> Option<T> {
+        if generation != self.generation { return None; }
+        self.pending.pop_front()
+    }''', '''    #[cfg(test)]
+    pub fn pop(&mut self, generation: u64) -> Option<T> {
+        self.pop_timed(generation).map(|(item, _)| item)
+    }
+    pub fn pop_timed(&mut self, generation: u64) -> Option<(T, std::time::Instant)> {
+        if generation != self.generation { return None; }
+        self.pending.pop_front()
+    }''', 'stamp_pop')
+    patch(io, '.offer(vf, key, std::time::Instant::now());', '.offer(vf, key, burger_received_at);', 'received_at')
+    patch(client, 'let Some(vf) = video_queue.write().unwrap().pop(generation) else {',
+          'let Some((vf, burger_received)) = video_queue.write().unwrap().pop_timed(generation) else {', 'carry_stamp')
+    patch(client, 'bool, u64, std::time::Instant) + Send,',
+          'bool, u64, std::time::Instant, std::time::Instant) + Send,', 'local_time_type')
+    patch(client, '                                        burger_id, start,',
+          '                                        burger_id, start, burger_received,', 'local_time_call')
+    patch(io, 'pixelbuffer: bool, id: u64, start: std::time::Instant| {',
+          '''pixelbuffer: bool, id: u64, start: std::time::Instant, received: std::time::Instant| {
+                if pixelbuffer {
+                    let ms = received.elapsed().as_millis().min((u32::MAX-1) as u128) as u32;
+                    burger_decode_ms.fetch_max(ms + 1, Ordering::Relaxed);
+                }''', 'local_decode')
+    patch(io, '        let mut burger_last_frame: Option<Instant> = None;',
+          '''        let burger_decode_ms = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut burger_last_frame: Option<Instant> = None;''', 'sample_start')
+    for before, after, label in (
+        ('burger_max_gap_ms: Arc<std::sync::atomic::AtomicU32>,', 'burger_decode_ms: Arc<std::sync::atomic::AtomicU32>,', 'field'),
+        ('burger_max_gap_ms: burger_max_gap_ms.clone(),', 'burger_decode_ms: burger_decode_ms.clone(),', 'new'),
+        ('burger_max_gap_ms: Default::default(),', 'burger_decode_ms: Default::default(),', 'test'),
+    ):
+        patch(io, before, before + '\n            ' + after, 'local_' + label)
+    patch(io, '''                            let local_stats = serde_json::json!({''', '''                            let local_decode: HashMap<_,_> = self.video_threads.iter().filter_map(|(&k, v)|
+                                v.burger_decode_ms.swap(0, Ordering::Relaxed).checked_sub(1).map(|n| (k,n))).collect();
+                            let local_stats = serde_json::json!({
+                                "local_decode": local_decode,''', 'sample_end')
+
+
+    patch(bridge, 'object FFI {', r'''import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.view.Surface
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.view.TextureRegistry
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+// The page owns the texture. Only the video decoder thread submits compressed
+// access units. Flutter sees a handle and sparse measurements, never YUV bytes.
+internal object BurgerViewport {
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var page: Page? = null
+    private var binding: MethodChannel? = null
+
+    fun attach(engine: FlutterEngine) {
+        detach()
+        val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "burger/viewport")
+        binding = channel
+        channel.setMethodCallHandler { call, result ->
+            val epoch = call.argument<Number>("epoch")?.toLong()
+            if (call.method == "close") {
+                if (epoch == page?.epoch) closePage()
+                result.success(null)
+            } else if (call.method == "open" && epoch != null) {
+                closePage()
+                if (Build.VERSION.SDK_INT >= 29) {
+                    try {
+                        val texture = engine.renderer.createSurfaceTexture()
+                        page = Page(epoch, texture, channel)
+                    } catch (_: Exception) {
+                        android.util.Log.w("BurgerVideo", "Texture unavailable, using pixels")
+                    }
+                }
+                result.success(page != null)
+            } else result.notImplemented()
+        }
+    }
+    fun detach() {
+        binding?.setMethodCallHandler(null)
+        binding = null
+        closePage()
+    }
+    private fun closePage() {
+        val old = page ?: return
+        page = null
+        old.close()
+    }
+    fun offer(id: Long, kind: Int, width: Int, height: Int, key: Boolean,
+              age: Int, bytes: ByteArray): Boolean =
+        page?.offer(id, kind, width, height, key, age, bytes) == true
+
+    private class Page(val epoch: Long, val entry: TextureRegistry.SurfaceTextureEntry,
+                       val channel: MethodChannel) {
+        @Volatile var decoder: AvcHevc? = null
+        @Volatile var closed = false
+        private var latest = 0L
+        private val rejected = mutableSetOf<Triple<Int,Int,Int>>()
+        private val worker = HandlerThread("BurgerVideoOut").apply { start() }
+        val events = Handler(worker.looper)
+
+        fun notify(owner: AvcHevc?, kind: String, latency: Int = 0, fps: Int = 0, gap: Int = 0) {
+            main.post {
+                if (page === this && !closed && decoder === owner) {
+                    channel.invokeMethod(kind, mapOf("epoch" to epoch, "id" to entry.id(),
+                        "ms" to latency, "fps" to fps, "gap" to gap))
+                }
+            }
+        }
+        // Decoder start/stop can take a long time on vendor firmware. The
+        // main thread never acquires this lock or waits for a codec.
+        @Synchronized fun offer(id: Long, kind: Int, w: Int, h: Int, key: Boolean,
+                                age: Int, bytes: ByteArray): Boolean {
+            if (closed || id < latest) return false
+            val shape = Triple(kind,w,h)
+            var current = decoder
+            if (id > latest || kind == 0 || current?.shape != shape || current.failed.get()) {
+                if (current != null) {
+                    decoder = null
+                    current.release()
+                    notify(null, "pixels")
+                }
+                latest = id
+                current = null
+            }
+            if (kind == 0 || closed || shape in rejected) return false
+            if (current == null) {
+                if (!key || w !in 16..8192 || h !in 16..8192) return false
+                val next = AvcHevc(this, shape)
+                decoder = next
+                try {
+                    next.start()
+                    current = next
+                } catch (_: Exception) {
+                    rejected.add(shape)
+                    decoder = null
+                    next.release()
+                    notify(null, "pixels")
+                    return false
+                }
+            }
+            if (closed || !current.submit(bytes, age)) {
+                rejected.add(shape)
+                decoder = null
+                current.release()
+                notify(null, "pixels")
+                return false
+            }
+            return true
+        }
+        @Synchronized fun lost(owner: AvcHevc) {
+            if (closed || decoder !== owner) return
+            decoder = null
+            rejected.add(owner.shape)
+            owner.release()
+            notify(null, "recover")
+        }
+        fun close() {
+            closed = true
+            events.post {
+                synchronized(this) {
+                    decoder?.release()
+                    decoder = null
+                }
+                main.post { entry.release() }
+                worker.quitSafely()
+            }
+        }
+    }
+
+    private class AvcHevc(val page: Page, val shape: Triple<Int,Int,Int>) : MediaCodec.Callback() {
+        private var codec: MediaCodec? = null
+        private var surface: Surface? = null
+        private val inputs = ArrayBlockingQueue<Int>(64)
+        private val stopped = AtomicBoolean()
+        val failed = AtomicBoolean()
+        private var first = true
+        private var began = System.nanoTime()
+        private var count = 0
+        private var peak = 0
+        private var gap = 0
+        private var prevNs = 0L
+        private var lastPts = 0L
+        @Volatile private var lastOutput = 0L
+        @Volatile private var lastInput = 0L
+        private val watchdog = object : Runnable {
+            override fun run() {
+                if (stopped.get() || page.closed || page.decoder !== this@AvcHevc) return
+                val now = System.nanoTime()/1000
+                val pending = lastInput > lastOutput
+                if (pending && now - lastInput > 350000L) fail()
+                else page.events.postDelayed(this, 180L)
+            }
+        }
+
+        fun start() {
+            if (Build.VERSION.SDK_INT < 29) throw IllegalStateException()
+            val (kind,w,h) = shape
+            val mime = if (kind == 264) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
+            val info = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { candidate ->
+                try {
+                    !candidate.isEncoder && candidate.isHardwareAccelerated &&
+                        candidate.supportedTypes.any { it.equals(mime,true) } &&
+                        candidate.getCapabilitiesForType(mime).videoCapabilities?.isSizeSupported(w,h) == true
+                } catch (_: Exception) { false }
+            } ?: throw IllegalStateException()
+            val fmt = MediaFormat.createVideoFormat(mime,w,h)
+            if (Build.VERSION.SDK_INT >= 30 && info.getCapabilitiesForType(mime)
+                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
+                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY,1)
+            }
+            fmt.setInteger(MediaFormat.KEY_PRIORITY,0)
+            val texture = page.entry.surfaceTexture()
+            texture.setDefaultBufferSize(w,h)
+            val target = Surface(texture)
+            surface = target
+            val mc = MediaCodec.createByCodecName(info.name)
+            codec = mc
+            mc.setCallback(this,page.events)
+            mc.configure(fmt,target,null,0)
+            mc.start()
+            page.events.postDelayed(watchdog,180L)
+        }
+
+        fun submit(data: ByteArray, age: Int): Boolean {
+            val mc = codec ?: return false
+            if (failed.get() || stopped.get() || data.isEmpty()) return false
+            val arrived = System.nanoTime()/1000 - age.toLong()*1000
+            try {
+                val slot = inputs.poll(if (lastPts == 0L) 100L else 24L, TimeUnit.MILLISECONDS) ?: return false
+                val buf = mc.getInputBuffer(slot) ?: return false
+                buf.clear()
+                if (buf.remaining() < data.size) return false
+                buf.put(data)
+                // Use local arrival time as the opaque presentation timestamp.
+                // No subtraction of clocks from different endpoints.
+                lastPts = maxOf(lastPts+1, arrived)
+                lastInput = lastPts
+                mc.queueInputBuffer(slot,0,data.size,lastPts,0)
+                return true
+            } catch (_: Exception) { return false }
+        }
+
+        override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+            if (!stopped.get() && !inputs.offer(index)) fail()
+        }
+        override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            if (stopped.get() || page.closed || page.decoder !== this) return
+            try {
+                val render = info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                mc.releaseOutputBuffer(index,render)
+                if (!render) return
+                val now = System.nanoTime()
+                val pts = info.presentationTimeUs
+                lastOutput = maxOf(lastOutput,pts)
+                if (prevNs != 0L) gap = maxOf(gap,((now-prevNs)/1000000L).coerceAtMost(60000).toInt())
+                prevNs = now
+                count++
+                peak = maxOf(peak, ((now/1000-pts)/1000).coerceIn(0L,60000L).toInt())
+                if (first) {
+                    first = false
+                    page.notify(this,"surface",peak)
+                }
+                val elapsed = now-began
+                if (elapsed >= 500000000L) {
+                    page.notify(this,"stats",peak,((count*1000000000L+elapsed/2)/elapsed).toInt(),gap)
+                    began = now
+                    peak = 0
+                    gap = 0
+                    count = 0
+                }
+            } catch (_: Exception) { fail() }
+        }
+        override fun onOutputFormatChanged(mc: MediaCodec, fmt: MediaFormat) {}
+        override fun onError(mc: MediaCodec, error: MediaCodec.CodecException) { fail() }
+        private fun fail() {
+            if (!stopped.get() && failed.compareAndSet(false,true)) page.events.post { page.lost(this) }
+        }
+        fun release() {
+            if (!stopped.compareAndSet(false,true)) return
+            page.events.removeCallbacks(watchdog)
+            try { codec?.release() } catch (_: Exception) {}
+            try { surface?.release() } catch (_: Exception) {}
+            codec = null
+            surface = null
+        }
+    }
+}
+
+object FFI {
+    fun burgerVideo(id: Long, kind: Int, w: Int, h: Int, key: Boolean, age: Int, data: ByteArray) =
+        BurgerViewport.offer(id,kind,w,h,key,age,data)
+''', 'media_surface')
+    patch('flutter/android/app/proguard-rules', '# Keep class members from protobuf generated code.',
+          '''-keepclassmembers class ffi.FFI { boolean burgerVideo(long,int,int,int,boolean,int,byte[]); }
+# Keep class members from protobuf generated code.''', 'keep_method')
+    patch(activity, '        super.configureFlutterEngine(flutterEngine)',
+          '''        super.configureFlutterEngine(flutterEngine)
+        ffi.BurgerViewport.attach(flutterEngine)''', 'attach_texture')
+    patch(activity, '    override fun onDestroy() {',
+          '''    override fun onDestroy() {
+        ffi.BurgerViewport.detach()''', 'detach_texture')
+
+
+    jni = 'libs/scrap/src/android/ffi.rs'
+    jvm = '    static ref APPLICATION_CONTEXT: RwLock<Option<GlobalRef>> = RwLock::new(None);'
+    patch(jni, jvm, jvm + '''
+    static ref BURGER_VIDEO: RwLock<Option<GlobalRef>> = RwLock::new(None);''', 'ffi_receiver')
+    patch(jni, '            *APPLICATION_CONTEXT.write().unwrap() = Some(context);',
+          '''            *BURGER_VIDEO.write().unwrap() = env.new_global_ref(&_class).ok();
+            *APPLICATION_CONTEXT.write().unwrap() = Some(context);''', 'ffi_capture')
+    patch(jni, 'pub fn get_codec_info() -> Option<MediaCodecInfos> {', r'''// The Kotlin FFI singleton is provided by onAppStart, so attached worker
+// threads do not need FindClass or a reference to a particular Activity.
+pub fn burger_video(id: i64, kind: i32, width: i32, height: i32, key: bool,
+                    age: i32, bytes: &[u8]) -> bool {
+    let Some(target) = BURGER_VIDEO.read().unwrap().clone() else { return false; };
+    let guard = JVM.read().unwrap();
+    let Some(vm) = guard.as_ref() else { return false; };
+    let Ok(mut env) = vm.attach_current_thread_as_daemon() else { return false; };
+    let res = env.with_local_frame(6, |env| -> JniResult<bool> {
+        let data = JObject::from(env.byte_array_from_slice(bytes)?);
+        env.call_method(&target, "burgerVideo", "(JIIIZI[B)Z", &[
+            JValue::Long(id), JValue::Int(kind), JValue::Int(width), JValue::Int(height),
+            JValue::Bool(key as jboolean), JValue::Int(age), JValue::Object(&data),
+        ])?.z()
+    });
+    if res.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    res.unwrap_or(false)
+}
+
+pub fn get_codec_info() -> Option<MediaCodecInfos> {''', 'compressed_submit')
+    patch(client, '/// Start video thread.', r'''// One compressed packet per access unit, as in handle_hwram_video_frame.
+// Never skip a reference on the software path after a Surface failure.
+#[cfg(target_os = "android")]
+struct BurgerAndroidVideo {
+    id: i64,
+    running: bool,
+    need_key: bool,
+    kind: i32,
+    dimensions: (i32, i32),
+}
+#[cfg(target_os = "android")]
+impl BurgerAndroidVideo {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        Self { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            running:false, need_key:false, kind:0, dimensions:(0,0) }
+    }
+
+    fn stop(&mut self) {
+        if self.running {
+            scrap::android::ffi::burger_video(self.id,0,0,0,false,0,&[]);
+            self.running = false;
+        }
+        self.kind = 0;
+    }
+}
+#[cfg(target_os = "android")]
+impl Drop for BurgerAndroidVideo {
+    fn drop(&mut self) { self.stop(); }
+}
+
+/// Start video thread.''', 'android_decoder_state')
+    patch(client, '        let mut video_handler = None;', '''        #[cfg(target_os = "android")]
+        let mut android_video = BurgerAndroidVideo::new();
+        let mut video_handler = None;''', 'android_thread')
+    patch(client, '''                            let burger_id = vf.burger_frame_id;
+                            match handler.handle_frame''', r'''                            let burger_id = vf.burger_frame_id;
+                        #[cfg(target_os = "android")]
+                        {
+                            use video_frame::Union::{H264s,H265s};
+                            let packet = match vf.union.as_ref() {
+                                Some(H264s(v)) => Some((264, v)),
+                                Some(H265s(v)) => Some((265, v)),
+                                _ => None,
+                            };
+                            let is_key = match vf.union.as_ref() {
+                                Some(H264s(f) | H265s(f) | video_frame::Union::Vp8s(f)
+                                  | video_frame::Union::Vp9s(f) | video_frame::Union::Av1s(f)) =>
+                                    f.frames.first().map_or(false, |p| p.key),
+                                _ => false,
+                            };
+                            let before = android_video.running;
+                            let mut first = false;
+                            let mut queued = false;
+                            if let Some((kind, units)) = packet {
+                                if is_key {
+                                    let cfg = session.lc.read().unwrap();
+                                    android_video.dimensions = cfg.peer_info.as_ref()
+                                        .and_then(|info| info.displays.get(display))
+                                        .map(|item| (item.width as i32, item.height as i32))
+                                        .unwrap_or_default();
+                                }
+                                let (w,h) = android_video.dimensions;
+                                let active = before && kind == android_video.kind;
+                                if !is_view_camera && !handler.record && w > 0 && h > 0
+                                    && (is_key || active) && !units.frames.is_empty()
+                                    && (!is_key || scrap::codec::enable_hwcodec_option()) {
+                                    queued = units.frames.iter().all(|unit| {
+                                        let age = burger_received.elapsed().as_millis().min(60000) as i32;
+                                        scrap::android::ffi::burger_video(android_video.id,kind,w,h,
+                                            unit.key,age,&unit.data)
+                                    });
+                                    if queued {
+                                        first = !active || format_changed;
+                                        android_video.running = true;
+                                        android_video.kind = kind;
+                                        android_video.need_key = false;
+                                    }
+                                }
+                            }
+                            if queued && !first {
+                                burger_av.decoded(burger_stamp);
+                                video_callback(display, &mut handler.rgb, handler.texture.texture,
+                                    false, burger_id, start, burger_received);
+                                fps_calculate(&mut skip_beginning, &fps, false, start.elapsed(),
+                                    &mut count, &mut duration);
+                                continue;
+                            }
+                            // Decode one anchor to initialize the existing Flutter
+                            // canvas, cursor mapping, first-image and zoom logic.
+                            if !queued && before {
+                                android_video.stop();
+                                android_video.need_key = true;
+                                if !is_key { session.refresh_video(display as _); }
+                            }
+                            if android_video.need_key {
+                                if !is_key { continue; }
+                                handler.reset(Some(format));
+                                android_video.need_key = false;
+                            }
+                        }
+                            match handler.handle_frame''', 'android_submit')
+    patch(client, '''                    MediaData::Reset => {
+                        if let Some(handler) = video_handler.as_mut() {''', '''                    MediaData::Reset => {
+                        #[cfg(target_os = "android")]
+                        if android_video.running {
+                            android_video.stop();
+                            android_video.need_key = true;
+                        }
+                        if let Some(handler) = video_handler.as_mut() {''', 'android_stop')
+
+
+    # Optional echo travels on the existing encrypted stream. The number
+    # carries no key, text, coordinates or wall time. Each side measures only
+    # differences on its own monotonic clock.
+    proto = 'libs/base/protos/message.proto'
+    host = 'src/server/connection.rs'
+    patch(proto, '  bool burger_receipt_query = 125;', '''  bool burger_receipt_query = 125;
+  uint64 burger_input_sample = 126;''', 'input_sample')
+    patch(host, '    last_test_delay: Option<Instant>,', '''    last_test_delay: Option<Instant>,
+    burger_input_sample: Option<(u64, u64)>,''', 'host_input')
+    patch(host, '            last_test_delay: None,', '''            last_test_delay: None,
+            burger_input_sample: None,''', 'host_input_init')
+    patch(host, '''            match msg.union {
+                #[allow(unused_mut)]
+                Some(message::Union::MouseEvent(mut me)) => {''',
+          '''            if msg.burger_input_sample != 0 && self.is_authed_remote_conn()
+                && self.peer_keyboard_enabled() && matches!(msg.union.as_ref(),
+                    Some(message::Union::MouseEvent(_) | message::Union::KeyEvent(_)
+                        | message::Union::PointerDeviceEvent(_))) {
+                self.burger_input_sample = Some((msg.burger_input_sample, crate::server::burger_media_ms()));
+            }
+            match msg.union {
+                #[allow(unused_mut)]
+                Some(message::Union::MouseEvent(mut me)) => {''', 'host_input_store')
+    patch(host, '''                    let mut value = value;
+                    if controlled {''',
+          '''                    let mut value = value;
+                    if let (Some((sample, mark)), Some(message::Union::VideoFrame(vf))) =
+                        (conn.burger_input_sample, value.union.as_ref()) {
+                        // Exclude frames already captured or queued on arrival of the input.
+                        if vf.burger_media_ms > mark {
+                            Arc::make_mut(&mut value).burger_input_sample = sample;
+                            conn.burger_input_sample = None;
+                        }
+                    }
+                    if controlled {''', 'host_input_echo')
+    patch(io,'    burger_last_receipt: u64,','''    burger_last_receipt: u64,
+    burger_probe: BurgerInputSample,''', 'viewer_input')
+    patch(io,'            burger_last_receipt: 0,','''            burger_last_receipt: 0,
+            burger_probe: Default::default(),''', 'viewer_input_init')
+    patch(io, '        self.burger_last_receipt = 0;', '''        self.burger_last_receipt = 0;
+        self.burger_probe = Default::default();''','viewer_input_reset')
+    patch(io,'                let msg = self.trusted_device.outgoing(msg);',
+          '''                let mut msg = self.trusted_device.outgoing(msg);
+                if cfg!(target_os = "android") && matches!(msg.union.as_ref(),
+                    Some(message::Union::MouseEvent(_) | message::Union::KeyEvent(_)
+                        | message::Union::PointerDeviceEvent(_))) {
+                    msg.burger_input_sample = self.burger_probe.begin(crate::server::burger_media_ms());
+                }''','viewer_input_mark')
+    patch(io,'                    let mut burger_receipt_write = 0u64;',
+          '''                    self.burger_probe.received(msg_in.burger_input_sample, crate::server::burger_media_ms());
+                    let mut burger_receipt_write = 0u64;''','viewer_input_done')
+    patch(io,'                                "local_decode": local_decode,',
+          '''                                "input_frame": self.burger_probe.peak.take(),
+                                "local_decode": local_decode,''','input_display')
+    patch(io, '#[derive(Default)]\nstruct BurgerViewStats {', r'''#[derive(Default)]
+struct BurgerInputSample {
+    last: u64,
+    pending: bool,
+    peak: Option<u64>,
+}
+impl BurgerInputSample {
+    fn begin(&mut self, now: u64) -> u64 {
+        let spacing = if self.pending { 6000 } else { 220 };
+        if self.last != 0 && now.saturating_sub(self.last) < spacing { return 0; }
+        self.pending = true;
+        self.last = now;
+        now
+    }
+    fn received(&mut self, tag: u64, now: u64) {
+        if !self.pending || tag == 0 || tag != self.last { return; }
+        self.pending = false;
+        if let Some(ms) = now.checked_sub(tag).filter(|&ms| ms <= 6000) {
+            self.peak = Some(self.peak.unwrap_or(0).max(ms));
+        }
+    }
+}
+#[cfg(test)]
+mod burger_input_sample_tests {
+    use super::*;
+    #[test]
+    fn no_duplicate_out_of_order_or_foreign_echo() {
+        let mut p = BurgerInputSample::default();
+        assert_eq!(p.begin(12),12);
+        assert_eq!(p.begin(354),0);
+        p.received(11,400);
+        p.received(0,450);
+        assert_eq!(p.peak,None);
+        p.received(12,2718);
+        p.received(12,4418);
+        assert_eq!(p.peak.take(),Some(2706));
+        assert_eq!(p.begin(2720),2720);
+        p.received(2720,2740);
+        assert_eq!(p.peak.take(),Some(20));
+        assert_eq!(p.begin(2750),0);
+    }
+    #[test]
+    fn old_host_and_late_frames_dont_invent_a_latency() {
+        let mut p = BurgerInputSample::default();
+        assert_eq!(p.begin(10),10);
+        assert_eq!(p.begin(6009),0);
+        assert_eq!(p.begin(6010),6010);
+        p.received(10,6050);
+        p.received(6010,13519);
+        assert_eq!(p.peak,None);
+    }
+}
+
+#[derive(Default)]
+struct BurgerViewStats {''', 'input_tracker')
+
+
+    patch(model,'  ImageModel(this.parent) {',r'''  static const _surfaceChannel = MethodChannel('burger/viewport');
+  static int _nextEpoch = 0;
+  static int? _owner;
+  int? _epoch;
+  int? burgerTexture;
+  Future<void> openBurgerSurface() async {
+    if (!isAndroid) return;
+    final epoch = ++_nextEpoch;
+    _epoch = _owner = epoch;
+    _surfaceChannel.setMethodCallHandler((call) async {
+      final args = call.arguments;
+      if (args is! Map || args['epoch'] != epoch || _epoch != epoch ||
+          _owner != epoch || parent.target == null) return;
+      final history = parent.target!.qualityMonitorModel.burgerHistory;
+      if (call.method == 'surface' || call.method == 'stats') {
+        final id = args['id'];
+        if (id is! int) return;
+        history.surfaceSample(args['ms'] as int?, args['fps'] as int?,
+            args['gap'] as int?);
+        if (burgerTexture != id) {
+          burgerTexture = id;
+          notifyListeners();
+        }
+      } else if (call.method == 'recover' || call.method == 'pixels') {
+        clearBurgerSurface();
+        if (call.method == 'recover') {
+          await sessionRefreshVideo(sessionId, parent.target!.ffiModel.pi);
+        }
+      }
+    });
+    try {
+      await _surfaceChannel.invokeMethod<bool>('open', {'epoch':epoch});
+    } catch (e) {
+      debugPrint('Android texture unavailable: $e');
+    }
+  }
+
+  void clearBurgerSurface() {
+    parent.target?.qualityMonitorModel.burgerHistory.surfaceOff();
+    if (burgerTexture != null) {
+      burgerTexture = null;
+      notifyListeners();
+    }
+  }
+
+  void closeBurgerSurface() {
+    final epoch = _epoch;
+    _epoch = null;
+    burgerTexture = null;
+    parent.target?.qualityMonitorModel.burgerHistory.surfaceOff();
+    if (epoch == null || _owner != epoch) return;
+    _owner = null;
+    _surfaceChannel.setMethodCallHandler(null);
+    unawaited(_surfaceChannel.invokeMethod<void>('close', {'epoch':epoch})
+        .catchError((Object e) { debugPrint('Closing video surface: $e'); }));
+  }
+
+  ImageModel(this.parent) {''','viewport_events')
+    patch(page, '    gFFI.ffiModel.updateEventListener(sessionId, widget.id);',
+          '''    if (isAndroid) unawaited(gFFI.imageModel.openBurgerSurface());
+    gFFI.ffiModel.updateEventListener(sessionId, widget.id);''','open')
+    patch(page, '    unawaited(bind.sessionClose(sessionId: sessionId));',
+          '''    gFFI.imageModel.closeBurgerSurface();
+    unawaited(bind.sessionClose(sessionId: sessionId));''','close')
+    patch(page, '''    final adjust = c.getAdjustY();
+    return CustomPaint(
+      painter: ImagePainter(
+          image: m.image,''', '''    final adjust = c.getAdjustY();
+    final texture = m.burgerTexture;
+    final image = m.image;
+    if (isAndroid && texture != null && image != null && s.isFinite && s > 0 &&
+        c.x.isFinite && (c.y + adjust).isFinite) {
+      return IgnorePointer(child: SizedBox.expand(child: Stack(children: [
+        Positioned(left: c.x, top: c.y + adjust, width: image.width * s,
+            height: image.height * s, child: Texture(textureId: texture,
+                filterQuality: FilterQuality.low)),
+      ])));
+    }
+    return CustomPaint(
+      painter: ImagePainter(
+          image: m.image,''', 'texture_widget')
+    # Once an asynchronous codec has taken over, its own frame output is
+    # authoritative. Track the peak for this interval and expire old values.
+    patch(model, '  final int? selected, requested, cap, hz, queue, sent, target, capturePath;',
+          '''  final int? selected, requested, cap, hz, queue, sent, target, capturePath;
+  final int? localMs, inputMs;
+  final bool surface;''', 'metric_fields')
+    patch(model,'      this.allDisplays = false});',
+          '''      this.localMs, this.inputMs, this.surface = false,
+      this.allDisplays = false});''','metric_values')
+    patch(model, '''  void reset(bool isDirect, String path) {
+    hasVideo = false;''', '''  int? _surfaceMs, _surfaceFps, _surfaceGap, _surfaceAt;
+  void surfaceSample(int? ms, int? fps, int? gap) {
+    _surfaceAt = _clock.elapsedMilliseconds;
+    if (ms != null && ms >= 0) _surfaceMs = max(_surfaceMs ?? 0, ms);
+    if (gap != null && gap > 0) _surfaceGap = max(_surfaceGap ?? 0, gap);
+    if (fps != null && fps >= 0) _surfaceFps = fps;
+  }
+  void surfaceOff() {
+    _surfaceMs = _surfaceFps = _surfaceGap = _surfaceAt = null;
+  }
+  void reset(bool isDirect, String path) {
+    surfaceOff();
+    hasVideo = false;''','surface_sample')
+    patch(model,'''    points.add(BurgerSample(now, [
+      forDisplay(decode('fps'))?.toDouble(),''', '''    final native = _surfaceAt != null;
+    final fresh = native && _clock.elapsedMilliseconds - _surfaceAt! <= 1750;
+    points.add(BurgerSample(now, [
+      (native ? (fresh ? _surfaceFps : 0) : forDisplay(decode('fps')))?.toDouble(),''', 'measured_fps')
+    patch(model,'''      gapMs: forDisplay(local['gap']),''', '''      gapMs: native ? _surfaceGap : forDisplay(local['gap']),
+      localMs: native ? _surfaceMs : forDisplay(local['local_decode']),
+      inputMs: number(local['input_frame']),
+      surface: native,''','local_stats')
+    patch(model,'''    if (direct != null && (points.last.values.first ?? 0) > 0) {''',
+          '''    _surfaceMs = _surfaceGap = null;
+    if (direct != null && (points.last.values.first ?? 0) > 0) {''','consume')
+    patch(chart,'''      final render = last?.renderMode == 2 ? 'GPU' : last?.renderMode == 1 ? 'CPU' : null;''',
+          '''      final render = last?.surface == true ? label('硬解', 'HW') :
+          isAndroid ? (last?.renderMode == 1 ? label('软解', 'SW') : null) :
+          last?.renderMode == 2 ? 'GPU' : last?.renderMode == 1 ? 'CPU' : null;''','actual_mode')
+    patch(chart, '''      t('往返延迟', 'Delay'),''',
+          '''      isAndroid ? t('网络往返', 'Network RTT') : t('往返延迟', 'Delay'),''','rtt')
+    retry = "relayed ? t('主机到中继重传', 'Host retry') : t('TCP 重传', 'TCP retry'),"
+    kcp = "route.contains('KCP') ? t('KCP 重传', 'KCP retry') : "
+    if kcp + retry in pathlib.Path(chart).read_text(encoding='utf8'):
+        retry = kcp + retry
+    patch(chart,retry,"isAndroid ? t('操作到帧', 'Input to RX') : " + retry, 'input_title')
+    patch(chart,'''    final units = ['FPS', 'ms', hasIcmp ? '%' : 'ms', '%', 'Mbps'];''',
+          '''    final units = ['FPS', 'ms', hasIcmp ? '%' : 'ms', isAndroid ? 'ms' : '%', 'Mbps'];''','input_unit')
+    patch(chart,'''        (row == 2 && !hasIcmp) ? p.gapMs?.toDouble() : p.values[row];''',
+          '''        (row == 2 && !hasIcmp) ? p.gapMs?.toDouble() :
+        row == 3 && isAndroid ? p.inputMs?.toDouble() : p.values[row];''','input_row')
+    patch(chart,'''      final decimals = (row < 2 || (row == 2 && !hasIcmp)) ? 0 : row == 3 ? 2 : 1;''',
+          '''      final decimals = (row < 2 || (row == 2 && !hasIcmp) || (row == 3 && isAndroid)) ? 0 : row == 3 ? 2 : 1;''','input_precision')
+    patch(chart,'''    final stageNames = [t('取帧','Grab'), t('排队','Queue'), t('写入','Write'), t('音频','Audio'),''',
+          '''    final stageNames = [t('取帧','Grab'), t('排队','Queue'),
+        isAndroid ? t('本机解码','Local') : t('写入','Write'), t('音频','Audio'),''','decode_title')
+    patch(chart,'''        recentPeak((p) => p.sendMs), last?.audioMs, recentPeak((p) => p.checksMs),''',
+          '''        recentPeak((p) => isAndroid ? p.localMs : p.sendMs), last?.audioMs, recentPeak((p) => p.checksMs),''','decode_values')
+    patch(chart,'''    text('TCP $rttText', 168, 290, 10.5, _muted, maxWidth: 68);''',
+          '''    text(isAndroid ? (last?.surface == true ? 'MediaCodec' : 'Pixels') : 'TCP $rttText',
+        168, 290, 10.5, _muted, maxWidth: 68);''','pipeline')
 
 
 def _burger_kcp_sources() -> None:
