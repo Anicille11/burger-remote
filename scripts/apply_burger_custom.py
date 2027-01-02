@@ -1948,6 +1948,14 @@ def apply_burger_ios() -> None:
     import json
     import plistlib
 
+    # The controller-only iOS build has no server clock. The Android
+    # sampler does not run here, including when the Rust compiler still
+    # type-checks the disabled branch.
+    source = pathlib.Path("src/client/io_loop.rs")
+    replace_exact(source, 'self.burger_probe.begin(crate::server::burger_media_ms())',
+                  'self.burger_probe.begin(0)', 'ios_input_disabled')
+    replace_exact(source, 'self.burger_probe.received(msg_in.burger_input_sample, crate::server::burger_media_ms());',
+                  '// Android-only input sampling.', 'ios_input_disabled_echo')
     ios = pathlib.Path("flutter/ios")
     runner = ios / "Runner"
     bundle_id = "com.anicille.burgerremote"
@@ -2217,8 +2225,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.43").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "111").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.44").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "112").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -4539,15 +4547,26 @@ internal object BurgerViewport {
         private var gap = 0
         private var prevNs = 0L
         private var lastPts = 0L
-        @Volatile private var lastOutput = 0L
-        @Volatile private var lastInput = 0L
+        // A stream of compressed inputs is not proof of decoder progress.
+        // Arm on the first pending access unit. Only a rendered frame can
+        // extend the deadline. Idle decoders and retired streams have no work.
+        private val progress = Any()
+        private var waitingSinceNs: Long? = null
+        private var lastInput = 0L
+        private var armed = false
         private val watchdog = object : Runnable {
             override fun run() {
                 if (stopped.get() || page.closed || page.decoder !== this@AvcHevc) return
-                val now = System.nanoTime()/1000
-                val pending = lastInput > lastOutput
-                if (pending && now - lastInput > 350000L) fail()
-                else page.events.postDelayed(this, 180L)
+                val remaining = synchronized(progress) {
+                    val start = waitingSinceNs
+                    if (start == null) {
+                        armed = false
+                        return
+                    }
+                    350000000L - (System.nanoTime() - start)
+                }
+                if (remaining <= 0L) fail()
+                else page.events.postDelayed(this, (remaining + 999999L) / 1000000L)
             }
         }
 
@@ -4577,7 +4596,6 @@ internal object BurgerViewport {
             mc.setCallback(this,page.events)
             mc.configure(fmt,target,null,0)
             mc.start()
-            page.events.postDelayed(watchdog,180L)
         }
 
         fun submit(data: ByteArray, age: Int): Boolean {
@@ -4593,7 +4611,14 @@ internal object BurgerViewport {
                 // Use local arrival time as the opaque presentation timestamp.
                 // No subtraction of clocks from different endpoints.
                 lastPts = maxOf(lastPts+1, arrived)
-                lastInput = lastPts
+                synchronized(progress) {
+                    lastInput = lastPts
+                    if (waitingSinceNs == null) waitingSinceNs = System.nanoTime()
+                    if (!armed) {
+                        armed = true
+                        page.events.postDelayed(watchdog,350L)
+                    }
+                }
                 mc.queueInputBuffer(slot,0,data.size,lastPts,0)
                 return true
             } catch (_: Exception) { return false }
@@ -4610,7 +4635,9 @@ internal object BurgerViewport {
                 if (!render) return
                 val now = System.nanoTime()
                 val pts = info.presentationTimeUs
-                lastOutput = maxOf(lastOutput,pts)
+                synchronized(progress) {
+                    waitingSinceNs = if (pts < lastInput) now else null
+                }
                 if (prevNs != 0L) gap = maxOf(gap,((now-prevNs)/1000000L).coerceAtMost(60000).toInt())
                 prevNs = now
                 count++
@@ -5054,6 +5081,112 @@ struct BurgerViewStats {''', 'input_tracker')
     patch(chart,'''    text('TCP $rttText', 168, 290, 10.5, _muted, maxWidth: 68);''',
           '''    text(isAndroid ? (last?.surface == true ? 'MediaCodec' : 'Pixels') : 'TCP $rttText',
         168, 290, 10.5, _muted, maxWidth: 68);''','pipeline')
+
+
+
+    # A phone renders a single monitor. Stale threads must not own its
+    # surface if we return to an earlier display or change its resolution.
+    patch(io, '''                        self.handler.handle_peer_switch_display(&s);
+                        if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {''',
+          '''                        #[cfg(target_os = "android")]
+                        {
+                            self.video_threads.retain(|&d, _| d == s.display as usize);
+                            if s.width > 0 && s.height > 0 {
+                                let mut lc = self.handler.lc.write().unwrap();
+                                if let Some(d) = lc.peer_info.as_mut()
+                                    .and_then(|info| info.displays.get_mut(s.display as usize)) {
+                                    d.width = s.width as _;
+                                    d.height = s.height as _;
+                                }
+                            }
+                        }
+                        self.handler.handle_peer_switch_display(&s);
+                        if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {''', 'switch_dimensions')
+    patch(io, '''                    self.handler.set_displays(&pi.displays);''',
+          '''                    #[cfg(target_os = "android")]
+                    if !pi.displays.is_empty() {
+                        let mut lc = self.handler.lc.write().unwrap();
+                        if let Some(cached) = lc.peer_info.as_mut() {
+                            cached.displays.clone_from(&pi.displays);
+                        }
+                    }
+                    self.handler.set_displays(&pi.displays);''', 'peer_dimensions')
+    # Publish monitor geometry and arm first-frame callbacks before any
+    # Android option lookup yields to the independent texture channel.
+    patch(model, """    final connType = parent.target?.connType;
+    if (isPeerAndroid) {""", """    final connType = parent.target?.connType;
+    Future<void>? pendingTouch;
+    if (isPeerAndroid) {""", 'first_peer')
+    patch(model, """        final optSession = await bind.sessionGetOption(
+            sessionId: sessionId, arg: kOptionTouchMode);
+        _touchMode = optSession != '';""", """        Future<void> loadTouch() async {
+          final optSession = await bind.sessionGetOption(
+              sessionId: sessionId, arg: kOptionTouchMode);
+          if (parent.target?.id == peerId || !isAndroid) {
+            _touchMode = optSession != '';
+          }
+        }
+        if (isAndroid && connType == ConnType.defaultConn) {
+          pendingTouch = loadTouch();
+        } else {
+          await loadTouch();
+        }""", 'first_option')
+    patch(model, """    _pi.isSet.value = true;
+    stateGlobal.resetLastResolutionGroupValues(peerId);""", """    _pi.isSet.value = true;
+    if (isAndroid && connType == ConnType.defaultConn) {
+      parent.target?.imageModel.burgerSurfaceReady();
+    }
+    stateGlobal.resetLastResolutionGroupValues(peerId);""", 'first_geometry')
+    patch(model, """      tryUseAllMyDisplaysForTheRemoteSession(peerId);
+    }
+  }""", """      tryUseAllMyDisplaysForTheRemoteSession(peerId);
+    }
+    if (pendingTouch != null) await pendingTouch;
+  }""", 'first_touch_done')
+    patch(model, """          burgerTexture = id;
+          notifyListeners();""", """          burgerTexture = id;
+          burgerSurfaceReady();""", 'first_surface')
+    patch(model, """  void clearBurgerSurface() {""", """  Size? get burgerFrameSize {
+    if (burgerTexture != null) {
+      final pi = parent.target?.ffiModel.pi;
+      if (pi == null) return null;
+      final rect = pi.getDisplayRect(pi.currentDisplay);
+      return rect != null && !rect.isEmpty ? rect.size : null;
+    }
+    final img = _image;
+    return img == null ? null : Size(img.width.toDouble(), img.height.toDouble());
+  }
+
+  void burgerSurfaceReady() {
+    final ffi = parent.target;
+    if (ffi == null || burgerTexture == null || burgerFrameSize == null) return;
+    notifyListeners();
+    if (ffi.ffiModel.waitForFirstImage.value ||
+        ffi.ffiModel.waitForImageDialogShow.value) {
+      unawaited(ffi.onEvent2UIRgba());
+    }
+  }
+
+  void clearBurgerSurface() {""", 'first_native_size')
+    for name in ('maxScale', 'minScale'):
+        prefix = '  double get ' + name + ' {'
+        patch(model, prefix + """
+    if (_image == null) return 1.5;
+    final size = parent.target!.canvasModel.getSize();
+    final xscale = size.width / _image!.width;
+    final yscale = size.height / _image!.height;""", prefix + """
+    final frame = burgerFrameSize;
+    if (frame == null || frame.isEmpty) return 1.5;
+    final size = parent.target!.canvasModel.getSize();
+    final xscale = size.width / frame.width;
+    final yscale = size.height / frame.height;""", 'first_' + name)
+    for tail in ('final s = _scale;', 'final scale = parent.target?.canvasModel.scale ?? 1.0;'):
+        patch(model, 'if (parent.target?.imageModel.image == null) return;\n    ' + tail,
+              'if (parent.target?.imageModel.burgerFrameSize == null) return;\n    ' + tail,
+              'first_input_' + ('scale' if 's =' in tail else 'pan'))
+    patch(page, """    final texture = m.burgerTexture;
+    final image = m.image;""", """    final texture = m.burgerTexture;
+    final image = m.burgerFrameSize;""", 'first_texture_size')
 
 
 def _burger_kcp_sources() -> None:
