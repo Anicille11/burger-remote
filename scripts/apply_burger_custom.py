@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.28").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "96").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.29").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "97").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3465,11 +3465,345 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_tcp_backpressure()
     apply_burger_transport_flow()
     apply_burger_session_and_capture()
+    apply_burger_udp_direct()
     apply_burger_portable_update(update_base_url)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_burger_udp_direct() -> None:
+    """Try direct UDP/KCP only on authenticated desktop sessions. Keep TCP on probe failure."""
+    def patch(file: str, old: str, new: str, label: str) -> None:
+        replace_exact(pathlib.Path(file), old, new, "burger_udp_direct_" + label)
+
+    patch('libs/base/protos/message.proto', r'''  bool trusted_device_v2_supported = 19;''',
+          r'''  bool trusted_device_v2_supported = 19;
+  bool burger_udp_direct = 122;''', 'login_opt_in')
+
+    patch('libs/base/protos/message.proto', r'''message Message {
+''',
+          r'''message Message {
+  bytes burger_udp_path = 122;
+''', 'encrypted_control')
+
+    patch('libs/hbb_common/src/tcp.rs', r'''    #[cfg(windows)]
+    fn burger_tcp(&self) -> Option<&tokio::net::TcpStream>;''',
+          r'''    fn burger_tcp(&self) -> Option<&tokio::net::TcpStream>;''', 'inspect_native_endpoints_0')
+
+    patch('libs/hbb_common/src/tcp.rs', r'''    #[cfg(windows)]
+    fn burger_tcp(&self) -> Option<&tokio::net::TcpStream> {''',
+          r'''    fn burger_tcp(&self) -> Option<&tokio::net::TcpStream> {''', 'inspect_native_endpoints_1')
+
+    patch('src/common.rs', r'''pub fn get_udp_punch_enabled() -> bool {
+    config::option2bool(''',
+          r'''pub fn get_udp_punch_enabled() -> bool {
+    if LocalConfig::get_option(keys::OPTION_ENABLE_UDP_PUNCH).is_empty()
+        && !is_public(&Config::get_rendezvous_server()) {
+        return false;
+    }
+    config::option2bool(''', 'keep_legacy_hbbs_policy')
+
+    patch('src/common.rs', r'''    if key == keys::OPTION_ENABLE_UDP_PUNCH
+        || key == keys::OPTION_ENABLE_IPV6_PUNCH''',
+          r'''    if key == keys::OPTION_ENABLE_UDP_PUNCH && v.is_empty() && cfg!(any(windows, target_os = "android")) {
+        return "Y".into();
+    }
+    if key == keys::OPTION_ENABLE_UDP_PUNCH
+        || key == keys::OPTION_ENABLE_IPV6_PUNCH''', 'show_effective_udp_default')
+
+    patch('src/common.rs', r'''#[inline]
+pub fn is_udp_disabled() -> bool {''',
+          r'''// The normal authenticated TCP link remains in use until both parties have
+// tested, and explicitly accepted, the same UDP path. No relay/server changes.
+pub(crate) mod burger_udp {
+    use base::message_proto::Message;
+    use crate::kcp_stream::KcpStream;
+    use hbb_common::{
+        anyhow::anyhow, bail, bytes::BytesMut, config::{self, Config, LocalConfig, keys},
+        futures::{future::select_ok, FutureExt}, log,
+        protobuf::Message as _, tokio::{self, net::UdpSocket}, ResultType, Stream,
+    };
+    use std::{collections::VecDeque, net::{IpAddr, Ipv4Addr, SocketAddr}, sync::Arc, time::Duration};
+    pub type Queue = VecDeque<BytesMut>;
+    type Candidate = (Arc<UdpSocket>, u16);
+    const PORT: u8 = 2;
+    const VOTE: u8 = 3;
+    pub const OFFER: &[u8] = &[1];
+    const CHALLENGE: usize = 24;
+    const PROBE_SIZE: usize = 3072;
+
+    pub fn enabled() -> bool {
+        if !cfg!(any(windows, target_os = "android")) || super::is_udp_disabled()
+            || Config::is_proxy() || config::use_ws() { return false; }
+        let v = if cfg!(windows) {
+            LocalConfig::get_option_from_file(keys::OPTION_ENABLE_UDP_PUNCH)
+        } else { LocalConfig::get_option(keys::OPTION_ENABLE_UDP_PUNCH) };
+        config::option2bool(keys::OPTION_ENABLE_UDP_PUNCH, &v)
+    }
+
+    fn public(ip: Ipv4Addr) -> bool {
+        let [a,b,c,_] = ip.octets();
+        a != 0 && a < 224 && !ip.is_private() && !ip.is_loopback() && !ip.is_link_local()
+            && !ip.is_documentation() && !(a == 100 && (64..128).contains(&b))
+            && !(a == 198 && (b == 18 || b == 19)) && !(a == 192 && b == 0 && c == 0)
+    }
+
+    // The UDP peer IP is always the address of the authenticated TCP socket.
+    // Nothing in a peer's candidate message can redirect probes to another IP.
+    pub fn endpoints(stream: &Stream) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        if !stream.is_secured() || !enabled() { return None; }
+        let Stream::Tcp(s) = stream else { return None; };
+        let tcp = s.0.get_ref().0.as_ref().burger_tcp()?;
+        let IpAddr::V4(local) = hbb_common::try_into_v4(tcp.local_addr().ok()?).ip() else { return None; };
+        let IpAddr::V4(remote) = hbb_common::try_into_v4(tcp.peer_addr().ok()?).ip() else { return None; };
+        (public(remote) && !local.is_unspecified() && !local.is_loopback()).then_some((local, remote))
+    }
+
+    async fn query(local: Ipv4Addr, server: String) -> ResultType<Candidate> {
+        let addr = tokio::net::lookup_host(server).await?
+            .find(|a| matches!(a.ip(), IpAddr::V4(v) if public(v)))
+            .ok_or_else(|| anyhow!("no STUN IPv4 route"))?;
+        let socket = UdpSocket::bind((local, 0)).await?;
+        let stun = stunclient::StunClient::new(addr);
+        let mapped = stun.query_external_address_async(&socket).await?;
+        if mapped.port() < 1024 || !matches!(mapped.ip(), IpAddr::V4(v) if public(v)) {
+            bail!("no public UDP binding");
+        }
+        Ok((Arc::new(socket), mapped.port()))
+    }
+
+    async fn discover(local: Ipv4Addr) -> Option<Candidate> {
+        let queries: Vec<_> = hbb_common::webrtc::WebRTCStream::default_stun_servers()
+            .into_iter().map(|s| query(local, s).boxed()).collect();
+        if queries.is_empty() { return None; }
+        let (candidate, _) = tokio::time::timeout(Duration::from_millis(650),
+            select_ok(queries)).await.ok()?.ok()?;
+        Some(candidate)
+    }
+
+    async fn signal(tcp: &mut Stream, frame: &[u8]) -> ResultType<()> {
+        let mut msg = Message::new();
+        msg.burger_udp_path = frame.to_vec().into();
+        tcp.send(&msg).await
+    }
+
+    async fn reply(tcp: &mut Stream, queue: &mut Queue, host: bool) -> ResultType<Vec<u8>> {
+        let mut queued = 0usize;
+        loop {
+            let bytes = tcp.next().await.ok_or_else(|| anyhow!("TCP peer closed during UDP setup"))??;
+            let msg = Message::parse_from_bytes(&bytes)?;
+            if !msg.burger_udp_path.is_empty() && msg.union.is_none() {
+                if msg.burger_udp_path.len() > CHALLENGE + 3 { bail!("invalid UDP signal"); }
+                return Ok(msg.burger_udp_path.to_vec());
+            }
+            // Only the host may have ordinary in-flight requests ahead of the
+            // reply. Keep them for the original session dispatcher, in order.
+            queued = queued.saturating_add(bytes.len());
+            if !host || queue.len() >= 32 || queued > 256 * 1024 { bail!("unexpected UDP negotiation input"); }
+            queue.push_back(bytes);
+        }
+    }
+
+    async fn test_path(sock: Arc<UdpSocket>, remote: SocketAddr, host: bool, mine: &[u8], theirs: &[u8])
+        -> ResultType<(KcpStream, Stream)> {
+        sock.connect(remote).await?;
+        let init = super::punch_udp(sock.clone(), host).await?;
+        let wait = Duration::from_millis(650);
+        let (guard, mut path) = if host { KcpStream::accept(sock, wait, init).await? }
+            else { KcpStream::connect(sock, wait).await? };
+        // Exchange disposable probes only. Validate both directions and
+        // fragmentation before considering this path usable for desktop video.
+        let mut probe = vec![0u8; PROBE_SIZE];
+        probe[..CHALLENGE].copy_from_slice(mine);
+        path.set_max_packet_length(PROBE_SIZE);
+        path.send_raw(probe).await?;
+        let check = path.next().await.ok_or_else(|| anyhow!("UDP preflight closed"))??;
+        if check.len() != PROBE_SIZE || &check[..CHALLENGE] != theirs { bail!("UDP preflight mismatch"); }
+        Ok((guard, path))
+    }
+
+    pub async fn negotiate(tcp: &mut Stream, host: bool, queue: &mut Queue, endpoints: Option<(Ipv4Addr, Ipv4Addr)>)
+        -> ResultType<Option<KcpStream>> {
+        if !tcp.is_secured() || !matches!(tcp, Stream::Tcp(_)) { bail!("secure TCP required"); }
+        if host { signal(tcp, OFFER).await?; }
+        let binding = match endpoints {
+            Some((local, remote)) => discover(local).await.map(|(s,port)| (s, port, remote)),
+            None => None,
+        };
+        let mut msg = [0u8; 3 + CHALLENGE];
+        msg[0] = PORT;
+        hbb_common::sodiumoxide::randombytes::randombytes_into(&mut msg[3..]);
+        if let Some((_, port, _)) = binding.as_ref() {
+            msg[1..3].copy_from_slice(&port.to_be_bytes());
+        }
+        signal(tcp, &msg).await?;
+        let candidate = reply(tcp, queue, host).await?;
+        if candidate.len() != msg.len() || candidate[0] != PORT { bail!("invalid UDP offer"); }
+        let port = u16::from_be_bytes([candidate[1],candidate[2]]);
+        let Some((sock,_, ip)) = binding.filter(|_| port >= 1024) else {
+            log::info!("Burger UDP: no usable mapping, TCP retained");
+            return Ok(None);
+        };
+        let work = test_path(sock, SocketAddr::new(ip.into(), port), host, &msg[3..], &candidate[3..]);
+        let path = match tokio::time::timeout(Duration::from_millis(1150), work).await {
+            Ok(Ok(pair)) => Some(pair),
+            Ok(Err(_)) => { log::info!("Burger UDP: path preflight failed"); None }
+            Err(_) => { log::info!("Burger UDP: path preflight timed out"); None }
+        };
+        signal(tcp, &[VOTE, u8::from(path.is_some())]).await?;
+        let vote = reply(tcp, queue, host).await?;
+        if vote != [VOTE, 0] && vote != [VOTE, 1] { bail!("invalid UDP path vote"); }
+        let Some((guard, mut next)) = path.filter(|_| vote[1] == 1) else {
+            log::info!("Burger UDP: fallback confirmed, TCP retained");
+            return Ok(None);
+        };
+        let Stream::Tcp(current) = tcp else { bail!("expected TCP session"); };
+        let Stream::Tcp(next) = &mut next else { bail!("expected KCP framing"); };
+        // Carry over the original negotiated crypto states, permissions and
+        // timeout. All prior TCP messages have been drained up to both votes.
+        std::mem::swap(&mut current.0, &mut next.0);
+        current.1 = next.1;
+        tcp.set_max_packet_length(usize::MAX);
+        log::info!("Burger UDP: both preflights passed, direct UDP/KCP active");
+        Ok(Some(guard))
+    }
+}
+
+
+#[inline]
+pub fn is_udp_disabled() -> bool {''', 'direct_udp_negotiation')
+
+    patch('src/client.rs', r'''    pub force_relay: bool,''',
+          r'''    pub force_relay: bool,
+    pub burger_udp_requested: bool,''', 'state')
+
+    patch('src/client.rs', r'''            username: pure_id,
+            password: password.into(),''',
+          r'''            username: pure_id,
+            password: password.into(),
+            burger_udp_direct: self.burger_udp_requested && self.conn_type == ConnType::DEFAULT_CONN,''', 'signal_on_login')
+
+    patch('src/client/io_loop.rs', r'''                let is_secured = peer.is_secured();''',
+          r'''                let is_secured = peer.is_secured();
+                {
+                    let permitted = direct && is_secured && pk.is_some() && kcp.is_none()
+                        && stream_type == "TCP" && conn_type == ConnType::DEFAULT_CONN
+                        && crate::common::burger_udp::endpoints(&peer).is_some();
+                    let mut lc = self.handler.lc.write().unwrap();
+                    lc.burger_udp_requested = permitted && !lc.force_relay;
+                    log::debug!("Burger UDP: authenticated path eligible={}", lc.burger_udp_requested);
+                }''', 'controller_gate')
+
+    patch('src/client/io_loop.rs', r'''    first_frame: bool,''',
+          r'''    first_frame: bool,
+    burger_udp_ready: Option<crate::kcp_stream::KcpStream>,
+    burger_udp_live: bool,''', 'pending_path')
+
+    patch('src/client/io_loop.rs', r'''            first_frame: false,''',
+          r'''            first_frame: false,
+            burger_udp_ready: None,
+            burger_udp_live: false,''', 'reset_path')
+
+    patch('src/client/io_loop.rs', r'''Ok(((mut peer, direct, pk, kcp, stream_type),''',
+          r'''Ok(((mut peer, direct, pk, mut kcp, stream_type),''', 'live_guard')
+
+    patch('src/client/io_loop.rs', r'''                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                            break
+                                        }''',
+          r'''                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                            break
+                                        }
+                                        if let Some(guard) = self.burger_udp_ready.take() {
+                                            kcp = Some(guard);
+                                            self.burger_udp_live = true;
+                                            self.handler.set_connection_type(true, true, "UDP");
+                                        }''', 'adopt_kcp_watchdog')
+
+    patch('src/client/io_loop.rs', r'''        if let Ok(msg_in) = Message::parse_from_bytes(&data) {''',
+          r'''        if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+            if !msg_in.burger_udp_path.is_empty() && msg_in.union.is_none() {
+                let requested = {
+                    let mut lc = self.handler.lc.write().unwrap();
+                    std::mem::take(&mut lc.burger_udp_requested)
+                };
+                if !requested || self.first_frame || self.burger_udp_live
+                    || &msg_in.burger_udp_path[..] != crate::common::burger_udp::OFFER {
+                    log::warn!("Unexpected UDP setup message");
+                    return false;
+                }
+                let endpoints = crate::common::burger_udp::endpoints(peer);
+                let mut queue = Default::default();
+                match hbb_common::tokio::time::timeout(std::time::Duration::from_secs(6),
+                    crate::common::burger_udp::negotiate(peer, false, &mut queue, endpoints)).await {
+                    Ok(Ok(path)) => { self.burger_udp_ready = path; return true; }
+                    _ => { log::warn!("Burger UDP: TCP control exchange interrupted"); return false; }
+                }
+            }
+            if matches!(msg_in.union.as_ref(), Some(message::Union::LoginResponse(r)) if r.has_peer_info()) {
+                self.handler.lc.write().unwrap().burger_udp_requested = false;
+            }''', 'accept_offer')
+
+    patch('src/client/io_loop.rs', r'''                        log::info!("Received first video frame");''',
+          r'''                        log::info!("Received first video frame");
+                        if self.burger_udp_live && peer.is_secured() {
+                            log::info!("Burger UDP: first encrypted desktop frame over direct UDP/KCP");
+                        }''', 'video_evidence')
+
+    patch('src/server/connection.rs', r'''    stream: &'a mut Stream,''',
+          r'''    stream: &'a mut Stream,
+    burger_pending: crate::common::burger_udp::Queue,
+    burger_kcp: Option<crate::kcp_stream::KcpStream>,
+    burger_initial_kcp: bool,''', 'host_state')
+
+    patch('src/server/connection.rs', r'''        let mut conn = Connection {
+            inner:''',
+          r'''        let mut conn = Connection {
+            burger_pending: Default::default(),
+            burger_kcp: None,
+            burger_initial_kcp: is_kcp,
+            inner:''', 'host_init')
+
+    patch('src/server/connection.rs', r'''            is_kcp,
+        } = meta;''',
+          r'''            mut is_kcp,
+        } = meta;''', 'live_transport_flag')
+
+    patch('src/server/connection.rs', r'''                res = conn.stream.next() => {''',
+          r'''                res = async {
+                    if let Some(bytes) = conn.burger_pending.pop_front() {
+                        Some(Ok(bytes))
+                    } else { conn.stream.next().await }
+                } => {''', 'handle_early_requests')
+
+    patch('src/server/connection.rs', r'''        loop {
+            tokio::select! {''',
+          r'''        loop {
+            is_kcp |= conn.burger_kcp.is_some();
+            tokio::select! {''', 'activate_stats')
+
+    patch('src/server/connection.rs', r'''        msg_out.set_login_response(res);
+        self.send(msg_out).await;
+        self.update_scoped_login_options().await;''',
+          r'''        if self.authorized && conn_type == 0 && res.has_peer_info() && self.lr.burger_udp_direct
+            && !self.burger_initial_kcp && self.burger_kcp.is_none() {
+            if let Some(pair) = crate::common::burger_udp::endpoints(self.stream)
+                .filter(|(_, ip)| self.ip.parse::<std::net::Ipv4Addr>().ok() == Some(*ip)) {
+                match hbb_common::tokio::time::timeout(std::time::Duration::from_secs(6),
+                    crate::common::burger_udp::negotiate(self.stream, true, &mut self.burger_pending, Some(pair))).await {
+                    Ok(Ok(path)) => self.burger_kcp = path,
+                    _ => { log::warn!("Burger UDP: TCP control exchange interrupted"); return false; }
+                }
+            }
+        }
+        msg_out.set_login_response(res);
+        self.send(msg_out).await;
+        self.update_scoped_login_options().await;''', 'host_authorized_only')
+
+    patch('flutter/lib/common/widgets/overlay.dart', r'''      final transport = model.webrtcTransport ?? h.transport;''',
+          r'''      final transport = model.webrtcTransport ??
+          (h.transport == 'UDP' ? 'UDP/KCP' : h.transport);''', 'path_badge')
 
 
 def apply_burger_session_and_capture() -> None:
