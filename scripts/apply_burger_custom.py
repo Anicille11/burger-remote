@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.29").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "97").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.30").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "98").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3466,11 +3466,482 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_transport_flow()
     apply_burger_session_and_capture()
     apply_burger_udp_direct()
+    apply_burger_video_window()
     apply_burger_portable_update(update_base_url)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_burger_video_window() -> None:
+    """Limit outstanding video per direct KCP session and recover decoder bursts once."""
+    def patch(file: str, old: str, new: str, label: str) -> None:
+        replace_exact(pathlib.Path(file), old, new, 'burger_window_' + label)
+
+    patch('libs/base/protos/message.proto', r'''  bool burger_udp_direct = 122;''',
+          r'''  bool burger_udp_direct = 122;
+  bool burger_udp_window = 123;''', 'flow_capability')
+
+    patch('libs/base/protos/message.proto', r'''  bytes burger_udp_path = 122;''',
+          r'''  bytes burger_udp_path = 122;
+  uint64 burger_video_serial = 123;
+  uint64 burger_video_receipt = 124;''', 'serial_and_receipt')
+
+    patch('src/client.rs', r'''            burger_udp_direct: self.burger_udp_requested && self.conn_type == ConnType::DEFAULT_CONN,''',
+          r'''            burger_udp_direct: self.burger_udp_requested && self.conn_type == ConnType::DEFAULT_CONN,
+            burger_udp_window: self.burger_udp_requested && self.conn_type == ConnType::DEFAULT_CONN,''', 'request_credit')
+
+    patch('src/server/connection.rs', r'''const SEC30: Duration = Duration::from_secs(30);''',
+          r'''// KCP accepts a write into a reliable local queue before the peer has read
+// any of it. Bound new desktop production by the real number of unread frames.
+// This state lives only on the connection task. Input and audio are never gated.
+#[derive(Default)]
+struct BurgerFlight {
+    serial: u64,
+    received: u64,
+    sent: std::collections::VecDeque<(u64, Instant)>,
+    held: std::collections::HashMap<usize, Instant>,
+    deadline: Option<Instant>,
+    best_ms: Option<u32>,
+    stalls: u32,
+}
+
+impl BurgerFlight {
+    fn limit(&self) -> u64 {
+        // One observed baseline round trip at 144 Hz plus four frames for
+        // wake-up jitter. A slow loss recovery must not enlarge the window.
+        let ms = self.best_ms.unwrap_or(28) as u64;
+        ((ms * 144 + 999) / 1000 + 4).clamp(6, 20)
+    }
+    fn next(&self) -> u64 { self.serial.saturating_add(1) }
+    fn sent(&mut self, display: usize, capture: Instant, now: Instant) -> bool {
+        self.serial = self.next();
+        if self.sent.len() >= 32 { self.sent.pop_front(); }
+        self.sent.push_back((self.serial, now));
+        if self.serial.saturating_sub(self.received) < self.limit() { return true; }
+        self.held.insert(display, capture);
+        self.deadline.get_or_insert(now + Duration::from_millis(500));
+        false
+    }
+    fn acknowledge(&mut self, seq: u64, now: Instant) {
+        if seq <= self.received || seq > self.serial { return; }
+        self.received = seq;
+        while let Some(&(s, at)) = self.sent.front() {
+            if s > seq { break; }
+            self.sent.pop_front();
+            if s == seq {
+                let elapsed = now.saturating_duration_since(at).as_millis().min(2000) as u32;
+                self.best_ms = Some(self.best_ms.unwrap_or(100).min(elapsed.max(1)));
+            }
+        }
+    }
+    fn release(&mut self, now: Instant, mut notify: impl FnMut(usize, Instant)) {
+        let Some(deadline) = self.deadline else { return; };
+        if self.serial.saturating_sub(self.received) >= self.limit() {
+            if now < deadline { return; }
+            // Permit a single new probe per display, not a whole new window.
+            self.stalls = self.stalls.saturating_add(1);
+            if self.stalls == 1 || self.stalls % 20 == 0 {
+                log::debug!("Burger UDP: capture credit timeout, outstanding={} window={}",
+                    self.serial.saturating_sub(self.received), self.limit());
+            }
+        }
+        for (display, frame) in self.held.drain() { notify(display, frame); }
+        self.deadline = None;
+    }
+}
+
+#[cfg(test)]
+mod burger_flight_tests {
+    use super::{BurgerFlight, Duration, Instant};
+    #[test]
+    fn hold_capture_until_ack_and_ignore_invalid_receipts() {
+        let t = Instant::now();
+        let mut g = BurgerFlight::default();
+        let limit = g.limit();
+        for n in 1..=limit { assert_eq!(g.sent(0,t,t),n<limit); }
+        for bad in [0,limit+1,u64::MAX] { g.acknowledge(bad,t); }
+        g.release(t,|_,_| panic!("unearned credit"));
+        g.acknowledge(limit,t+Duration::from_millis(16));
+        g.acknowledge(limit-1,t);
+        let mut ok=0;
+        g.release(t+Duration::from_millis(16),|d,stamp| {
+            assert_eq!((d,stamp),(0,t)); ok+=1;
+        });
+        g.release(t+Duration::from_secs(1),|_,_|panic!("duplicate credit"));
+        assert_eq!(ok,1);
+        assert_eq!(g.received,limit);
+        assert_eq!(g.limit(),7);
+    }
+    #[test]
+    fn one_timeout_releases_one_more_frame_per_display() {
+        let t=Instant::now();
+        let mut g=BurgerFlight::default();
+        for _ in 0..g.limit(){g.sent(1,t,t);}
+        assert!(!g.sent(3,t,t));
+        g.release(t+Duration::from_millis(499),|_,_|panic!("early"));
+        let mut ready=Vec::new();
+        g.release(t+Duration::from_millis(500),|d,_|ready.push(d));
+        ready.sort(); assert_eq!(ready,vec![1,3]);
+        assert!(!g.sent(1,t,t+Duration::from_millis(501)));
+        assert!(!g.sent(3,t,t+Duration::from_millis(502)));
+        g.release(t+Duration::from_millis(880),|_,_|panic!("new full window"));
+        g.acknowledge(g.serial,t+Duration::from_millis(940));
+        g.release(t+Duration::from_millis(941),|_,_|ready.push(0));
+        assert_eq!(ready.len(),4);
+        assert!(g.held.is_empty());
+    }
+    #[test]
+    fn steady_144fps_over_25ms_never_starves() {
+        let mut g=BurgerFlight::default();
+        let t=Instant::now();
+        for i in 0..864u64 {
+            let now=t+Duration::from_micros(i*1_000_000/144);
+            if i>=4 { g.acknowledge(i-3,now); }
+            assert!(g.sent(0,now,now));
+        }
+        assert_eq!(g.sent.len(),4);
+        assert_eq!(g.serial,864);
+    }
+}
+
+const SEC30: Duration = Duration::from_secs(30);''', 'flight_window')
+
+    patch('src/server/connection.rs', r'''        let mut manual_disconnect = false;
+        loop {
+            is_kcp |= conn.burger_kcp.is_some();
+            tokio::select! {''',
+          r'''        let mut manual_disconnect = false;
+        let mut burger_flight = BurgerFlight::default();
+        loop {
+            is_kcp |= conn.burger_kcp.is_some();
+            let flow = conn.burger_kcp.is_some() && conn.authorized
+                && conn.lr.burger_udp_window && !conn.video_ack_required && conn.is_authed_remote_conn();
+            burger_flight.release(Instant::now(), |display, at| {
+                video_service::notify_video_frame_fetched(display, id, Some(at.into()));
+            });
+            let credit_deadline = burger_flight.deadline;
+            tokio::select! {
+                _ = time::sleep_until(credit_deadline.unwrap_or_else(Instant::now)), if credit_deadline.is_some() => {
+                    continue;
+                }''', 'input_independent_credit')
+
+    patch('src/server/connection.rs', r'''                                if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                                    if !conn.on_message(msg_in).await {''',
+          r'''                                if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                                    if flow && msg_in.burger_video_receipt != 0 && msg_in.union.is_none() {
+                                        burger_flight.acknowledge(msg_in.burger_video_receipt, Instant::now());
+                                        continue;
+                                    }
+                                    if !conn.on_message(msg_in).await {''', 'cumulative_receipts')
+
+    patch('src/server/connection.rs', r'''                    if local_ack && duplex { notify(); }
+                    if let Some(message::Union::VideoFrame(vf)) = &value.union {''',
+          r'''                    if local_ack && duplex { notify(); }
+                    if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                        if controlled && burger_flight.sent(vf.display as usize, instant, burger_write_start) {
+                            notify();
+                        }''', 'defer_until_receipt')
+
+    patch('src/server/connection.rs', r'''                    let local_ack = !conn.video_ack_required;
+                    let notify = || {
+                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                        }
+                    };
+                    if local_ack && !duplex { notify(); }''',
+          r'''                    let controlled = flow && matches!(&value.union, Some(message::Union::VideoFrame(_)));
+                    let mut value = value;
+                    if controlled {
+                        Arc::make_mut(&mut value).burger_video_serial = burger_flight.next();
+                    }
+                    let local_ack = !conn.video_ack_required;
+                    let notify = || {
+                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                        }
+                    };
+                    if local_ack && !duplex && !controlled { notify(); }''', 'per_connection_sequence')
+
+    patch('src/client/io_loop.rs', r'''                Some(message::Union::VideoFrame(vf)) => {''',
+          r'''                Some(message::Union::VideoFrame(vf)) => {
+                    if self.burger_udp_live && msg_in.burger_video_serial != 0 {
+                        let mut receipt = Message::new();
+                        receipt.burger_video_receipt = msg_in.burger_video_serial;
+                        if peer.send(&receipt).await.is_err() { return false; }
+                    }''', 'receive_credit')
+
+    patch('src/client.rs', r'''use crossbeam_queue::ArrayQueue;
+''',
+          r'''''', 'remove_array_import')
+
+    patch('src/client/io_loop.rs', r'''use crossbeam_queue::ArrayQueue;
+''',
+          r'''''', 'remove_loop_import')
+
+    patch('src/client.rs', r'''/// Media data.
+pub enum MediaData {
+    VideoQueue,
+    VideoFrame(Box<VideoFrame>),''',
+          r'''// A wake belongs to one decoder generation. Retired wakes must never
+// consume the keyframe or any dependent frame of the next generation.
+pub struct BurgerVideoQueue<T> {
+    pending: std::collections::VecDeque<T>,
+    generation: u64,
+    waiting: Option<std::time::Instant>,
+}
+
+impl<T> Default for BurgerVideoQueue<T> {
+    fn default() -> Self {
+        Self { pending: Default::default(), generation: 0, waiting: None }
+    }
+}
+
+impl<T> BurgerVideoQueue<T> {
+    pub fn len(&self) -> usize { self.pending.len() }
+    pub fn capacity(&self) -> usize { VIDEO_QUEUE_SIZE }
+    pub fn is_empty(&self) -> bool { self.pending.is_empty() }
+    fn retire(&mut self) -> u32 {
+        let n = self.len() as u32;
+        self.pending.clear();
+        self.generation = self.generation.wrapping_add(1);
+        n
+    }
+    pub fn refresh(&mut self, now: std::time::Instant) -> u32 {
+        self.waiting = Some(now);
+        self.retire()
+    }
+    // Return the wake generation, number of actually discarded frames, and
+    // whether the peer needs a refresh. Never decode a delta after a gap.
+    pub fn offer(&mut self, frame: T, key: bool, now: std::time::Instant) -> (Option<u64>, u32, bool) {
+        if key {
+            self.waiting = None;
+        } else if let Some(since) = self.waiting {
+            let retry = now.saturating_duration_since(since) >= std::time::Duration::from_millis(1500);
+            if retry { self.waiting = Some(now); }
+            return (None, 1, retry);
+        }
+        let mut dropped = 0;
+        if self.len() >= VIDEO_QUEUE_SIZE {
+            dropped = self.retire();
+            if !key {
+                self.waiting = Some(now);
+                return (None, dropped + 1, true);
+            }
+        }
+        self.pending.push_back(frame);
+        (Some(self.generation), dropped, false)
+    }
+    pub fn pop(&mut self, generation: u64) -> Option<T> {
+        if generation != self.generation { return None; }
+        self.pending.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod burger_video_queue_tests {
+    use super::{BurgerVideoQueue, VIDEO_QUEUE_SIZE};
+    use std::time::{Instant,Duration};
+    #[test]
+    fn one_burst_is_one_refresh_and_one_drop_per_frame() {
+        let now = Instant::now();
+        let mut q = BurgerVideoQueue::default();
+        let (mut drops,mut refreshes) = (0,0);
+        for i in 0..343 {
+            let (_, lost, refresh) = q.offer(i, false, now);
+            drops += lost;
+            refreshes += refresh as usize;
+            assert!(q.len() <= VIDEO_QUEUE_SIZE);
+        }
+        assert_eq!((drops,refreshes,q.len()),(343,1,0));
+        assert_eq!(q.offer(343,false,now+Duration::from_millis(1499)),(None,1,false));
+        assert_eq!(q.offer(344,false,now+Duration::from_millis(1500)),(None,1,true));
+        let (wake, lost, _) = q.offer(345,true,now+Duration::from_millis(1510));
+        assert_eq!(lost,0);
+        assert_eq!(q.pop(0),None);
+        assert_eq!(q.pop(wake.unwrap()),Some(345));
+    }
+    #[test]
+    fn key_at_capacity_needs_no_refresh_and_old_wakes_do_nothing() {
+        let now = Instant::now();
+        let mut q = BurgerVideoQueue::default();
+        for i in 0..VIDEO_QUEUE_SIZE { assert_eq!(q.offer(i,false,now),(Some(0),0,false)); }
+        assert_eq!(q.offer(450,true,now),(Some(1),VIDEO_QUEUE_SIZE as u32,false));
+        assert_eq!(q.offer(451,false,now),(Some(1),0,false));
+        for _ in 0..VIDEO_QUEUE_SIZE { assert_eq!(q.pop(0),None); }
+        assert_eq!(q.pop(1),Some(450));
+        assert_eq!(q.pop(1),Some(451));
+        assert!(q.is_empty());
+    }
+    #[test]
+    fn manual_refresh_cannot_recount_discarded_frames() {
+        let now = Instant::now();
+        let mut q = BurgerVideoQueue::default();
+        for i in 0..20 { q.offer(i,i==0,now); }
+        for i in 0..9 { assert_eq!(q.pop(0),Some(i)); }
+        assert_eq!(q.refresh(now),11);
+        assert_eq!(q.refresh(now),0);
+        assert_eq!(q.offer(26,false,now),(None,1,false));
+        assert_eq!(q.offer(27,true,now),(Some(2),0,false));
+        assert_eq!(q.pop(2),Some(27));
+    }
+}
+
+/// Media data.
+pub enum MediaData {
+    VideoQueue(u64),''', 'ordered_decoder_queue')
+
+    patch('src/client.rs', r'''    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,''',
+          r'''    video_queue: Arc<RwLock<BurgerVideoQueue<VideoFrame>>>,''', 'worker_queue')
+
+    patch('src/client/io_loop.rs', r'''    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,''',
+          r'''    video_queue: Arc<RwLock<client::BurgerVideoQueue<VideoFrame>>>,''', 'owner_queue')
+
+    patch('src/client.rs', r'''    discard_queue: Arc<RwLock<bool>>,
+''',
+          r'''''', 'remove_worker_flag')
+
+    patch('src/client/io_loop.rs', r'''    discard_queue: Arc<RwLock<bool>>,
+''',
+          r'''''', 'remove_owner_flag')
+
+    patch('src/client/io_loop.rs', r'''        let discard_queue = Arc::new(RwLock::new(false));
+''',
+          r'''''', 'remove_flags_0')
+
+    patch('src/client/io_loop.rs', r'''            discard_queue: discard_queue.clone(),
+''',
+          r'''''', 'remove_flags_1')
+
+    patch('src/client/io_loop.rs', r'''            discard_queue,
+''',
+          r'''''', 'remove_flags_2')
+
+    patch('src/client/io_loop.rs', r'''                discard_queue: Default::default(),
+''',
+          r'''''', 'remove_flags_3')
+
+    patch('src/client/io_loop.rs', r'''        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));''',
+          r'''        let video_queue = Arc::new(RwLock::new(client::BurgerVideoQueue::<VideoFrame>::default()));''', 'init_queue')
+
+    patch('src/client/io_loop.rs', r'''                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),''',
+          r'''                video_queue: Arc::new(RwLock::new(client::BurgerVideoQueue::<VideoFrame>::default())),''', 'test_queue')
+
+    patch('src/client.rs', r'''                    MediaData::VideoFrame(_) | MediaData::VideoQueue => {
+                        let vf = match data {
+                            MediaData::VideoFrame(vf) => {
+                                *discard_queue.write().unwrap() = false;
+                                *vf
+                            }
+                            MediaData::VideoQueue => {
+                                if let Some(vf) = video_queue.read().unwrap().pop() {
+                                    if discard_queue.read().unwrap().clone() {
+                                        continue;
+                                    }
+                                    vf
+                                } else {
+                                    continue;
+                                }
+                            }
+                            _ => {
+                                // unreachable!();
+                                continue;
+                            }
+                        };
+''',
+          r'''                    MediaData::VideoQueue(generation) => {
+                        let Some(vf) = video_queue.write().unwrap().pop(generation) else {
+                            continue;
+                        };
+''', 'ignore_retired_wakes')
+
+    patch('src/client/io_loop.rs', r'''                        Some(misc::Union::RefreshVideo(_)) => {
+                            self.video_threads.iter().for_each(|(_, v)| {
+                                let dropped = v.video_queue.read().unwrap().len() as u32;
+                                if dropped > 0 {
+                                    v.burger_drop_count.fetch_add(dropped, Ordering::Relaxed);
+                                }
+                                *v.discard_queue.write().unwrap() = true;
+                            });
+                        }
+                        Some(misc::Union::RefreshVideoDisplay(display)) => {
+                            if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
+                                let dropped = v.video_queue.read().unwrap().len() as u32;
+                                if dropped > 0 {
+                                    v.burger_drop_count.fetch_add(dropped, Ordering::Relaxed);
+                                }
+                                *v.discard_queue.write().unwrap() = true;
+                            }
+                        }
+''',
+          r'''                        Some(misc::Union::RefreshVideo(_)) => {
+                            for thread in self.video_threads.values() { thread.burger_reset_decoder(); }
+                        }
+                        Some(misc::Union::RefreshVideoDisplay(display)) => {
+                            if let Some(thread) = self.video_threads.get(&(display as usize)) {
+                                thread.burger_reset_decoder();
+                            }
+                        }
+''', 'count_actual_invalidations')
+
+    patch('src/client/io_loop.rs', r'''                    if Self::contains_key_frame(&vf) {
+                        thread
+                            .video_sender
+                            .send(MediaData::VideoFrame(Box::new(vf)))
+                            .ok();
+                    } else {
+                        let video_queue = thread.video_queue.read().unwrap();
+                        if video_queue.force_push(vf).is_some() {
+                            thread.burger_drop_count.fetch_add(1, Ordering::Relaxed);
+                            drop(video_queue);
+                            self.handler.refresh_video(display as _);
+                        } else {
+                            thread.video_sender.send(MediaData::VideoQueue).ok();
+                        }
+                    }
+''',
+          r'''                    let key = Self::contains_key_frame(&vf);
+                    let (wake, lost, refresh) = thread.video_queue.write().unwrap()
+                        .offer(vf, key, std::time::Instant::now());
+                    if lost > 0 { thread.burger_drop_count.fetch_add(lost, Ordering::Relaxed); }
+                    if let Some(generation) = wake {
+                        thread.video_sender.send(MediaData::VideoQueue(generation)).ok();
+                    }
+                    if refresh {
+                        // The queue is already retired. Send the request in order here,
+                        // so a later keyframe cannot be discarded by our own queued reset.
+                        let version = self.handler.lc.read().unwrap().version;
+                        let request = if crate::common::is_support_multi_ui_session_num(version) {
+                            client::LoginConfigHandler::refresh_display(display)
+                        } else { client::LoginConfigHandler::refresh() };
+                        log::debug!("Burger decoder: request one keyframe, display={display} dropped={lost}");
+                        if peer.send(&request).await.is_err() { return false; }
+                    }
+''', 'bounded_decoder_recovery')
+
+    patch('src/client/io_loop.rs', r'''impl Drop for VideoThread {
+    fn drop(&mut self) {
+        // since channels are buffered, messages sent before the disconnect will still be properly received.
+        *self.discard_queue.write().unwrap() = true;
+    }
+}
+
+''',
+          r'''impl VideoThread {
+    fn burger_reset_decoder(&self) {
+        let retired = self.video_queue.write().unwrap().refresh(std::time::Instant::now());
+        if retired > 0 { self.burger_drop_count.fetch_add(retired, Ordering::Relaxed); }
+    }
+}
+
+impl Drop for VideoThread {
+    fn drop(&mut self) {
+        self.video_queue.write().unwrap().retire();
+    }
+}
+
+''', 'retire_once_on_close')
 
 
 def apply_burger_udp_direct() -> None:
