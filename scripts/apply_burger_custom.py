@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.27").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "95").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.28").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "96").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3464,11 +3464,195 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_windows_direct_route()
     apply_burger_tcp_backpressure()
     apply_burger_transport_flow()
+    apply_burger_session_and_capture()
     apply_burger_portable_update(update_base_url)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_burger_session_and_capture() -> None:
+    """Avoid persisting one-off relay requests and rebuild stale capture resources."""
+    def patch(path: str, old: str, new: str, label: str) -> None:
+        replace_exact(pathlib.Path(path), old, new, "burger_session_capture_" + label)
+
+    patch("src/client.rs", r'''    // The peer-scoped part of it, and the only part that may be written back to the peer.
+    pub peer_relay: bool,''',
+          r'''''', "no_cached_peer_override")
+
+    patch("src/client.rs", r'''        // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
+        // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
+        // config — persisting the others would make a local setup a permanent peer property.
+        self.peer_relay =
+            config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
+                || force_relay;
+        self.policy_relay = self.peer_relay || Config::is_proxy();
+        self.force_relay = self.policy_relay || use_ws();''',
+          r'''        // A /r suffix is an instruction for this session only. Read the stored
+        // preference for each new connection, never infer it from the route.
+        let saved_relay = config::option2bool(
+            "force-always-relay", &self.get_option("force-always-relay"));
+        self.policy_relay = saved_relay || force_relay || Config::is_proxy();
+        self.force_relay = self.policy_relay || use_ws();''', "temporary_relay")
+
+    patch("src/client.rs", r'''        // peer_relay only — see `initialize`: neither the proxy nor the WebSocket transport is a
+        // fact about this peer, and writing one here makes it permanent.
+        if self.peer_relay {
+            config
+                .options
+                .insert("force-always-relay".to_owned(), "Y".to_owned());
+        }''',
+          r'''        // Only the explicit "Always connect via relay" control owns the
+        // saved option. A successful connection must not change it.''', "no_autosave")
+
+    patch("src/ui_session_interface.rs", r'''            // An explicit retry-via-relay is a decision about this peer, not transport
+            // necessity: Relay-only ICE for this round like any force-always-relay session,
+            // and it is the one kind of relay that belongs in the peer's saved config.
+            lc.policy_relay = true;
+            lc.peer_relay = true;''',
+          r'''            // Retrying via relay changes this session, including its ICE policy.
+            // Only the explicit per-device preference persists across sessions.
+            lc.policy_relay = true;''', "retry_policy")
+
+    patch("src/server/video_service.rs", r'''        let next = self.next.get_or_insert(now + Duration::from_secs(8));
+        if now < *next { return false; }
+        self.probes = self.probes.saturating_add(1);
+        let seconds = match self.probes { 1 => 30, 2 => 90, _ => 300 };''',
+          r'''        // Probe early after a transient desktop switch. Retain backoff across
+        // service restarts when a driver repeatedly refuses duplication.
+        let next = self.next.get_or_insert(now + Duration::from_secs(2));
+        if now < *next { return false; }
+        self.probes = self.probes.saturating_add(1);
+        let seconds = match self.probes { 1 => 4, 2 => 10, 3 => 30, _ => 60 };''', "retry_budget")
+
+    patch("src/server/video_service.rs", r'''        for n in [8, 38, 128, 428, 728] {''',
+          r'''        for n in [2, 6, 16, 46, 106, 166] {''', "retry_test")
+
+    patch("src/server/video_service.rs", r'''                let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {''',
+          r'''                let transient_dxgi = matches!(err.kind(), ConnectionReset
+                    | std::io::ErrorKind::InvalidData | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Other);
+                #[cfg(windows)]
+                let recovery_attempt = if !c.is_gdi() && transient_dxgi {''', "retry_transient")
+
+    patch("src/server/video_service.rs", r'''                    if err.kind() == ConnectionReset {
+                        if let Some(attempt) = recovery_attempt {
+                            log::debug!(
+                                "dxgi access lost, restart capture: attempt {attempt}, error: {err:?}"
+                            );
+                            bail!("SWITCH");
+                        }
+                        log::warn!(
+                            "dxgi access lost after {DXGI_RECOVERY_LIMIT} restarts in {} seconds, fall back to gdi: {err:?}",''',
+          r'''                    if transient_dxgi {
+                        if let Some(attempt) = recovery_attempt {
+                            log::debug!(
+                                "Burger DXGI transient: restart capture attempt {attempt}, error: {err:?}"
+                            );
+                            bail!("SWITCH");
+                        }
+                        log::warn!(
+                            "dxgi unavailable after {DXGI_RECOVERY_LIMIT} restarts in {} seconds, fall back to gdi: {err:?}",''', "limited_restarts")
+
+    patch("libs/scrap/src/dxgi/mod.rs", r'''    // Keep the GDI context live on every failure. Probe only the output we
+    // already own. Do not map, send or record any pixels from the probe.
+    pub(crate) fn burger_probe_dxgi(&mut self) -> bool {
+        if !self.is_gdi() || self.device.is_null() || self.display.inner.is_null()
+            || self.display.gdi || self.output_texture {
+            return false;
+        }
+        unsafe {
+            if (*self.device.0).GetDeviceRemovedReason() != S_OK { return false; }
+            // One duplication per output per process. Discard the failed one.
+            let _ = self.release_frame();
+            self.texture = ComPtr(ptr::null_mut());
+            self.surface = ComPtr(ptr::null_mut());
+            self.hdr = None;
+            self.duplication = ComPtr(ptr::null_mut());
+            let mut output: DXGI_OUTPUT_DESC = mem::zeroed();
+            if (*self.display.inner.0).GetDesc(&mut output) != S_OK
+                || !Self::burger_same_output(&self.display.desc, &output) {
+                return false;
+            }
+            let mut raw = ptr::null_mut();
+            let hr = Self::duplicate_output(&self.display, self.device.0, &mut raw);
+            let probe = ComPtr(raw);
+            if hr != S_OK || probe.is_null() { return false; }
+            let mut info: DXGI_OUTDUPL_FRAME_INFO = mem::zeroed();
+            let mut frame = ptr::null_mut();
+            let hr = (*probe.0).AcquireNextFrame(24, &mut info, &mut frame);
+            let image = ComPtr(frame);
+            if hr != S_OK { return false; }
+            let present = !image.is_null() && *info.LastPresentTime.QuadPart() != 0
+                && info.AccumulatedFrames != 0;
+            drop(image);
+            (*probe.0).ReleaseFrame() == S_OK && present
+                && (*self.device.0).GetDeviceRemovedReason() == S_OK
+                && (*self.display.inner.0).GetDesc(&mut output) == S_OK
+                && Self::burger_same_output(&self.display.desc, &output)
+        }
+    }''',
+          r'''    // A GDI fallback can hold a stale DXGI output, a removed D3D device,
+    // or no DXGI objects at all. Re-enumerate the original monitor by name
+    // and desktop rectangle. Never guess a monitor by its ordinal.
+    fn burger_matches_probe_output(old: &DXGI_OUTPUT_DESC, new: &DXGI_OUTPUT_DESC) -> bool {
+        let (x, y) = (&old.DesktopCoordinates, &new.DesktopCoordinates);
+        let name = old.DeviceName.split(|c| *c == 0).next().unwrap_or(&[]);
+        old.AttachedToDesktop != FALSE && new.AttachedToDesktop != FALSE
+            && !new.Monitor.is_null() && !name.is_empty()
+            && new.DeviceName.split(|c| *c == 0).next() == Some(name)
+            && (x.left, x.top, x.right, x.bottom) == (y.left, y.top, y.right, y.bottom)
+            && x.right > x.left && x.bottom > x.top
+            && (old.Monitor.is_null() || old.Rotation == new.Rotation)
+    }
+
+    pub(crate) fn burger_probe_dxgi(&mut self) -> bool {
+        if !self.is_gdi() || self.output_texture { return false; }
+        // Release only stale duplication state. Keep GDI fully usable until
+        // a real desktop image is proven and normal service setup takes over.
+        let _ = self.release_frame();
+        self.texture = ComPtr(ptr::null_mut());
+        self.surface = ComPtr(ptr::null_mut());
+        self.hdr = None;
+        self.duplication = ComPtr(ptr::null_mut());
+        let Ok(displays) = Displays::new() else { return false };
+        let mut matches = displays.filter(|d| !d.gdi && !d.inner.is_null() && !d.adapter.is_null()
+            && Self::burger_matches_probe_output(&self.display.desc, &d.desc));
+        let Some(display) = matches.next() else { return false };
+        if matches.next().is_some() { return false; }
+        let Ok(candidate) = Self::new(display) else { return false };
+        if candidate.is_gdi() || candidate.duplication.is_null() || candidate.device.is_null() {
+            hbb_common::log::debug!("Burger DXGI recovery: fresh output not ready");
+            return false;
+        }
+        // A pointer move can be the first notification on a perfectly good
+        // duplication. Release it and wait within the same finite deadline.
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(24);
+        for _ in 0..32 {
+            let remaining = end.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { return false; }
+            let timeout = ((remaining.as_micros() + 999) / 1000).min(24) as UINT;
+            unsafe {
+                let mut info: DXGI_OUTDUPL_FRAME_INFO = mem::zeroed();
+                let mut frame = ptr::null_mut();
+                let hr = (*candidate.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame);
+                let image = ComPtr(frame);
+                if hr != S_OK { return false; }
+                let present = !image.is_null() && *info.LastPresentTime.QuadPart() != 0
+                    && info.AccumulatedFrames != 0;
+                drop(image);
+                if (*candidate.duplication.0).ReleaseFrame() != S_OK { return false; }
+                if present {
+                    let mut output: DXGI_OUTPUT_DESC = mem::zeroed();
+                    return (*candidate.device.0).GetDeviceRemovedReason() == S_OK
+                        && (*candidate.display.inner.0).GetDesc(&mut output) == S_OK
+                        && Self::burger_same_output(&candidate.display.desc, &output);
+                }
+            }
+        }
+        false
+    }''', "fresh_desktop")
 
 
 def apply_burger_transport_flow() -> None:
