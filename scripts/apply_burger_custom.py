@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.37").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "105").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.38").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "106").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3474,6 +3474,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_accounts(update_host)
     apply_burger_book_preferences()
     apply_burger_nickname(update_host)
+    apply_burger_account_tools(update_host)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
@@ -14447,6 +14448,672 @@ def apply_burger_nickname(account_host: str) -> None:
                         }, cx).h(px(28.)).child("修改昵称"))
                     })
 ''' + anchor, "edit_button")
+
+
+def apply_burger_account_tools(account_host: str) -> None:
+    """Expose device sessions, the personal book and account deletion inside both native clients."""
+    model = pathlib.Path("flutter/lib/models/user_model.dart")
+    login = pathlib.Path("flutter/lib/common/widgets/login.dart")
+    mobile = pathlib.Path("flutter/lib/mobile/pages/settings_page.dart")
+    main = pathlib.Path("flutter/lib/main.dart")
+    host = pathlib.Path("flutter/lib/burger_gpui.dart")
+    desktop = pathlib.Path("burger-gpui/src/main.rs")
+    replace_exact(model, '  Future<void> setBurgerNickname(String value) async {', r'''  // Session-bound actions share the same transport as login. No token is sent to the shell.
+  String _burgerBoundToken = '';
+  int _burgerEpoch = 0;
+  int get burgerEpoch {
+    final current = bind.mainGetLocalOption(key: 'access_token');
+    if (current != _burgerBoundToken) {
+      _burgerBoundToken = current;
+      _burgerEpoch++;
+    }
+    return _burgerEpoch;
+  }
+
+  Future<Map<String, dynamic>> burgerAccountAction(
+      String action, String owner, int epoch, Map<String, dynamic> args) async {
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    void check() {
+      if (bind.isDisableAccount() || owner.isEmpty || userName.value != owner ||
+          !token.startsWith('br1_') || burgerEpoch != epoch ||
+          bind.mainGetLocalOption(key: 'access_token') != token) {
+        throw RequestException(401, '登录状态已变化，请重新登录');
+      }
+    }
+    check();
+    Future<Map<String, dynamic>> request(String path,
+        {Map<String, dynamic>? data, bool revoke = false}) async {
+      check();
+      final uri = Uri.parse('https://@HOST@/burger/v1/api/$path');
+      final headers = {'Authorization': 'Bearer $token', 'Content-Type': 'application/json'};
+      final http.Response res;
+      if (revoke) {
+        res = await http.delete(uri, headers: headers);
+      } else if (data != null) {
+        res = await http.post(uri, headers: headers, body: jsonEncode(data));
+      } else {
+        res = await http.get(uri, headers: headers);
+      }
+      check();
+      if (res.statusCode == 401) {
+        await reset(resetOther: true);
+        throw RequestException(401, '登录已失效，请重新登录');
+      }
+      final value = jsonDecode(decode_http_response(res)) as Map<String, dynamic>;
+      if (res.statusCode != 200 || value['error'] != null) {
+        throw RequestException(res.statusCode, value['error'] as String? ?? '操作失败，请重试');
+      }
+      return value;
+    }
+
+    if (action == 'sessions' || action == 'revoke') {
+      final sessions = (await request('sessions'))['data'] as List;
+      final rows = <Map<String, dynamic>>[];
+      for (final item in sessions) {
+        final date = DateTime.fromMillisecondsSinceEpoch((item['issued'] as int) * 1000);
+        final label = [item['label'], item['os'], item['device'], '未知设备']
+            .firstWhere((s) => s is String && s.trim().isNotEmpty) as String;
+        rows.add({
+          'id': item['sid'], 'title': label, 'current': item['current'] == true,
+          'detail': [item['device'],item['os'],date.toString().substring(0,16)]
+              .whereType<String>().where((s) => s.isNotEmpty && s != label).toSet().join(' · ')
+        });
+      }
+      if (action == 'revoke') {
+        final sid = args['id'] as String;
+        if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(sid) ||
+            !rows.any((row) => row['id'] == sid && row['current'] == false)) {
+          throw RequestException(400, '该会话已失效或是当前会话，请刷新');
+        }
+        await request('sessions/$sid', revoke: true);
+        rows.removeWhere((row) => row['id'] == sid);
+        if (!bind.isDisableGroupPanel()) unawaited(gFFI.groupModel.pull());
+      }
+      return {'rows': rows};
+    }
+    if (action == 'contacts' || action == 'addContact' || action == 'removeContact') {
+      if (bind.isDisableAb()) throw RequestException(403, '通讯录已停用');
+      final snapshot = await request('ab');
+      final book = jsonDecode(snapshot['data'] as String) as Map<String, dynamic>;
+      final peers = book['peers'] as List;
+      final revision = snapshot['revision'];
+      if (revision is! String || revision.isEmpty) throw RequestException(409, '请刷新通讯录');
+      if (action != 'contacts') {
+        if (args['revision'] != revision) throw RequestException(409, '通讯录已变更，请刷新后再试');
+        final id = (args['id'] as String).trim().replaceAll(RegExp(r'\s'), '');
+        if (!RegExp(r'^[a-zA-Z0-9_-]{1,64}$').hasMatch(id)) {
+          throw RequestException(400, '请输入有效的设备 ID');
+        }
+        final index = peers.indexWhere((item) => item['id'] == id);
+        if (action == 'addContact') {
+          if (index != -1) throw RequestException(400, '这台设备已在通讯录中');
+          final alias = (args['alias'] as String? ?? '').trim();
+          if (alias.runes.length > 64) throw RequestException(400, '备注最多 64 个字符');
+          peers.add({'id':id,'alias':alias});
+        } else {
+          if (index == -1) throw RequestException(409, '设备已移除，请刷新');
+          peers.removeAt(index);
+        }
+        await request('ab',data:{'data':jsonEncode(book), 'revision':revision});
+        check();
+        unawaited(gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent,quiet: true));
+        return {'saved':true};
+      }
+      return {
+        'revision':revision,
+        'rows': [for (final p in peers) {
+          'id':p['id'],
+          'title':[p['alias'], p['hostname'],p['id']].firstWhere((s) => s is String && s.isNotEmpty),
+          'detail':p['id'],
+        }]
+      };
+    }
+    if (action == 'deleteCode') {
+      final result = await request('delete-code',data:{});
+      return {'retry':result['retry_after'] ?? 60};
+    }
+    if (action == 'deleteAccount') {
+      final code = (args['code'] as String).trim();
+      if (args['confirmed'] != true || !RegExp(r'^[0-9]{6}$').hasMatch(code)) {
+        throw RequestException(400, '请填写 6 位注销验证码并确认注销');
+      }
+      final result = await request('delete-account',data:{'verificationCode':code});
+      if (result['ok'] != true) throw RequestException(400,'注销失败，请重试');
+      check();
+      await reset(resetOther:true);
+      return {'deleted':true};
+    }
+    throw RequestException(400, '不支持的账户操作');
+  }
+
+  Future<void> setBurgerNickname(String value) async {'''.replace("@HOST@", account_host), "account_ui_operations")
+    replace_exact(model, '  Future<void> reset({bool resetOther = false}) async {', r'''  Future<void> reset({bool resetOther = false}) async {
+    _burgerProfileRevision++;
+    _burgerEpoch++;
+    _burgerBoundToken = '';''', "account_ui_invalidate")
+    replace_exact(login, 'Future<void> editBurgerNickname() async {', r'''// Opened from the account section of native settings. No browser or second login.
+class BurgerAccountPage extends StatefulWidget {
+  final String section;
+  const BurgerAccountPage(this.section, {super.key});
+  @override
+  State<BurgerAccountPage> createState() => _BurgerAccountPageState();
+}
+
+class _BurgerAccountPageState extends State<BurgerAccountPage> {
+  final _model = gFFI.userModel;
+  late final String _owner;
+  late final int _epoch;
+  late final StreamSubscription<String> _subscription;
+  final _id = TextEditingController();
+  final _alias = TextEditingController();
+  final _code = TextEditingController();
+  List _rows = const [];
+  String _revision = '';
+  String _error = '';
+  bool _busy = false;
+  bool _loaded = false;
+  int _seconds = 0;
+  Timer? _timer;
+  bool get _contacts => widget.section == 'contacts';
+  bool get _delete => widget.section == 'delete';
+  bool get _current => _model.userName.value == _owner && _model.burgerEpoch == _epoch;
+  @override
+  void initState() {
+    super.initState();
+    _owner = _model.userName.value;
+    _epoch = _model.burgerEpoch;
+    _subscription = _model.userName.listen((_) {
+      if (mounted && !_current) {
+        setState(() { _rows = const []; _loaded = false; _code.clear(); });
+        if (!_busy && ModalRoute.of(context)?.isCurrent == true) Navigator.of(context).pop();
+      }
+    });
+    if (!_delete) _run(widget.section);
+  }
+
+  @override
+  void dispose() {
+    _subscription.cancel();
+    _timer?.cancel();
+    _id.dispose();
+    _alias.dispose();
+    _code.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(String action, [Map<String,dynamic> args = const {}]) async {
+    if (_busy || !_current) return;
+    setState(() { _busy = true; _error = ''; });
+    try {
+      var data = await _model.burgerAccountAction(action, _owner, _epoch, args);
+      if (!mounted) return;
+      if (data['deleted'] == true) {
+        if (ModalRoute.of(context)?.isCurrent == true) Navigator.of(context).pop();
+        return;
+      }
+      if (!_current) return;
+      if (data['saved'] == true) {
+        _id.clear();
+        _alias.clear();
+        _loaded = false;
+        _rows = const [];
+        _revision = '';
+        data = await _model.burgerAccountAction('contacts',_owner,_epoch,const {});
+        if (!mounted || !_current) return;
+      }
+      if (action == 'deleteCode') {
+        _code.clear();
+        _seconds = data['retry'] as int;
+        _timer?.cancel();
+        _timer = Timer.periodic(const Duration(seconds:1),(t) {
+          if (!mounted || _seconds <= 1) t.cancel();
+          if (mounted && _seconds > 0) setState(() { _seconds--; });
+        });
+      } else {
+        _rows = data['rows'] as List;
+        _revision = data['revision'] as String? ?? '';
+        _loaded = true;
+      }
+    } catch (e) {
+      if (mounted) _error = e is RequestException ? e.cause : '操作未完成，请重试';
+    } finally {
+      if (mounted) {
+        setState(() { _busy = false; });
+        if (!_current && ModalRoute.of(context)?.isCurrent == true) Navigator.of(context).pop();
+      }
+    }
+  }
+
+  Future<bool> _confirm(String title,String detail,String action) async {
+    final ok = await showDialog<bool>(context:context, builder:(dialog)=>AlertDialog(
+      title:Text(title),
+      content:Text(detail),
+      actions:[
+        TextButton(onPressed:()=>Navigator.of(dialog).pop(false),child:const Text('取消')),
+        TextButton(onPressed:()=>Navigator.of(dialog).pop(true),
+          child:Text(action,style:TextStyle(color:Theme.of(dialog).colorScheme.error))),
+      ],
+    ));
+    return mounted && _current && ok == true;
+  }
+
+  Future<void> _remove(Map row) async {
+    final label = _contacts ? '移除' : '退出';
+    if (!await _confirm(_contacts ? '从通讯录移除设备？' : '让该设备退出登录？',
+        [row['title'],row['detail']].toSet().join('\n'),'确认$label')) return;
+    await _run(_contacts ? 'removeContact' : 'revoke',{'id':row['id'],'revision':_revision});
+  }
+
+  Future<void> _erase() async {
+    final code = _code.text.trim();
+    if (!RegExp(r'^[0-9]{6}$').hasMatch(code)) {
+      setState(() { _error = '请输入 6 位注销验证码'; });
+      return;
+    }
+    if (!await _confirm('永久注销账户？','将永久删除 $_owner 的个人通讯录和全部登录记录，无法恢复。','确认永久注销')) return;
+    await _run('deleteAccount',{'code':code,'confirmed':true});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final danger = Theme.of(context).colorScheme.error;
+    return Scaffold(
+      appBar:AppBar(title:Text(_delete ? '注销账户' : _contacts ? '个人通讯录' : '登录设备'),
+          actions: [if (!_delete) IconButton(tooltip:'刷新',icon:const Icon(Icons.refresh),
+            onPressed: _busy ? null : () => _run(widget.section))]),
+      body:SafeArea(child: !_current ? const Center(child:Text('请重新登录')) :
+        ListView(padding:const EdgeInsets.fromLTRB(16,12,16,24),children:[
+          if (_busy) const LinearProgressIndicator(),
+          if (_delete) ...[
+            Text(_owner,style:Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height:12),
+            const Text('注销将永久删除账户、个人通讯录和全部登录记录，无法恢复。'),
+            const SizedBox(height:16),
+            TextField(controller:_code,readOnly:_busy,keyboardType:TextInputType.number,
+              autocorrect:false,inputFormatters:[FilteringTextInputFormatter.digitsOnly,
+                LengthLimitingTextInputFormatter(6)],
+              decoration:InputDecoration(labelText:'注销验证码',hintText:'6 位数字',
+                suffixIcon:TextButton(onPressed:_busy || _seconds > 0 ? null : ()=>_run('deleteCode'),
+                  child:Text(_seconds > 0 ? '$_seconds 秒后重发' : '获取注销验证码')))),
+            if (_seconds > 0) const Padding(padding:EdgeInsets.only(top:8),child:Text('验证码已发送，5 分钟内有效。')),
+            const SizedBox(height:16),
+            FilledButton(onPressed:_busy ? null : _erase,
+              style:FilledButton.styleFrom(backgroundColor:danger),child:const Text('永久注销账户')),
+          ],
+          if (_contacts) ...[
+            TextField(controller:_id,readOnly:_busy,autocorrect:false,textInputAction:TextInputAction.next,
+              decoration:const InputDecoration(labelText:'设备 ID')),
+            TextField(controller:_alias,readOnly:_busy,decoration:const InputDecoration(labelText:'备注（选填）')),
+            const SizedBox(height:12),
+            FilledButton(onPressed:!_loaded || _busy ? null : ()=>_run('addContact',
+              {'id':_id.text,'alias':_alias.text,'revision':_revision}),child:const Text('添加设备')),
+            const SizedBox(height:12),
+          ],
+          if (_error.isNotEmpty) Padding(padding:const EdgeInsets.symmetric(vertical:12),
+            child:Text(_error,style:TextStyle(color:danger))),
+          if (_loaded && _rows.isEmpty) Text(_contacts ? '通讯录中还没有设备' : '暂无登录设备'),
+          for (final row in _rows) ListTile(contentPadding:EdgeInsets.zero,
+            title:Text(row['title'],maxLines:1,overflow:TextOverflow.ellipsis),
+            subtitle:row['detail'] == row['title'] ? null : Text(row['detail']),
+            trailing:row['current'] == true ? const Text('当前会话') :
+              TextButton(onPressed:_busy ? null : ()=>_remove(row),child:Text(_contacts ? '移除' : '退出'))),
+        ])),
+    );
+  }
+}
+
+Future<void> editBurgerNickname() async {''', "account_ui_mobile_screens")
+    replace_exact(main, r'''import 'package:url_launcher/url_launcher.dart' as gpui_url;
+''', '', "account_ui_remove_browser_import")
+    replace_exact(mobile, 'class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {', r'''class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+  StreamSubscription<String>? _burgerLogin;
+  void _accountPage(String section) {
+    if (!gFFI.userModel.isLogin || bind.isDisableAccount()) return;
+    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => BurgerAccountPage(section)));
+  }
+''', "account_ui_route")
+    replace_exact(mobile, r'''    super.initState();
+    WidgetsBinding.instance.addObserver(this);''', r'''    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    if (!bind.isDisableAccount()) {
+      _burgerLogin = gFFI.userModel.userName.listen((_) {
+        if (mounted) setState(() {});
+      });
+    }''', "account_ui_signed_state")
+    replace_exact(mobile, '    WidgetsBinding.instance.removeObserver(this);', r'''    _burgerLogin?.cancel();
+    WidgetsBinding.instance.removeObserver(this);''', "account_ui_dispose")
+    replace_exact(mobile, '                      Text(model.displayNameOrUserName, maxLines: 1, overflow: TextOverflow.ellipsis),', r'''                      Text(model.displayNameOrUserName, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      Text(model.userName.value, maxLines:1, overflow:TextOverflow.ellipsis,
+                        style:Theme.of(context).textTheme.bodySmall),''', "account_ui_show_email")
+    replace_exact(mobile, r'''                    editBurgerNickname();
+                  }
+                },
+              ),''', r'''                    editBurgerNickname();
+                  }
+                },
+              ),
+              if (gFFI.userModel.isLogin) ...[
+                SettingsTile(title: const Text('登录设备'), leading: const Icon(Icons.devices_outlined),
+                  trailing: const Icon(Icons.chevron_right), onPressed: (_) => _accountPage('sessions')),
+                if (!bind.isDisableAb())
+                  SettingsTile(title: const Text('个人通讯录'), leading: const Icon(Icons.contacts_outlined),
+                    trailing: const Icon(Icons.chevron_right), onPressed: (_) => _accountPage('contacts')),
+                if (gFFI.userModel.userName.value.contains('@'))
+                  SettingsTile(title: const Text('注销账户'), leading: const Icon(Icons.person_remove_outlined),
+                    trailing: const Icon(Icons.chevron_right), onPressed: (_) => _accountPage('delete')),
+              ],''', "account_ui_mobile_actions")
+    replace_exact(host, "        'user_name': signedIn ? gFFI.userModel.userName.value : '',", r'''        'user_name': signedIn ? gFFI.userModel.userName.value : '',
+        'account_epoch': signedIn ? gFFI.userModel.burgerEpoch : 0,
+        'account_book': signedIn && !bind.isDisableAb(),''', "account_ui_state")
+    replace_exact(host, r'''        case 'accountPortal':
+          if (bind.isDisableAccount()) throw StateError('disabled');
+          if (!await gpui_url.launchUrl(Uri.parse('https://@HOST@/'),
+              mode: gpui_url.LaunchMode.externalApplication)) {
+            throw StateError('无法打开账户中心');
+          }
+          break;
+'''.replace("@HOST@", account_host), r'''        case 'accountAction':
+          final operation = msg['action'] as String;
+          final output = await gFFI.userModel.burgerAccountAction(
+              operation, msg['owner'] as String, msg['epoch'] as int, msg);
+          reply['action'] = operation;
+          reply['result'] = output;
+          if (operation == 'deleteAccount') reply['text'] = '账户已注销';
+          if (operation == 'revoke') reply['text'] = '该设备已退出登录';
+          if (operation == 'addContact') reply['text'] = '设备已添加';
+          if (operation == 'removeContact') reply['text'] = '设备已移除';
+          break;
+''', "account_ui_host_commands")
+    replace_exact(desktop, '    account_disabled: bool,', r'''    account_disabled: bool,
+    account_epoch: u64,
+    account_book: bool,''', "account_ui_capabilities")
+    replace_exact(desktop, '    editing_nickname: bool,', r'''    editing_nickname: bool,
+    erase_code: Entity<InputState>,
+    contact_id: Entity<InputState>,
+    contact_alias: Entity<InputState>,
+    account_section: &'static str,
+    account_rows: Vec<Value>,
+    account_revision: String,
+    account_confirm: String,
+    account_error: String,
+    account_req: u64,
+    account_loaded: bool,
+    erase_seconds: u32,''', "account_ui_panel_fields")
+    replace_exact(desktop, '        let nickname = make_input("昵称", 24, false, window, cx);', r'''        let nickname = make_input("昵称", 24, false, window, cx);
+        let erase_code = make_input("6 位注销验证码", 6, false, window, cx);
+        let contact_id = make_input("设备 ID", 64, false, window, cx);
+        let contact_alias = make_input("备注（选填）", 64, false, window, cx);''', "account_ui_inputs")
+    replace_exact(desktop, '            editing_nickname: false,', r'''            editing_nickname: false,
+            erase_code, contact_id, contact_alias,
+            account_section: "", account_rows: Vec::new(), account_revision: String::new(),
+            account_confirm: String::new(), account_error: String::new(), account_req: 0,
+            account_loaded: false, erase_seconds: 0,''', "account_ui_panel_init")
+    replace_exact(desktop, '                if self.state.account != next.account || next.user_name != self.state.user_name {', r'''                if self.state.account != next.account || next.user_name != self.state.user_name ||
+                    next.account_epoch != self.state.account_epoch || next.account_disabled != self.state.account_disabled ||
+                    next.account_book != self.state.account_book {
+                    self.clear_account_panel(window, cx);
+                    self.erase_seconds = 0;
+                    self.account_req = 0;
+                    self.pending_ops.remove("accountAction");''', "account_ui_forget_previous")
+    replace_exact(desktop, r'''                self.pending_ops.remove(&op);
+                let error = msg["error"] == true;''', r'''                if op == "accountAction" {
+                    self.account_reply(&msg, window, cx);
+                    return;
+                }
+                self.pending_ops.remove(&op);
+                let error = msg["error"] == true;''', "account_ui_reply")
+    replace_exact(desktop, '            "check" | "connect" | "login" | "emailCode" | "setNickname" |', '            "accountAction" | "check" | "connect" | "login" | "emailCode" | "setNickname" |', "account_ui_dedupe")
+    replace_exact(desktop, 'op == "login" || op == "setNickname" { 65 }', 'op == "login" || op == "setNickname" { 65 } else if op == "accountAction" { 130 }', "account_ui_timeout")
+    replace_exact(desktop, '                if this.pending_ops.remove(&op) {', r'''                if op == "accountAction" {
+                    if req != this.account_req { return; }
+                    this.account_req = 0;
+                    this.account_error = "请求超时，请刷新后重试".into();
+                }
+                if this.pending_ops.remove(&op) {''', "account_ui_stale_timer")
+    replace_exact(desktop, '    fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {', r'''    fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_account_panel(window, cx);''', "account_ui_page")
+    replace_exact(desktop, '                                this.settings_tab = tab;', r'''                                this.settings_tab = tab;
+                                this.clear_account_panel(w, cx);''', "account_ui_tab")
+    replace_exact(desktop, '                    } else if this.confirm_logout {', r'''                    } else if !this.account_section.is_empty() {
+                        this.clear_account_panel(w,cx);
+                    } else if this.confirm_logout {''', "account_ui_escape")
+    replace_exact(desktop, '    fn settings_account(&self, cx: &Context<Self>) -> Div {', r'''    fn clear_account_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.account_section = "";
+        self.account_rows.clear();
+        self.account_revision.clear();
+        self.account_confirm.clear();
+        self.account_error.clear();
+        self.account_loaded = false;
+        self.erase_code.update(cx, |i, cx| i.set_value("", window, cx));
+        self.contact_id.update(cx, |i, cx| i.set_value("", window, cx));
+        self.contact_alias.update(cx, |i, cx| i.set_value("", window, cx));
+    }
+
+    fn open_account_panel(&mut self, section: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_pending("accountAction") { return; }
+        let close = self.account_section == section;
+        self.clear_account_panel(window, cx);
+        self.confirm_logout = false;
+        if !close {
+            self.account_section = section;
+            if section != "delete" {
+                self.account_request(section, "", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn account_request(&mut self, action: &str, id: &str, cx: &mut Context<Self>) {
+        if self.is_pending("accountAction") || !self.state.account || self.state.account_disabled { return; }
+        let mut data = json!({"op":"accountAction","action":action,"owner":self.state.user_name,
+            "epoch": self.state.account_epoch, "id":id, "revision": self.account_revision});
+        match action {
+            "addContact" => {
+                if !self.account_loaded { return; }
+                data["id"] = json!(self.contact_id.read(cx).value().trim());
+                data["alias"] = json!(self.contact_alias.read(cx).value().trim());
+            }
+            "deleteCode" if self.erase_seconds > 0 => return,
+            "deleteAccount" => {
+                let code = self.erase_code.read(cx).value().trim().to_owned();
+                if code.len() != 6 || !code.bytes().all(|c| c.is_ascii_digit()) {
+                    self.account_error = "请填写 6 位注销验证码".into();
+                    cx.notify();
+                    return;
+                }
+                if self.account_confirm != "erase" {
+                    self.account_confirm = "erase".into();
+                    self.account_error.clear();
+                    cx.notify();
+                    return;
+                }
+                data["code"] = json!(code);
+                data["confirmed"] = json!(true);
+            }
+            "revoke" | "removeContact" if self.account_confirm != id => {
+                self.account_confirm = id.to_string();
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        self.account_error.clear();
+        self.account_confirm.clear();
+        self.account_req = self.req_seq + 1;
+        self.command(data, cx);
+    }
+
+    fn account_reply(&mut self, msg: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        if msg["req"].as_u64() != Some(self.account_req) { return; }
+        self.pending_ops.remove("accountAction");
+        self.account_req = 0;
+        if msg["error"] == true {
+            self.account_error = msg["text"].as_str().unwrap_or("操作未完成，请重试").to_owned();
+            cx.notify();
+            return;
+        }
+        let result = &msg["result"];
+        match msg["action"].as_str().unwrap_or_default() {
+            "sessions" | "contacts" | "revoke" if !self.account_section.is_empty() => {
+                self.account_rows = result["rows"].as_array().cloned().unwrap_or_default();
+                self.account_revision = result["revision"].as_str().unwrap_or_default().to_string();
+                self.account_loaded = true;
+            }
+            "addContact" | "removeContact" if self.account_section == "contacts" => {
+                self.contact_id.update(cx, |i, cx| i.set_value("", window, cx));
+                self.contact_alias.update(cx, |i, cx| i.set_value("", window, cx));
+                self.account_loaded = false;
+                self.account_rows.clear();
+                self.account_request("contacts", "", cx);
+            }
+            "deleteCode" => {
+                self.erase_code.update(cx, |i, cx| i.set_value("", window, cx));
+                self.erase_seconds = result["retry"].as_u64().unwrap_or(60).clamp(1, 600) as u32;
+                let epoch = self.state.account_epoch;
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        Timer::after(Duration::from_secs(1)).await;
+                        if !this.update(cx, |this, cx| {
+                            if this.state.account_epoch != epoch { return false; }
+                            this.erase_seconds = this.erase_seconds.saturating_sub(1);
+                            cx.notify();
+                            this.erase_seconds > 0
+                        }).unwrap_or(false) { break; }
+                    }
+                }).detach();
+                self.notice("注销验证码已发送，5 分钟内有效", false, cx);
+            }
+            "deleteAccount" => self.clear_account_panel(window, cx),
+            _ => {}
+        }
+        if let Some(text) = msg["text"].as_str().filter(|s| !s.is_empty()) {
+            self.notice(text, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn account_tools(&self, cx: &Context<Self>) -> Div {
+        let pal = self.p();
+        let section = self.account_section;
+        let busy = self.is_pending("accountAction");
+        let contacts = section == "contacts";
+        let confirm = &self.account_confirm;
+        let mut content = col().mt(px(16.)).gap(px(10.)).w_full();
+        let mut actions = row().gap(px(8.)).flex_none().pb(px(8.)).border_b_1().border_color(rgb(pal.hairline));
+        for (key, text) in [("sessions","登录设备"),("contacts","个人通讯录"),("delete","注销账户")] {
+            if (key == "contacts" && !self.state.account_book) ||
+                (key == "delete" && !self.state.user_name.contains('@')) { continue; }
+            if key == "delete" { actions = actions.child(div().flex_1()); }
+            actions = actions.child(self.btn(key, "", move |this,w,cx| this.open_account_panel(key,w,cx),cx)
+                .px(px(12.)).text_size(px(13.))
+                .when(section == key, |el| el.bg(rgb(pal.active)).font_weight(FontWeight::MEDIUM))
+                .text_color(rgb(if key == "delete" { pal.danger } else if section == key { pal.ink } else { pal.ink_soft }))
+                .child(text));
+        }
+        content = content.child(actions);
+        if section.is_empty() { return content; }
+        if !self.account_error.is_empty() {
+            content = content.child(label(self.account_error.clone(),12.5,pal.danger));
+        }
+        if section == "delete" {
+            let final_step = confirm == "erase";
+            let send_title = if self.erase_seconds == 0 { "获取注销验证码".to_string() } else { format!("{} 秒后重发",self.erase_seconds) };
+            content = content.child(label("注销将永久删除账户、个人通讯录和全部登录记录，无法恢复。",13.,pal.ink_soft));
+            if !final_step {
+                content = content.child(row().gap(px(8.)).max_w(px(410.))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.erase_code)))
+                    .child(self.secondary_btn("erase-mail","",|this,_,cx| this.account_request("deleteCode","",cx),cx)
+                        .when(busy || self.erase_seconds > 0, |el| el.opacity(0.55)).child(send_title)));
+            } else {
+                content = content.child(label(format!("确认永久注销 {}？",self.state.user_name),13.,pal.danger).truncate());
+            }
+            return content.child(row().gap(px(8.))
+                .child(self.secondary_btn("cancel-erase","",|this,w,cx| {
+                    if !this.is_pending("accountAction") { this.clear_account_panel(w,cx); cx.notify(); }
+                },cx).child("取消"))
+                .child(self.btn("erase-account","",|this,_,cx|this.account_request("deleteAccount","",cx),cx)
+                    .px(px(12.)).text_size(px(13.))
+                    .bg(rgb(if final_step {pal.danger_solid} else {pal.danger_bg}))
+                    .text_color(rgb(if final_step {0xffffff} else {pal.danger}))
+                    .when(busy,|el|el.opacity(0.55))
+                    .child(if busy { "处理中…" } else if final_step { "确认永久注销" } else { "永久注销账户" })));
+        }
+        content = content.child(row().gap(px(8.)).flex_none()
+            .when(contacts, |el| el
+                .child(div().flex_1().min_w_0().max_w(px(200.)).child(Input::new(&self.contact_id)))
+                .child(div().flex_1().min_w_0().max_w(px(200.)).child(Input::new(&self.contact_alias)))
+                .child(self.primary_btn("add-contact","",|this,_,cx|this.account_request("addContact","",cx),cx)
+                    .when(!self.account_loaded || busy,|el|el.opacity(0.55)).child("添加")))
+            .when(!contacts,|el|el.child(label("退出其他设备不会中断当前登录。",12.,pal.muted)))
+            .child(div().flex_1())
+            .child(self.secondary_btn("refresh-account","",move |this,_,cx|this.account_request(section,"",cx),cx)
+                .child(if busy {"处理中…"} else {"刷新"})));
+        if self.account_loaded && self.account_rows.is_empty() {
+            content = content.child(label(if contacts {"通讯录中还没有设备"} else {"暂无登录设备"},13.,pal.muted));
+        }
+        for (index, entry) in self.account_rows.iter().enumerate() {
+            let title = entry["title"].as_str().unwrap_or_default().to_owned();
+            let detail = entry["detail"].as_str().unwrap_or_default().to_owned();
+            let id = entry["id"].as_str().unwrap_or_default().to_owned();
+            let is_current = !contacts && entry["current"] == true;
+            let asking = !id.is_empty() && confirm == &id;
+            let action = if contacts { "removeContact" } else { "revoke" };
+            let text = match (contacts, asking) {
+                (true,true) => "确认移除", (true,false) => "移除", (false,true) => "确认退出", (false,false) => "退出"
+            };
+            let mut line = row().py(px(8.)).gap(px(8.)).flex_none().border_b_1().border_color(rgb(pal.hairline))
+                .child(col().flex_1().min_w_0().gap(px(3.))
+                    .child(label(title.clone(),13.5,pal.ink).font_weight(FontWeight::MEDIUM).truncate())
+                    .when(!detail.is_empty() && title != detail,|el|el.child(label(detail,12.,pal.muted).truncate())));
+            if is_current {
+                line = line.child(label("当前会话",12.,pal.muted));
+            } else {
+                if asking {
+                    line = line.child(self.secondary_btn(("cancel-session",index),"",|this,_,cx| {
+                        this.account_confirm.clear();cx.notify();
+                    },cx).child("取消"));
+                }
+                line = line.child(self.secondary_btn(("manage-row",index),"",move |this,_,cx|this.account_request(action,&id,cx),cx)
+                    .when(asking,|el|el.text_color(rgb(pal.danger)).bg(rgb(pal.danger_bg)))
+                    .when(busy,|el|el.opacity(0.55)).child(text));
+            }
+            content = content.child(line);
+        }
+        content
+    }
+
+    fn settings_account(&self, cx: &Context<Self>) -> Div {''', "account_ui_native")
+    replace_exact(desktop, r'''                    .when(!self.confirm_logout, |el| {
+                        el.child(self.secondary_btn(
+                            "account-portal", "管理登录设备和通讯录",
+                            |this, _, cx| this.command(json!({"op":"accountPortal"}), cx), cx,
+                        ).h(px(28.)).child("账户中心"))
+                    })
+''', '', "account_ui_no_portal")
+    replace_exact(desktop, r'''                                label(display, 14.5, pal.ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            )''', r'''                                label(display, 14.5, pal.ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            )
+                            .child(label(s.user_name.clone(),12.,pal.muted).truncate())''', "account_ui_identity")
+    replace_exact(desktop, '                            if this.is_pending("setNickname") || this.is_pending("logout") { return; }', r'''                            if this.is_pending("setNickname") || this.is_pending("logout") || this.is_pending("accountAction") { return; }
+                            this.clear_account_panel(w,cx);''', "account_ui_nickname_cleanup")
+    replace_exact(desktop, r'''                            |this, _, cx| {
+                                if this.confirm_logout {''', r'''                            |this, w, cx| {
+                                if this.is_pending("accountAction") { return; }
+                                this.clear_account_panel(w,cx);
+                                if this.confirm_logout {''', "account_ui_logout_cleanup")
+    replace_exact(desktop, r'''                            "退出登录"
+                        }),
+                    ),
+            )
+        } else {''', r'''                            "退出登录"
+                        }),
+                    ),
+            ).when(!self.confirm_logout, |el|el.child(self.account_tools(cx)))
+        } else {''', "account_ui_tools")
 
 
 def apply_burger_portable_update(update_base_url: str) -> None:
