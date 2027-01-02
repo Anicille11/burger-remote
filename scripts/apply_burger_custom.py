@@ -3513,7 +3513,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     replace_exact(
         manifest,
         '    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />',
-        '    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
+        '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
         "android_install_packages_permission",
     )
     replace_exact(
@@ -3521,12 +3521,6 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
         '        android:label="RustDesk"',
         '        android:label="Burger Remote"',
         "android_app_label",
-    )
-    replace_exact(
-        manifest,
-        '            android:label="RustDesk Input"',
-        '            android:label="Burger Remote Input"',
-        "android_input_label",
     )
     replace_exact(
         manifest,
@@ -3661,10 +3655,374 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_account_tools(update_host)
     apply_burger_android_shortcuts()
     apply_burger_my_devices()
+    apply_android_controller_only(manifest, main_activity)
+    apply_android_wifi_p2p()
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_android_wifi_p2p() -> None:
+    # Android-only peer socket selection. Keep the rendezvous, relay, public
+    # punches, DNS and other sessions on their existing networks.
+    application = pathlib.Path(
+        "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainApplication.kt")
+    replace_exact(application, "    companion object {", r"""    // Called on the dial worker, once per LAN candidate. Never retain a
+    // Network across changes of access point or pin the whole process to Wi-Fi.
+    @androidx.annotation.Keep
+    @Suppress("DEPRECATION")
+    fun burgerBindLan(fd: Int, peer: Int): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 23) return false
+        return try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val wifi = cm.allNetworks.singleOrNull { network ->
+                val caps = cm.getNetworkCapabilities(network) ?: return@singleOrNull false
+                if (!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+                    !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    return@singleOrNull false
+                }
+                cm.getLinkProperties(network)?.linkAddresses?.any { link ->
+                    val address = link.address
+                    address is java.net.Inet4Address && burgerOnLink(
+                        java.nio.ByteBuffer.wrap(address.address).int, link.prefixLength, peer)
+                } == true
+            } ?: return false
+            // fromFd duplicates the descriptor. Rust owns the original.
+            android.os.ParcelFileDescriptor.fromFd(fd).use { wifi.bindSocket(it.fileDescriptor) }
+            true
+        } catch (e: Exception) {
+            // VPN lockdown, missing permission or a disappearing network.
+            Log.i(TAG, "Wi-Fi socket unavailable: " + e.javaClass.simpleName)
+            false
+        }
+    }
+
+    companion object {
+        internal fun burgerOnLink(local: Int, prefix: Int, peer: Int): Boolean {
+            if (prefix !in 1..31 || local == peer) return false
+            val mask = -1 shl (32 - prefix)
+            if ((local and mask) != (peer and mask)) return false
+            val host = peer and mask.inv()
+            return prefix == 31 || (host != 0 && host != mask.inv())
+        }
+""", "android_wifi_socket")
+
+    # Reuse the app context captured by onAppStart, even on controller-only
+    # builds where MainService never starts. No Flutter bridge changes.
+    ffi = pathlib.Path("libs/scrap/src/android/ffi.rs")
+    anchor = "fn call_document_storage(request: &str) -> hbb_common::ResultType<String> {"
+    replace_exact(ffi, anchor, r"""pub fn burger_bind_lan(fd: i32, peer: std::net::Ipv4Addr) -> bool {
+    let Some(context) = APPLICATION_CONTEXT.read().unwrap().clone() else { return false };
+    let vm = JVM.read().unwrap();
+    let Some(vm) = vm.as_ref() else { return false };
+    let Ok(mut env) = vm.attach_current_thread_as_daemon() else { return false };
+    let result = env.with_local_frame(4, |env| -> JniResult<bool> {
+        env.call_method(&context, "burgerBindLan", "(II)Z", &[
+            JValue::Int(fd), JValue::Int(i32::from_be_bytes(peer.octets())),
+        ])?.z()
+    });
+    if result.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    result.unwrap_or(false)
+}
+
+""" + anchor, "android_wifi_jni")
+
+    client = pathlib.Path("src/client.rs")
+    anchor = "fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {"
+    replace_exact(client, anchor, r"""#[cfg(target_os = "android")]
+fn burger_lan_candidate(peer: SocketAddr, is_local: bool, forced: bool) -> bool {
+    is_local && !forced && peer.port() != 0
+        && matches!(peer.ip(), std::net::IpAddr::V4(ip) if ip.is_private())
+}
+
+#[cfg(target_os = "android")]
+async fn burger_android_tcp(
+    peer: SocketAddr, local: SocketAddr, budget: u64, lan: bool,
+) -> ResultType<Stream> {
+    use std::os::fd::AsRawFd;
+    let start = Instant::now();
+    if let (true, SocketAddr::V4(addr)) = (lan, peer) {
+        // The rendezvous socket may have a VPN source address. A LAN listener
+        // needs no NAT port reuse, so give Wi-Fi a fresh ephemeral source.
+        if let Ok(socket) = tokio::net::TcpSocket::new_v4() {
+            if scrap::android::burger_bind_lan(socket.as_raw_fd(), *addr.ip()) {
+                match timeout(budget, socket.connect(peer)).await {
+                    Ok(Ok(stream)) => {
+                        stream.set_nodelay(true).ok();
+                        let source = stream.local_addr()?;
+                        log::info!("Burger LAN: Wi-Fi TCP connected");
+                        return Ok(Stream::from(stream, source));
+                    }
+                    Ok(Err(e)) => log::debug!("Burger LAN: Wi-Fi connect failed: {}", e),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    // Keep working split tunnels and the existing TCP punch source when
+    // Android cannot select Wi-Fi. Never give a retry a second full budget.
+    let left = budget.saturating_sub(start.elapsed().as_millis() as u64);
+    connect_tcp_local(peer, Some(local), left).await
+}
+
+#[cfg(target_os = "android")]
+fn burger_lan_interrupted(error: &hbb_common::anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.is::<tokio::time::error::Elapsed>() || error.to_string() == "Reset by the peer"
+        || matches!(error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset |
+                 ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe | ErrorKind::TimedOut))
+}
+
+""" + anchor, "android_lan_dial")
+    replace_exact(client, """        if allow_tcp_punch {
+            let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);""",
+        """        #[cfg(target_os = "android")]
+        let lan = burger_lan_candidate(peer, is_local, interface.is_force_relay());
+        if allow_tcp_punch {
+            #[cfg(target_os = "android")]
+            let fut = burger_android_tcp(peer, local_addr, connect_timeout, lan);
+            #[cfg(not(target_os = "android"))]
+            let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);""",
+        "android_lan_only")
+    # Auto mode can have two concurrent requests. Don't let one round's
+    # fast relay preempt a viable direct result in the other round.
+    replace_exact(client, """        if has_webrtc_offerer {
+            return race_transports_prefer_webrtc(
+                preferred_fut,
+                vec![fallback_fut],
+                Self::relay_fallback_delay_ms(),""",
+        """        if has_webrtc_offerer || cfg!(target_os = "android") {
+            return race_transports_prefer_webrtc(
+                preferred_fut,
+                vec![fallback_fut],
+                if has_webrtc_offerer { Self::relay_fallback_delay_ms() } else { 600 },""",
+        "android_prefer_pending_p2p")
+    # Preserve the existing ordered IPv4/IPv6 mode when that feature is present.
+    # A transport failure in its native round still gets the enabled UDP/ICE round.
+    native_retry = ""
+    if "enum BurgerDialRound " in client.read_text(encoding="utf-8"):
+        native_retry = """        #[cfg(target_os = "android")]
+        if lan_retry && round == BurgerDialRound::Native {
+            return Err(BurgerTryExtra.into());
+        }
+"""
+    replace_exact(client, r"""        let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
+        let pk: Option<Vec<u8>> = match res {
+            Ok(pk) => pk,
+            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
+                // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
+                // coordinated relay instead of failing the whole attempt. The guard is dropped
+                // first so the bad pc is closed promptly.
+                log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);""",
+        r"""        let handshake = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn);
+        #[cfg(target_os = "android")]
+        let lan_tcp = lan && direct && typ == "TCP";
+        #[cfg(target_os = "android")]
+        let res = if lan_tcp {
+            // A VPN can accept a TCP socket locally without reaching the host.
+            match timeout(2500, handshake).await {
+                Ok(result) => result,
+                Err(elapsed) => Err(elapsed.into()),
+            }
+        } else { handshake.await };
+        #[cfg(target_os = "android")]
+        let lan_retry = lan_tcp && res.as_ref().err().is_some_and(burger_lan_interrupted);
+        #[cfg(not(target_os = "android"))]
+        let (res, lan_retry) = (handshake.await, false);
+""" + native_retry + r"""        let pk: Option<Vec<u8>> = match res {
+            Ok(pk) => pk,
+            Err(e) if (typ == "WebRTC" || lan_retry) && !relay_server.is_empty() => {
+                // Only before login. A newly coordinated relay runs the same
+                // peer verification and cannot re-enter this fallback branch.
+                log::warn!("{} handshake failed ({}), falling back to relay", typ, e);""",
+        "android_lan_handshake_fallback")
+    replace_exact(client, r'''                            "WebRTC secure failed ({}); relay fallback also failed: {}",
+                            e,
+                            relay_e''', r'''                            "{} secure failed ({}); relay fallback also failed: {}",
+                            typ, e, relay_e''', "android_lan_relay_error")
+
+
+def apply_android_controller_only(manifest: pathlib.Path, activity: pathlib.Path) -> None:
+    # The same patcher runs on Windows and Linux. Select by Rust target, not
+    # build host. Both Flutter navigation and RendezvousMediator use these flags.
+    config = pathlib.Path("libs/hbb_common/src/config.rs")
+    for mode, value in (("incoming", "false"), ("outgoing", "true")):
+        signature = f"pub fn is_{mode}_only() -> bool {{\n"
+        replace_exact(
+            config, signature + "    HARD_SETTINGS",
+            signature + '    if cfg!(target_os = "android") {\n'
+            f"        return {value};\n    }}\n    HARD_SETTINGS",
+            f"android_{mode}_only",
+        )
+
+    lib = pathlib.Path("flutter/lib")
+    replace_exact(
+        lib / "main.dart",
+        """  if (isAndroid) {
+    platformFFI.registerEventHandler(
+        'android_needs_deploy',""",
+        """  if (isAndroid && !bind.isOutgoingOnly()) {
+    platformFFI.registerEventHandler(
+        'android_needs_deploy',""",
+        "android_no_deploy_prompt",
+    )
+    server = lib / "models/server_model.dart"
+    replace_exact(
+        server, "    if (!isTest) {\n      Future.delayed(Duration.zero, () async {",
+        "    if (!isTest && !(isAndroid && bind.isOutgoingOnly())) {\n"
+        "      Future.delayed(Duration.zero, () async {",
+        "android_skip_host_polling",
+    )
+    replace_exact(
+        server, "  Future<void> startService() async {\n    _isStart = true;",
+        "  Future<void> startService() async {\n"
+        "    if (isAndroid && bind.isOutgoingOnly()) return;\n    _isStart = true;",
+        "android_no_host_start",
+    )
+    settings = lib / "mobile/pages/settings_page.dart"
+    replace_exact(
+        settings, "    if (state == AppLifecycleState.resumed) {",
+        "    if (state == AppLifecycleState.resumed && !bind.isOutgoingOnly()) {",
+        "android_skip_host_resume",
+    )
+    replace_exact(
+        settings, "      if (_hasIgnoreBattery) {\n        if (await checkAndUpdateIgnoreBatteryStatus()) {",
+        "      if (!bind.isOutgoingOnly() && _hasIgnoreBattery) {\n"
+        "        if (await checkAndUpdateIgnoreBatteryStatus()) {",
+        "android_skip_battery_check",
+    )
+    replace_exact(
+        settings, "      if (await checkAndUpdateStartOnBoot()) {",
+        "      if (!bind.isOutgoingOnly() && await checkAndUpdateStartOnBoot()) {",
+        "android_skip_boot_check",
+    )
+    replace_exact(
+        settings, "      var enableStartOnBoot =\n          await gFFI.invokeMethod(AndroidChannel.kGetStartOnBootOpt);",
+        "      var enableStartOnBoot = !bind.isOutgoingOnly() &&\n"
+        "          await gFFI.invokeMethod(AndroidChannel.kGetStartOnBootOpt);",
+        "android_ignore_legacy_boot_option",
+    )
+    replace_exact(
+        settings, "      var floatingWindowDisabled =\n",
+        "      var floatingWindowDisabled = bind.isOutgoingOnly() ||\n",
+        "android_skip_overlay_check",
+    )
+
+    # Remove Android entry points as well, including on upgrades with old
+    # boot preferences. Voice chat still uses MainActivity's audio recorder.
+    for permission in (
+        "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "RECEIVE_BOOT_COMPLETED",
+        "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PROJECTION",
+        "FOREGROUND_SERVICE_MICROPHONE", "FOREGROUND_SERVICE_SPECIAL_USE",
+    ):
+        replace_exact(
+            manifest, f'    <uses-permission android:name="android.permission.{permission}" />\n',
+            "", f"android_remove_{permission.lower()}",
+        )
+    replace_exact(manifest, """        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter android:priority="1000">
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <!--ACTION_BOOT_COMPLETED for debug test on no root device-->
+                <action android:name="com.carriez.flutter_hbb.DEBUG_BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".InputService"
+            android:enabled="true"
+            android:exported="false"
+            android:label="RustDesk Input"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+""", "", "android_remove_boot_and_input")
+    replace_exact(manifest, """        <activity
+            android:name=".PermissionRequestTransparentActivity"
+            android:excludeFromRecents="true"
+            android:theme="@style/Transparent" />
+
+        <service
+            android:name=".MainService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|mediaProjection|microphone">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="@string/foreground_service_special_use_subtype" />
+        </service>
+
+        <service
+            android:name=".FloatingWindowService"
+            android:enabled="true" />
+
+""", "", "android_remove_screen_host")
+    replace_exact(activity, """        if (MainService.isReady) {
+            Intent(activity, MainService::class.java).also {
+                bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
+            }
+        }
+""", "", "android_remove_service_rebind")
+    replace_exact(activity, """                "init_service" -> {
+                    Intent(activity, MainService::class.java).also {
+                        bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
+                    }
+                    if (MainService.isReady) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    requestMediaProjection()
+                    result.success(true)
+                }""", '                "init_service" -> result.success(false)',
+                  "android_reject_host_init")
+    replace_exact(activity, """    private fun requestMediaProjection() {
+        val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
+            action = ACT_REQUEST_MEDIA_PROJECTION
+        }
+        startActivityForResult(intent, REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION)
+    }
+
+""", "", "android_remove_projection_request")
+    replace_exact(activity, """    override fun onResume() {
+        super.onResume()
+        val inputPer = InputService.isOpen
+        activity.runOnUiThread {
+            flutterMethodChannel?.invokeMethod(
+                "on_state_changed",
+                mapOf("name" to "input", "value" to inputPer.toString())
+            )
+        }
+    }
+
+""", "", "android_remove_input_probe")
+    replace_exact(activity, """    override fun onStop() {
+        super.onStop()
+        val disableFloatingWindow = FFI.getLocalOption("disable-floating-window") == "Y"
+        if (!disableFloatingWindow && MainService.isReady) {
+            startService(Intent(this, FloatingWindowService::class.java))
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        stopService(Intent(this, FloatingWindowService::class.java))
+    }
+""", "", "android_remove_floating_window")
 
 
 def apply_burger_ack_bursts() -> None:
