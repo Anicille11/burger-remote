@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.31").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "99").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.33").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "101").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3454,6 +3454,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     generate_burger_icons()
     apply_gpui_desktop(version)
     apply_burger_stream_recovery()
+    apply_burger_session_switch()
     apply_burger_delivery_feedback()
     apply_burger_capture_continuity()
     apply_burger_high_fps_nvenc()
@@ -10475,6 +10476,147 @@ def apply_burger_packaging() -> None:
     replace_exact(pathlib.Path("res/msi/Package/Package.wxs"),
         'Cabinet="cab1.cab" EmbedCab="yes" CompressionLevel="high"',
         'Cabinet="cab1.cab" EmbedCab="yes" CompressionLevel="medium"', "msi_fast_cabinet")
+
+
+def apply_burger_session_switch() -> None:
+    """Keep the original session and its selected SID across a Windows desktop handoff."""
+    model = pathlib.Path("flutter/lib/models/model.dart")
+    dialog = pathlib.Path("flutter/lib/common/widgets/dialog.dart")
+    replace_exact(pathlib.Path("src/flutter.rs"),
+        '''        let mut sessions = sessions;
+        for d in sessions.drain(..) {
+            let mut h: HashMap<&str, String> = Default::default();
+            h.insert("sid", d.sid.to_string());''',
+        '''        let current_sid = self.peer_info.read().unwrap().windows_sessions.current_sid;
+        for d in sessions {
+            let mut h: HashMap<&str, String> = Default::default();
+            h.insert("sid", d.sid.to_string());
+            h.insert("current", (d.sid == current_sid).to_string());''',
+        "burger_session_current_sid")
+    replace_exact(dialog,
+        '''    String sessions) {
+  List<dynamic> sessionsList = [];''',
+        '''    String sessions, VoidCallback onSwitch) {
+  List<dynamic> sessionsList = [];''', "burger_session_callback")
+    replace_exact(dialog,
+        '''  String selectedUserValue = sids.first;''',
+        '''  if (sids.isEmpty) return;
+  final current = sessionsList.indexWhere((s) => s['current'] == 'true');
+  String selectedUserValue = current < 0 ? sids.first : sids[current];''',
+        "burger_session_default")
+    replace_exact(dialog,
+        '''      bind.sessionSendSelectedSessionId(
+          sessionId: sessionId, sid: selectedUserValue);
+      close();''',
+        '''      close();
+      if (current >= 0 && selectedUserValue != sids[current]) onSwitch();
+      bind.sessionSendSelectedSessionId(
+          sessionId: sessionId, sid: selectedUserValue);''', "burger_session_submit")
+    replace_exact(model, "class CachedPeerData {", r'''// One handoff per viewer. The host replaces its --server process when the
+// selected SID differs. A reset, EOF or silent transport is expected then.
+class _WindowsSessionSwitch {
+  Timer? _timer;
+  void Function()? _retry;
+  int _attempts = 0;
+  bool _scheduled = false;
+
+  void cancel() {
+    _timer?.cancel();
+    _timer = null;
+    _retry = null;
+    _attempts = 0;
+    _scheduled = false;
+  }
+
+  void begin(void Function() retry) {
+    cancel();
+    _retry = retry;
+    // A replaced host may disappear without a TCP reset (e.g. KCP).
+    _timer = Timer(const Duration(seconds: 4), _run);
+  }
+
+  void _run() {
+    _scheduled = false;
+    _attempts++;
+    _retry?.call();
+  }
+
+  bool consume(String type, String title, String text) {
+    if (_retry == null) return false;
+    final lost = type == 'restarting-show' && title == 'Connecting...';
+    final reset = title == 'Connection Error' &&
+        (type == 'relay-hint' || type == 'relay-hint2' ||
+         text == 'Reset by the peer' || text == 'Timeout' ||
+         text.contains('10054') || text.contains('os error 104') ||
+         text.toLowerCase().contains('connection reset') ||
+         (_attempts > 0 && (text == 'Remote desktop is offline' ||
+            text.startsWith('Failed to connect'))));
+    if ((!lost && !reset) || _attempts >= 3) {
+      // Never hide authentication prompts, refusals or persistent errors.
+      cancel();
+      return false;
+    }
+    if (!_scheduled) {
+      _scheduled = true;
+      _timer?.cancel();
+      _timer = Timer(Duration(milliseconds: 1500 + 750 * _attempts), _run);
+    }
+    return true;
+  }
+}
+
+class CachedPeerData {''', "burger_session_retry")
+    replace_exact(model, "  Timer? _restartReconnectDelayTimer;",
+        """  Timer? _restartReconnectDelayTimer;
+  final _windowsSwitch = _WindowsSessionSwitch();""", "burger_session_instance")
+    replace_exact(model, """  clear() {
+    _pi = PeerInfo();""", """  clear() {
+    _windowsSwitch.cancel();
+    _pi = PeerInfo();""", "burger_session_clear")
+    replace_exact(model, """    showWindowsSessionsDialog(
+        type, title, text, dialogManager, sessionId, peerId, sessions);""",
+        """    showWindowsSessionsDialog(
+        type, title, text, dialogManager, sessionId, peerId, sessions, () {
+      if (parent.target?.connType != ConnType.defaultConn) return;
+      _timer?.cancel();
+      waitForImageTimer?.cancel();
+      resetRestartReconnectState();
+      _cancelPendingMonitorRestore();
+      parent.target?.inputModel.setRelativeMouseMode(false);
+      _windowsSwitch.begin(() {
+        if (parent.target?.closed != false) {
+          _windowsSwitch.cancel();
+          return;
+        }
+        // Reuse the session: Rust remembers selected_windows_session_id
+        // and confirms it without reopening the picker on a matching SID.
+        clearPermissions();
+        bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
+      });
+      dialogManager.dismissAll();
+      dialogManager.showLoading('Switching desktop session...', onCancel: () {
+        _windowsSwitch.cancel();
+        closeConnection();
+      });
+    });""", "burger_session_rejoin")
+    replace_exact(model, """    // The peer-gone detector reconnects under `restarting-show` rather than an error title, so""",
+        """    if (_windowsSwitch.consume(type, title, text)) return;
+
+    // The peer-gone detector reconnects under `restarting-show` rather than an error title, so""", "burger_session_error")
+    replace_exact(model, """      } else if (name == 'peer_info') {
+        handlePeerInfo(evt, peerId, false);""",
+        """      } else if (name == 'peer_info') {
+        _windowsSwitch.cancel();
+        handlePeerInfo(evt, peerId, false);""", "burger_session_success")
+    replace_exact(model, """      ffiModel.waitForFirstImage.value = false;""",
+        """      ffiModel._windowsSwitch.cancel();
+      ffiModel.waitForFirstImage.value = false;""", "burger_session_first_frame")
+    replace_exact(pathlib.Path("src/lang/cn.rs"),
+        '        ("Multiple Windows sessions found", "发现多个 Windows 会话"),',
+        '''        ("Switching desktop session...", "正在切换桌面会话…"),
+        ("Multiple Windows sessions found", "发现多个 Windows 会话"),''',
+        "burger_session_switch_zh")
+
 
 
 def apply_burger_stream_recovery() -> None:
