@@ -3505,7 +3505,12 @@ def apply_burger_ack_bursts() -> None:
 // The original byte bucket still runs during a delay spike or a repair.
 static void burger_back_off(ikcpcb *kcp)
 {
-    kcp->burger_window = 3;
+    // Reduce once per observed RTT. Several ACKs in one datagram refer to
+    // the same flight, so do not multiply the cut across all of them.
+    IUINT32 cooldown = _ibound_(12, (IUINT32)kcp->rx_srtt, 60);
+    if (kcp->burger_hold && kcp->current - kcp->burger_cut_at < cooldown) return;
+    kcp->burger_window = _imax_((IUINT32)kcp->rx_srtt > kcp->burger_minrtt + 20 ? 3 : 4,
+                                 (kcp->burger_window * 2) / 3);
     kcp->burger_cut_at = kcp->current;
     kcp->burger_hold = 1;
 }
@@ -3523,9 +3528,9 @@ static void ikcp_update_ack(ikcpcb *kcp, IINT32 rtt)''', 'burst_backoff')
             kcp->burger_minrtt = sample;
         }
         kcp->burger_minrtt = _imin_(kcp->burger_minrtt, sample);
-        if (sample > kcp->burger_minrtt + 16) {
+        if (sample > kcp->burger_minrtt + 12 && (IUINT32)kcp->rx_srtt > kcp->burger_minrtt + 7) {
             burger_back_off(kcp);
-        } else if (kcp->burger_hold && kcp->current - kcp->burger_cut_at >= 450
+        } else if (kcp->burger_hold && kcp->current - kcp->burger_cut_at >= _ibound_(24, (IUINT32)kcp->rx_srtt * 2, 100)
                    && sample <= kcp->burger_minrtt + 8) {
             kcp->burger_hold = 0;
         }
@@ -3539,14 +3544,15 @@ static void ikcp_update_ack(ikcpcb *kcp, IINT32 rtt)''', 'burst_backoff')
 
 //---------------------------------------------------------------------
 // ikcp_encode_seg''',
-        r'''    // Credit only a real reduction in unacknowledged segments. Duplicate
+        r'''    // During recovery, stop growth but keep the reduced window moving.
+    // Credit only a real reduction in unacknowledged segments. Duplicate
     // ACKs, old UNA values and timers cannot grow the window. Only flush
     // while a large message is queued, without waiting for the 10 ms tick.
-    if (kcp->burger_rate && kcp->burger_bulk && !kcp->burger_hold &&
+    if (kcp->burger_rate && kcp->burger_bulk &&
         kcp->nsnd_que && prev_nsnd_buf > kcp->nsnd_buf) {
         IUINT32 n = prev_nsnd_buf - kcp->nsnd_buf;
-        if (kcp->burger_minrtt && (IUINT32)kcp->rx_srtt <= kcp->burger_minrtt + 8) {
-            kcp->burger_window = _imin_(24, kcp->burger_window + _imin_(n, 3));
+        if (!kcp->burger_hold && kcp->burger_minrtt && (IUINT32)kcp->rx_srtt <= kcp->burger_minrtt + 5) {
+            kcp->burger_window = _imin_(24, kcp->burger_window + _imin_(n, 2));
         }
         if (kcp->nsnd_buf < kcp->burger_window) ikcp_flush(kcp);
     }
@@ -3573,7 +3579,7 @@ static void ikcp_update_ack(ikcpcb *kcp, IINT32 rtt)''', 'burst_backoff')
         r'''if (kcp->burger_credit < 0) break;
 			kcp->burger_credit -= newseg->len + IKCP_OVERHEAD + 44;''',
         r'''if (kcp->burger_credit < 0) {
-                if (!kcp->burger_bulk || kcp->burger_hold ||
+                if (!kcp->burger_bulk ||
                     kcp->nsnd_buf >= kcp->burger_window) break;
                 kcp->burger_boosted++;
             } else {
@@ -3587,6 +3593,16 @@ static void ikcp_update_ack(ikcpcb *kcp, IINT32 rtt)''', 'burst_backoff')
 		kcp->nsnd_buf++;
         kcp->burger_last_data = current;
         if (!kcp->nsnd_que) kcp->burger_bulk = 0;''', 'burst_drain')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.c'),
+        r'''			segment->rto = kcp->rx_rto;
+			segment->resendts = current + segment->rto + rtomin;''',
+        r'''			segment->rto = kcp->rx_rto;
+            // Give a paced train room for one ACK interval of jitter. Limit
+            // the allowance to initial transmissions in a multi-packet flight.
+            if (kcp->burger_rate && kcp->nsnd_buf >= 4 && segment->rto < 40)
+                segment->rto = 40;
+			segment->resendts = current + segment->rto + rtomin;''', 'burst_train_rto')
 
     replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.c'),
         r'''if (kcp->burger_rate && segment->xmit > 1) {''',
