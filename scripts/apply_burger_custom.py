@@ -3518,10 +3518,10 @@ pub fn is_udp_disabled() -> bool {''',
           r'''// The normal authenticated TCP link remains in use until both parties have
 // tested, and explicitly accepted, the same UDP path. No relay/server changes.
 pub(crate) mod burger_udp {
-    use base::message_proto::Message;
+    use base::{message_proto::Message, config::keys};
     use crate::kcp_stream::KcpStream;
     use hbb_common::{
-        anyhow::anyhow, bail, bytes::BytesMut, config::{self, Config, LocalConfig, keys},
+        anyhow::anyhow, bail, bytes::BytesMut, config::{self, Config, LocalConfig},
         futures::{future::select_ok, FutureExt}, log,
         protobuf::Message as _, tokio::{self, net::UdpSocket}, ResultType, Stream,
     };
