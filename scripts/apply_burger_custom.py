@@ -3550,8 +3550,12 @@ def apply_burger_fresh_stream() -> None:
     patch('Cargo.toml', r'''kcp-sys= { git = "https://github.com/rustdesk-org/kcp-sys", branch = "rustdesk-patches" }''',
           r'''kcp-sys = { path = "libs/burger-kcp" }''', 'private_kcp')
 
-    patch('Cargo.toml', r'''exclude = ["vdi/host", "libs/burger-hwcodec"]''',
+    if sys.platform == 'win32':
+        patch('Cargo.toml', r'''exclude = ["vdi/host", "libs/burger-hwcodec"]''',
           r'''exclude = ["vdi/host", "libs/burger-hwcodec", "libs/burger-kcp"]''', 'exclude_private_kcp')
+    else:
+        patch('Cargo.toml', 'exclude = ["vdi/host"]',
+              'exclude = ["vdi/host", "libs/burger-kcp"]', 'exclude_private_kcp_mobile')
 
     patch('Cargo.lock', r'''source = "git+https://github.com/rustdesk-org/kcp-sys?branch=rustdesk-patches#938eda3e5e9757a612385503af7a6cb1189b2cdd"
 ''',
