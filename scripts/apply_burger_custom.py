@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.34").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "102").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.36").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "104").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3472,6 +3472,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_portable_update(update_base_url)
     apply_burger_accounts(update_host)
     apply_burger_book_preferences()
+    apply_burger_nickname(update_host)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
@@ -12719,6 +12720,228 @@ Future<bool?> _openLoginDialog() async {
 
 """.replace("@BASE@", base) + anchor, "burger_email_auth")
     replace_exact(lib / "burger_gpui.dart", "@BURGER_PORTAL@", origin + "/", "burger_email_portal")
+
+
+def apply_burger_nickname(account_host: str) -> None:
+    """One optional public name per account. Login, book keys and tokens keep using the original identity."""
+    lib = pathlib.Path("flutter/lib")
+    model = lib / "models/user_model.dart"
+    login = lib / "common/widgets/login.dart"
+    mobile = lib / "mobile/pages/settings_page.dart"
+    shell = lib / "burger_gpui.dart"
+    desktop = pathlib.Path("burger-gpui/src/main.rs")
+
+    # A refresh started before saving must not overwrite the new nickname.
+    replace_exact(model, "  void refreshCurrentUser() async {", """  int _burgerProfileRevision = 0;
+
+  void refreshCurrentUser() async {
+    final profileRevision = _burgerProfileRevision;""", "nickname_refresh_revision")
+    replace_exact(model, "      final status = response.statusCode;", """      if (profileRevision != _burgerProfileRevision ||
+          token != bind.mainGetLocalOption(key: 'access_token')) return;
+      final status = response.statusCode;""", "nickname_ignore_old_response")
+    anchor = "  Future<void> sendBurgerCode(String email) async {"
+    replace_exact(model, anchor, r"""  Future<void> setBurgerNickname(String value) async {
+    final nickname = value.trim();
+    if (nickname.isEmpty || nickname.runes.length > 24) {
+      throw RequestException(400, '昵称需为 1 至 24 个字符');
+    }
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    final owner = userName.value;
+    if (bind.isDisableAccount() || owner.isEmpty || !token.startsWith('br1_')) {
+      throw RequestException(401, '请先登录');
+    }
+    final response = await http.post(Uri.parse('https://@HOST@/burger/v1/api/nickname'),
+        headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer $token'},
+        body: jsonEncode({'nickname': nickname}));
+    final data = jsonDecode(decode_http_response(response));
+    if (response.statusCode != 200 || data['error'] != null) {
+      throw RequestException(response.statusCode, data['error'] ?? '昵称保存失败');
+    }
+    if (userName.value != owner || token != bind.mainGetLocalOption(key: 'access_token')) {
+      throw RequestException(401, '登录状态已变化，请重新登录');
+    }
+    final user = UserPayload.fromJson(data);
+    if (user.name != owner || user.displayName.isEmpty) {
+      throw RequestException(400, '账户信息无效，请刷新后重试');
+    }
+    _burgerProfileRevision++;
+    _parseAndUpdateUser(user);
+  }
+
+""".replace("@HOST@", account_host) + anchor, "nickname_save")
+    anchor = "void logOutConfirmDialog() {"
+    replace_exact(login, anchor, r"""Future<void> editBurgerNickname() async {
+  final model = gFFI.userModel;
+  if (!model.isLogin) return;
+  final owner = model.userName.value;
+  final input = TextEditingController(text: model.displayName.value);
+  input.selection = TextSelection(baseOffset: 0, extentOffset: input.text.length);
+  var busy = false;
+  var closed = false;
+  String? error;
+  try {
+    await gFFI.dialogManager.show<bool>((setState, close, context) {
+      Future<void> save() async {
+        if (busy || closed) return;
+        if (model.userName.value != owner) {
+          close(false);
+          return;
+        }
+        setState(() { busy = true; error = null; });
+        try {
+          await model.setBurgerNickname(input.text);
+          if (!closed && context.mounted) close(true);
+        } catch (e) {
+          if (!closed && context.mounted) {
+            setState(() {
+              busy = false;
+              error = e is RequestException ? e.cause : '保存失败，请稍后重试';
+            });
+          }
+        }
+      }
+
+      return CustomAlertDialog(
+        title: const Text('修改昵称'),
+        content: TextField(controller: input, autofocus: true, readOnly: busy,
+          autocorrect: false, textInputAction: TextInputAction.done,
+          decoration: InputDecoration(labelText: '昵称', hintText: '1 至 24 个字符',
+            errorText: error, errorMaxLines: 2),
+          onSubmitted: (_) => save()),
+        actions: [
+          dialogButton('取消', onPressed: busy ? null : () => close(false), isOutline: true),
+          dialogButton(busy ? '保存中' : '保存', onPressed: busy ? null : save),
+        ],
+        onSubmit: save,
+        onCancel: () { if (!busy) close(false); },
+      );
+    });
+  } finally {
+    closed = true;
+    input.dispose();
+  }
+}
+
+""" + anchor, "nickname_dialog")
+    replace_exact(mobile, r"""                title: Obx(() => Text(gFFI.userModel.userName.value.isEmpty
+                    ? translate('Login')
+                    : '${translate('Logout')} (${gFFI.userModel.accountLabelWithHandle})')),""", r"""                title: Obx(() {
+                  final model = gFFI.userModel;
+                  if (!model.isLogin) return const Text('登录 / 注册');
+                  return Column(crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min, children: [
+                      Text(model.displayNameOrUserName, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      Text('修改昵称', style: TextStyle(fontSize: 13,
+                          color: Theme.of(context).colorScheme.primary)),
+                    ]);
+                }),
+                trailing: Obx(() => gFFI.userModel.isLogin
+                    ? TextButton(onPressed: logOutConfirmDialog, child: const Text('退出登录'))
+                    : const Icon(Icons.chevron_right)),""", "nickname_mobile_tile")
+    replace_exact(mobile, """                    loginDialog();
+                  } else {
+                    logOutConfirmDialog();
+                  }""", """                    loginDialog();
+                  } else {
+                    editBurgerNickname();
+                  }""", "nickname_mobile_edit")
+    replace_exact(shell, "        case 'emailCode':", """        case 'setNickname':
+          await gFFI.userModel.setBurgerNickname(msg['nickname'] as String);
+          reply['text'] = '昵称已保存';
+          break;
+        case 'emailCode':""", "nickname_gpui_command")
+
+    def gpui(old, new, tag):
+        replace_exact(desktop, old, new, "nickname_gpui_" + tag)
+
+    gpui("    mail_seconds: u32,", """    mail_seconds: u32,
+    nickname: Entity<InputState>,
+    editing_nickname: bool,""", "fields")
+    gpui('        let login_code = make_input("6 位验证码", 6, false, window, cx);',
+         '''        let login_code = make_input("6 位验证码", 6, false, window, cx);
+        let nickname = make_input("昵称", 24, false, window, cx);
+        cx.subscribe_in(&nickname, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_nickname(cx);
+            }
+        }).detach();''', "input")
+    gpui("            mail_seconds: 0,", """            mail_seconds: 0,
+            nickname,
+            editing_nickname: false,""", "init")
+    gpui('            "check" | "connect" | "login" | "emailCode" |',
+         '            "check" | "connect" | "login" | "emailCode" | "setNickname" |', "pending")
+    gpui('if op == "emailCode" || op == "login" { 65 }',
+         'if op == "emailCode" || op == "login" || op == "setNickname" { 65 }', "timeout")
+    gpui('                self.state = next;', '''                if self.state.account != next.account || next.user_name != self.state.user_name {
+                    self.editing_nickname = false;
+                    self.confirm_logout = false;
+                    self.nickname.update(cx, |i, cx| i.set_value("", window, cx));
+                }
+                self.state = next;''', "identity")
+    gpui('                        "emailCode" => {', '''                        "setNickname" => {
+                            self.editing_nickname = false;
+                            self.nickname.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        "emailCode" => {''', "reply")
+    gpui('        self.confirm_logout = false;\n        self.search = false;',
+         '        self.confirm_logout = false;\n        self.editing_nickname = false;\n        self.search = false;', "navigate")
+    gpui('                                this.settings_tab = tab;',
+         '                                this.settings_tab = tab;\n                                this.editing_nickname = false;', "tab")
+    gpui('                    } else if this.confirm_logout {', '''                    } else if this.editing_nickname {
+                        if !this.is_pending("setNickname") { this.editing_nickname = false; }
+                    } else if this.confirm_logout {''', "escape")
+    anchor = "    fn submit_login(&mut self, cx: &mut Context<Self>) {"
+    gpui(anchor, '''    fn submit_nickname(&mut self, cx: &mut Context<Self>) {
+        if !self.editing_nickname || !self.state.account || self.is_pending("setNickname") { return; }
+        let name = self.nickname.read(cx).value().trim().to_owned();
+        if name.is_empty() || name.chars().count() > 24 {
+            self.notice("昵称需为 1 至 24 个字符", true, cx);
+            return;
+        }
+        self.command(json!({"op":"setNickname","nickname":name}), cx);
+    }
+
+''' + anchor, "submit")
+    anchor = '''        if s.account {
+            let display = if !s.user_display.is_empty() {'''
+    gpui(anchor, '''        if s.account && self.editing_nickname {
+            let saving = self.is_pending("setNickname");
+            return col().mt(px(8.)).max_w(px(480.)).gap(px(8.))
+                .child(label("修改昵称", 14., pal.ink).font_weight(FontWeight::SEMIBOLD))
+                .child(row().gap(px(8.))
+                    .child(div().flex_1().min_w_0()
+                        .when(!saving, |el| el.child(Input::new(&self.nickname)))
+                        .when(saving, |el| el.child(label(self.nickname.read(cx).value().to_string(),
+                            14., pal.ink).truncate())))
+                    .child(self.secondary_btn("nickname-cancel", "",
+                        |this, _, cx| {
+                            if !this.is_pending("setNickname") {
+                                this.editing_nickname = false;
+                                cx.notify();
+                            }
+                        }, cx).h(px(30.)).when(saving, |el| el.opacity(0.55)).child("取消"))
+                    .child(self.primary_btn("nickname-save", "",
+                        |this, _, cx| this.submit_nickname(cx), cx)
+                        .h(px(30.)).when(saving, |el| el.opacity(0.55))
+                        .child(if saving { "保存中" } else { "保存" })));
+        }
+''' + anchor, "editor")
+    anchor = '''                    .when(!self.confirm_logout, |el| {
+                        el.child(self.secondary_btn(
+                            "account-portal",'''
+    gpui(anchor, '''                    .when(!self.confirm_logout, |el| {
+                        el.child(self.secondary_btn("nickname-edit", "", |this, w, cx| {
+                            if this.is_pending("setNickname") || this.is_pending("logout") { return; }
+                            let name = this.state.user_display.clone();
+                            this.editing_nickname = true;
+                            this.nickname.update(cx, |field, cx| {
+                                field.set_value(name, w, cx);
+                                field.focus(w, cx);
+                            });
+                            cx.notify();
+                        }, cx).h(px(28.)).child("修改昵称"))
+                    })
+''' + anchor, "edit_button")
 
 
 def apply_burger_portable_update(update_base_url: str) -> None:
