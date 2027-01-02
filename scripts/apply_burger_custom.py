@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.39").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "107").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.40").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "108").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3476,6 +3476,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_book_preferences()
     apply_burger_nickname(update_host)
     apply_burger_account_tools(update_host)
+    apply_burger_my_devices()
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
@@ -15344,6 +15345,921 @@ Future<void> editBurgerNickname() async {''', "account_ui_mobile_screens")
                     ),
             ).when(!self.confirm_logout, |el|el.child(self.account_tools(cx)))
         } else {''', "account_ui_tools")
+
+
+def apply_burger_my_devices() -> None:
+    """Keep the signed-in device list separate from active sessions and personal contacts."""
+    model = pathlib.Path("flutter/lib/models/user_model.dart")
+    group = pathlib.Path("flutter/lib/models/group_model.dart")
+    tab = pathlib.Path("flutter/lib/common/widgets/peer_tab_page.dart")
+    tabs = pathlib.Path("flutter/lib/models/peer_tab_model.dart")
+    mine = pathlib.Path("flutter/lib/common/widgets/my_group.dart")
+    card = pathlib.Path("flutter/lib/common/widgets/peer_card.dart")
+    host = pathlib.Path("flutter/lib/burger_gpui.dart")
+    desktop = pathlib.Path("burger-gpui/src/main.rs")
+    replace_exact(desktop, '"building-2", "可访问设备"', '"burger/monitor", "我的设备"', "my_devices_nav")
+    replace_exact(desktop, '("可访问设备", "暂无可访问设备")', '("我的设备", "暂无设备，登录此账号的电脑和手机会自动出现在这里")', "my_devices_heading")
+    replace_exact(desktop, r'''        let is_directory = matches!(self.page, Page::Book | Page::Group);
+''', r'''        let is_directory = matches!(self.page, Page::Book | Page::Group);
+        let my_device = self.page == Page::Group;
+        let forget_id = id.clone();
+        let local = id == self.state.id;
+''', "my_devices_flags")
+    replace_exact(desktop, r'''                // Action Buttons (stop propagation handled in self.btn)
+''', r'''                .when(my_device, |el| {
+                    el.child(label(if local { "本机" } else if p.online { "在线" } else { "离线" },
+                        12., if !local && p.online { pal.good } else { pal.muted }))
+                })
+                // Action Buttons (stop propagation handled in self.btn)
+''', "my_devices_presence")
+    replace_exact(desktop, r'''                        // Row 2: Inline Alias & Far-Left Two-Step Delete (local devices)
+''', r'''                        .when(my_device, |el| {
+                            let waiting = self.is_pending("accountAction");
+                            el.child(
+                                row().gap(px(8.)).items_center()
+                                    .child(self.secondary_btn(("forget-device",n),"从我的设备移除",move |this,_,cx| {
+                                        if waiting { return; }
+                                        if this.confirm_delete && this.edit.as_ref() == Some(&forget_id) {
+                                            this.confirm_delete = false;
+                                            this.account_request("forgetDevice",&forget_id,cx);
+                                        } else {
+                                            this.confirm_delete = true;
+                                        }
+                                        cx.notify();
+                                    },cx).h(px(26.)).px(px(9.)).text_size(px(12.))
+                                        .child(if waiting { "正在移除…" } else if self.confirm_delete { "确认移除" } else { "从我的设备移除" }))
+                                    .when(self.confirm_delete, |el| {
+                                        el.child(self.secondary_btn(("cancel-forget",n),"取消",|this,_,cx| {
+                                            this.confirm_delete = false;
+                                            cx.notify();
+                                        },cx).h(px(26.)).px(px(9.)).text_size(px(12.)).child("取消"))
+                                          .child(label("保留登录，下次登录会重新加入",12.,pal.muted).truncate())
+                                    })
+                            )
+                        })
+                        // Row 2: Inline Alias & Far-Left Two-Step Delete (local devices)
+''', "my_devices_remove")
+    replace_exact(desktop, r'''            "deleteCode" if self.erase_seconds > 0 => return,
+''', r'''            "forgetDevice" => {
+                if self.page != Page::Group || !self.state.peers.iter().any(|p| p.group && p.id == id) { return; }
+                data["confirmed"] = json!(true);
+            }
+            "deleteCode" if self.erase_seconds > 0 => return,
+''', "my_devices_request")
+    replace_exact(desktop, r'''            self.account_error = msg["text"].as_str().unwrap_or("操作未完成，请重试").to_owned();
+''', r'''            self.account_error = msg["text"].as_str().unwrap_or("操作未完成，请重试").to_owned();
+            if self.page == Page::Group { self.notice(&self.account_error.clone(), true, cx); }
+''', "my_devices_error")
+    replace_exact(desktop, r'''            "deleteAccount" => self.clear_account_panel(window, cx),
+''', r'''            "forgetDevice" if self.page == Page::Group => {
+                self.edit = None;
+                self.confirm_delete = false;
+            }
+            "deleteAccount" => self.clear_account_panel(window, cx),
+''', "my_devices_reply")
+    replace_exact(desktop, r'''                    self.clear_account_panel(window, cx);
+                    self.erase_seconds = 0;
+''', r'''                    self.clear_account_panel(window, cx);
+                    self.erase_seconds = 0;
+                    self.edit = None;
+                    self.confirm_delete = false;
+''', "my_devices_reset")
+    replace_exact(desktop, r'''    confirm_delete: bool,
+''', r'''    confirm_delete: bool,
+    device_view: u64,
+''', "my_devices_view")
+    replace_exact(desktop, r'''            confirm_delete: false,
+''', r'''            confirm_delete: false,
+            device_view: 0,
+''', "my_devices_initial")
+    replace_exact(desktop, r'''        self.page = page;
+        self.menu = false;
+''', r'''        self.page = page;
+        self.menu = false;
+        self.device_view = self.device_view.wrapping_add(1);
+''', "my_devices_page")
+    replace_exact(desktop, r'''        } else if page == Page::Group {
+            self.command(json!({"op":"loadGroup"}), cx);
+''', r'''        } else if page == Page::Group {
+            self.command(json!({"op":"loadGroup"}), cx);
+            let view = self.device_view;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    Timer::after(Duration::from_secs(30)).await;
+                    if !this.update(cx, |this, cx| {
+                        if this.device_view != view || this.page != Page::Group || !this.state.account { return false; }
+                        if !this.is_pending("loadGroup") && !this.is_pending("accountAction") {
+                            this.command(json!({"op":"loadGroup"}),cx);
+                        }
+                        true
+                    }).unwrap_or(false) { break; }
+                }
+            }).detach();
+''', "my_devices_refresh")
+    replace_exact(host, 'await gFFI.groupModel.pull(force: false, quiet: true);', 'await gFFI.groupModel.pull(force: true, quiet: true);', "my_devices_force")
+    replace_exact(host, r'''          if (operation == 'revoke') reply['text'] = '该设备已退出登录';
+''', r'''          if (operation == 'revoke') reply['text'] = '该设备已退出登录';
+          if (operation == 'forgetDevice') reply['text'] = '已从我的设备移除';
+''', "my_devices_toast")
+    replace_exact(model, r'''    if (action == 'sessions' || action == 'revoke') {
+''', r'''    if (action == 'devices' || action == 'forgetDevice') {
+      if (bind.isDisableGroupPanel()) throw RequestException(403, '我的设备已停用');
+      if (action == 'forgetDevice') {
+        final id = args['id'];
+        if (args['confirmed'] != true || id is! String ||
+            !RegExp(r'^[a-zA-Z0-9_-]{1,64}$').hasMatch(id) ||
+            !gFFI.groupModel.peers.any((p) => p.id == id)) {
+          throw RequestException(400, '请刷新我的设备后重试');
+        }
+        await request('peers/$id', revoke: true);
+        gFFI.groupModel.forgetSavedDevice(id);
+        return {'ok': true};
+      }
+      final rows = <String, Map<String, dynamic>>{};
+      const size = 100;
+      for (var page = 1; ; page++) {
+        final data = await request('peers?current=$page&pageSize=$size');
+        final items = data['data'] as List;
+        for (final item in items) {
+          final id = item['id'] as String;
+          rows[id] = item as Map<String, dynamic>;
+        }
+        if (items.isEmpty || page * size >= (data['total'] as int)) break;
+      }
+      return {'rows': rows.values.toList()};
+    }
+    if (action == 'sessions' || action == 'revoke') {
+''', "my_devices_actions")
+    replace_exact(model, r'''        if (!bind.isDisableGroupPanel()) unawaited(gFFI.groupModel.pull());
+''', '', "my_devices_separate_session")
+    replace_exact(group, r'''import '../utils/http_service.dart' as http;
+''', '', "my_devices_unused")
+    replace_exact(group, r'''  var _statusCode = 200;
+''', r'''  int _deviceRevision = 0;
+  int? _ownerEpoch;
+''', "my_devices_generation")
+    replace_exact(group, r'''  Future<void> pull({force = true, quiet = false}) async {
+    if (bind.isDisableGroupPanel()) return;
+    if (!gFFI.userModel.isLogin || groupLoading.value) return;
+    if (gFFI.userModel.networkError.isNotEmpty) return;
+    if (!force && initialized) return;
+    if (!quiet) {
+      groupLoading.value = true;
+      groupLoadError.value = "";
+    }
+    try {
+      await _pull();
+      _tryHandlePullError();
+    } catch (e) {
+      print("pull accessibles error: $e");
+    }
+    groupLoading.value = false;
+    initialized = true;
+    platformFFI.tryHandle({'name': LoadEvent.group});
+    if (_statusCode == 401) {
+      gFFI.userModel.reset(resetOther: true);
+    } else {
+      _saveCache();
+    }
+  }
+
+  Future<void> _pull() async {
+    List<DeviceGroupPayload> tmpDeviceGroups = List.empty(growable: true);
+    if (!await _getDeviceGroups(tmpDeviceGroups)) {
+      // old hbbs doesn't support this api
+      // return;
+    }
+    tmpDeviceGroups.sort((a, b) => a.name.compareTo(b.name));
+    List<UserPayload> tmpUsers = List.empty(growable: true);
+    if (!await _getUsers(tmpUsers)) {
+      return;
+    }
+    List<Peer> tmpPeers = List.empty(growable: true);
+    if (!await _getPeers(tmpPeers)) {
+      return;
+    }
+    deviceGroups.value = tmpDeviceGroups;
+    // me first
+    var index = tmpUsers
+        .indexWhere((user) => user.name == gFFI.userModel.userName.value);
+    if (index != -1) {
+      var user = tmpUsers.removeAt(index);
+      tmpUsers.insert(0, user);
+    }
+    users.value = tmpUsers;
+    if (!users.any((u) => u.name == selectedAccessibleItemName.value) &&
+        !deviceGroups.any((d) => d.name == selectedAccessibleItemName.value)) {
+      selectedAccessibleItemName.value = '';
+    }
+    // recover online
+    final oldOnlineIDs = peers.where((e) => e.online).map((e) => e.id).toList();
+    peers.value = tmpPeers;
+    peers
+        .where((e) => oldOnlineIDs.contains(e.id))
+        .map((e) => e.online = true)
+        .toList();
+    groupLoadError.value = '';
+    _callbackPeerUpdate();
+  }
+
+  Future<bool> _getDeviceGroups(
+      List<DeviceGroupPayload> tmpDeviceGroups) async {
+    final api = "${await bind.mainGetApiServer()}/api/device-group/accessible";
+    try {
+      var uri0 = Uri.parse(api);
+      final pageSize = 100;
+      var total = 0;
+      int current = 0;
+      do {
+        current += 1;
+        var uri = Uri(
+            scheme: uri0.scheme,
+            host: uri0.host,
+            path: uri0.path,
+            port: uri0.port,
+            queryParameters: {
+              'current': current.toString(),
+              'pageSize': pageSize.toString(),
+            });
+        final resp = await http.get(uri, headers: getHttpHeaders());
+        _statusCode = resp.statusCode;
+        Map<String, dynamic> json =
+            _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
+        if (json.containsKey('error')) {
+          throw json['error'];
+        }
+        if (resp.statusCode != 200) {
+          throw 'HTTP ${resp.statusCode}';
+        }
+        if (json.containsKey('total')) {
+          if (total == 0) total = json['total'];
+          if (json.containsKey('data')) {
+            final data = json['data'];
+            if (data is List) {
+              for (final user in data) {
+                final u = DeviceGroupPayload.fromJson(user);
+                int index = tmpDeviceGroups.indexWhere((e) => e.name == u.name);
+                if (index < 0) {
+                  tmpDeviceGroups.add(u);
+                } else {
+                  tmpDeviceGroups[index] = u;
+                }
+              }
+            }
+          }
+        }
+      } while (current * pageSize < total);
+      return true;
+    } catch (err) {
+      debugPrint('get accessible device groups: $err');
+      // old hbbs doesn't support this api
+      // groupLoadError.value =
+      //     '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
+    }
+    return false;
+  }
+
+  Future<bool> _getUsers(List<UserPayload> tmpUsers) async {
+    final api = "${await bind.mainGetApiServer()}/api/users";
+    try {
+      var uri0 = Uri.parse(api);
+      final pageSize = 100;
+      var total = 0;
+      int current = 0;
+      do {
+        current += 1;
+        var uri = Uri(
+            scheme: uri0.scheme,
+            host: uri0.host,
+            path: uri0.path,
+            port: uri0.port,
+            queryParameters: {
+              'current': current.toString(),
+              'pageSize': pageSize.toString(),
+              'accessible': '',
+              'status': '1',
+            });
+        final resp = await http.get(uri, headers: getHttpHeaders());
+        _statusCode = resp.statusCode;
+        Map<String, dynamic> json =
+            _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
+        if (json.containsKey('error')) {
+          if (json['error'] == 'Admin required!' ||
+              json['error']
+                  .toString()
+                  .contains('ambiguous column name: status')) {
+            throw translate('upgrade_rustdesk_server_pro_to_{1.1.10}_tip');
+          } else {
+            throw json['error'];
+          }
+        }
+        if (resp.statusCode != 200) {
+          throw 'HTTP ${resp.statusCode}';
+        }
+        if (json.containsKey('total')) {
+          if (total == 0) total = json['total'];
+          if (json.containsKey('data')) {
+            final data = json['data'];
+            if (data is List) {
+              for (final user in data) {
+                final u = UserPayload.fromJson(user);
+                int index = tmpUsers.indexWhere((e) => e.name == u.name);
+                if (index < 0) {
+                  tmpUsers.add(u);
+                } else {
+                  tmpUsers[index] = u;
+                }
+              }
+            }
+          }
+        }
+      } while (current * pageSize < total);
+      return true;
+    } catch (err) {
+      debugPrint('get accessible users: $err');
+      groupLoadError.value =
+          '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
+    }
+    return false;
+  }
+
+  Future<bool> _getPeers(List<Peer> tmpPeers) async {
+    try {
+      final api = "${await bind.mainGetApiServer()}/api/peers";
+      var uri0 = Uri.parse(api);
+      final pageSize = 100;
+      var total = 0;
+      int current = 0;
+      do {
+        current += 1;
+        var queryParameters = {
+          'current': current.toString(),
+          'pageSize': pageSize.toString(),
+          'accessible': '',
+          'status': '1',
+        };
+        var uri = Uri(
+            scheme: uri0.scheme,
+            host: uri0.host,
+            path: uri0.path,
+            port: uri0.port,
+            queryParameters: queryParameters);
+        final resp = await http.get(uri, headers: getHttpHeaders());
+        _statusCode = resp.statusCode;
+
+        Map<String, dynamic> json =
+            _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
+        if (json.containsKey('error')) {
+          throw json['error'];
+        }
+        if (resp.statusCode != 200) {
+          throw 'HTTP ${resp.statusCode}';
+        }
+        if (json.containsKey('total')) {
+          if (total == 0) total = json['total'];
+          if (json.containsKey('data')) {
+            final data = json['data'];
+            if (data is List) {
+              for (final p in data) {
+                final peerPayload = PeerPayload.fromJson(p);
+                final peer = PeerPayload.toPeer(peerPayload);
+                int index = tmpPeers.indexWhere((e) => e.id == peer.id);
+                if (index < 0) {
+                  tmpPeers.add(peer);
+                } else {
+                  tmpPeers[index] = peer;
+                }
+              }
+            }
+          }
+        }
+      } while (current * pageSize < total);
+      return true;
+    } catch (err) {
+      debugPrint('get accessible peers: $err');
+      groupLoadError.value =
+          '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
+    }
+    return false;
+  }
+
+  Map<String, dynamic> _jsonDecodeResp(String body, int statusCode) {
+    try {
+      Map<String, dynamic> json = jsonDecode(body);
+      return json;
+    } catch (e) {
+      final err = body.isNotEmpty && body.length < 128 ? body : e.toString();
+      if (statusCode != 200) {
+        throw 'HTTP $statusCode, $err';
+      }
+      throw err;
+    }
+  }
+
+''', r'''  // Only this account's registered App devices belong in this list.
+  // The ID server supplies presence separately. Never filter by online state.
+  Future<void> pull({force = true, quiet = false}) async {
+    final account = gFFI.userModel;
+    if (bind.isDisableGroupPanel() || !account.isLogin) return;
+    final epoch = account.burgerEpoch;
+    if (_ownerEpoch != null && _ownerEpoch != epoch) {
+      initialized = false;
+      groupLoading.value = false;
+      peers.clear();
+      users.clear();
+      deviceGroups.clear();
+      groupLoadError.value = '';
+      _callbackPeerUpdate();
+    }
+    _ownerEpoch = epoch;
+    if (!force && initialized) return;
+    final revision = ++_deviceRevision;
+    bool current() => revision == _deviceRevision && epoch == account.burgerEpoch;
+    if (!quiet) groupLoading.value = true;
+    try {
+      final result = await account.burgerAccountAction(
+          'devices', account.userName.value, epoch, const {});
+      if (!current()) return;
+      final online = peers.where((p) => p.online).map((p) => p.id).toSet();
+      final next = (result['rows'] as List).map((item) {
+        final p = PeerPayload.toPeer(PeerPayload.fromJson(item));
+        p.online = online.contains(p.id);
+        return p;
+      }).toList();
+      groupLoadError.value = '';
+      initialized = true;
+      peers.value = next;
+      _publishDevices();
+    } catch (_) {
+      if (current()) groupLoadError.value = '设备列表同步失败，请刷新重试';
+    } finally {
+      if (revision == _deviceRevision) groupLoading.value = false;
+    }
+  }
+
+  void forgetSavedDevice(String id) {
+    ++_deviceRevision; // An earlier in-flight fetch must not restore a removed row.
+    groupLoading.value = false;
+    peers.removeWhere((p) => p.id == id);
+    _publishDevices();
+  }
+
+  void _publishDevices() {
+    _saveCache();
+    _callbackPeerUpdate();
+    platformFFI.tryHandle({'name': LoadEvent.group});
+  }
+
+''', "my_devices_list")
+    replace_exact(group, r'''      if (access_token.isEmpty) return;
+''', r'''      if (access_token.isEmpty) return;
+      final revision = _deviceRevision;
+      final epoch = gFFI.userModel.burgerEpoch;
+''', "my_devices_read_epoch")
+    replace_exact(group, r'''      if (groupLoading.value) return;
+''', r'''      if (groupLoading.value || initialized || revision != _deviceRevision ||
+          epoch != gFFI.userModel.burgerEpoch ||
+          access_token != bind.mainGetLocalOption(key: 'access_token')) return;
+      _ownerEpoch = epoch;
+''', "my_devices_cache_check")
+    replace_exact(group, r'''  reset() async {
+''', r'''  reset() async {
+    ++_deviceRevision;
+    _ownerEpoch = null;
+    groupLoading.value = false;
+    _cacheLoadOnceFlag = false;
+    searchAccessibleItemNameText.value = '';
+''', "my_devices_clear")
+    replace_exact(group, r'''    await bind.mainClearGroup();
+''', r'''    _callbackPeerUpdate();
+    platformFFI.tryHandle({'name': LoadEvent.group});
+    await bind.mainClearGroup();
+''', "my_devices_clear_view")
+    replace_exact(group, r'''  void _tryHandlePullError() {
+    String errorMessage = groupLoadError.value;
+    // The error message is "Retrieving accessible devices is disabled."
+    if (errorMessage.toLowerCase().contains('disabled')) {
+      users.clear();
+      peers.clear();
+      deviceGroups.clear();
+    }
+  }
+}''', '}', "my_devices_remove_legacy_error")
+    replace_exact(tabs, "    'Accessible devices',", "    '我的设备',", "my_devices_tab")
+    replace_exact(tab, 'gFFI.groupModel.pull(force: hint == null)', 'gFFI.groupModel.pull(force: true)', "my_devices_switch")
+    replace_exact(mine, r'''import 'dart:math';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/common/widgets/peers_view.dart';
+import 'package:flutter_hbb/common/widgets/resizable_side_panel.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/state_model.dart';
+import 'package:get/get.dart';
+
+import '../../common.dart';
+
+''', r'''import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/common/widgets/peers_view.dart';
+import 'package:get/get.dart';
+import '../../common.dart';
+
+''', "my_devices_mobile_imports")
+    replace_exact(mine, r'''class _MyGroupState extends State<MyGroup> {
+  RxBool get isSelectedDeviceGroup => gFFI.groupModel.isSelectedDeviceGroup;
+  RxString get selectedAccessibleItemName =>
+      gFFI.groupModel.selectedAccessibleItemName;
+  RxString get searchAccessibleItemNameText =>
+      gFFI.groupModel.searchAccessibleItemNameText;
+  static TextEditingController searchUserController = TextEditingController();
+
+  @override
+  Widget build(BuildContext context) {
+    return Obx(() {
+      if (!gFFI.userModel.isLogin) {
+        return Center(
+            child: ElevatedButton(
+                onPressed: loginDialog, child: Text(translate("Login"))));
+      } else if (gFFI.userModel.networkError.isNotEmpty) {
+        return netWorkErrorWidget();
+      } else if (gFFI.groupModel.groupLoading.value && gFFI.groupModel.emtpy) {
+        return const Center(
+          child: CircularProgressIndicator(),
+        );
+      }
+      return Column(
+        children: [
+          buildErrorBanner(context,
+              loading: gFFI.groupModel.groupLoading,
+              err: gFFI.groupModel.groupLoadError,
+              retry: null,
+              close: () => gFFI.groupModel.groupLoadError.value = ''),
+          Expanded(
+              child: Obx(() => stateGlobal.isPortrait.isTrue
+                  ? _buildPortrait()
+                  : _buildLandscape())),
+        ],
+      );
+    });
+  }
+
+  Widget _buildLandscape() {
+    return ResizablePanelRow(
+      children: [
+        Container(
+          decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border:
+                  Border.all(color: Theme.of(context).colorScheme.background)),
+          child: Container(
+            height: double.infinity,
+            child: Column(
+              children: [
+                _buildLeftHeader(),
+                Expanded(
+                  child: Container(
+                    width: double.infinity,
+                    height: double.infinity,
+                    child: _buildLeftList(),
+                  ),
+                )
+              ],
+            ),
+          ),
+        ).resizable(kOptionAccessibleDevicesPanelWidth, defaultWidth: 150),
+        Expanded(
+          child: Align(
+              alignment: Alignment.topLeft,
+              child: MyGroupPeerView(
+                menuPadding: widget.menuPadding,
+              )),
+        )
+      ],
+    );
+  }
+
+  Widget _buildPortrait() {
+    return Column(
+      children: [
+        Container(
+          decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(6),
+              border:
+                  Border.all(color: Theme.of(context).colorScheme.background)),
+          child: Container(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildLeftHeader(),
+                Container(
+                  width: double.infinity,
+                  child: _buildLeftList(),
+                )
+              ],
+            ),
+          ),
+        ).marginOnly(bottom: 12.0),
+        Expanded(
+          child: Align(
+              alignment: Alignment.topLeft,
+              child: MyGroupPeerView(
+                menuPadding: widget.menuPadding,
+              )),
+        )
+      ],
+    );
+  }
+
+  Widget _buildLeftHeader() {
+    final fontSize = 14.0;
+    return Row(
+      children: [
+        Expanded(
+            child: TextField(
+          controller: searchUserController,
+          onChanged: (value) {
+            searchAccessibleItemNameText.value = value;
+            selectedAccessibleItemName.value = '';
+          },
+          textAlignVertical: TextAlignVertical.center,
+          style: TextStyle(fontSize: fontSize),
+          decoration: InputDecoration(
+            filled: false,
+            prefixIcon: Icon(
+              Icons.search_rounded,
+              color: Theme.of(context).hintColor,
+            ).paddingOnly(top: 2),
+            hintText: translate("Search"),
+            hintStyle: TextStyle(fontSize: fontSize),
+            border: InputBorder.none,
+            isDense: true,
+          ),
+        ).workaroundFreezeLinuxMint()),
+      ],
+    );
+  }
+
+  Widget _buildLeftList() {
+    return Obx(() {
+      final userItems = gFFI.groupModel.users.where((p0) {
+        if (searchAccessibleItemNameText.isNotEmpty) {
+          final search = searchAccessibleItemNameText.value.toLowerCase();
+          return p0.name.toLowerCase().contains(search) ||
+              p0.displayNameOrName.toLowerCase().contains(search);
+        }
+        return true;
+      }).toList();
+      // Count occurrences of each displayNameOrName to detect duplicates
+      final displayNameCount = <String, int>{};
+      for (final u in userItems) {
+        final dn = u.displayNameOrName;
+        displayNameCount[dn] = (displayNameCount[dn] ?? 0) + 1;
+      }
+      final deviceGroupItems = gFFI.groupModel.deviceGroups.where((p0) {
+        if (searchAccessibleItemNameText.isNotEmpty) {
+          return p0.name
+              .toLowerCase()
+              .contains(searchAccessibleItemNameText.value.toLowerCase());
+        }
+        return true;
+      }).toList();
+      listView(bool isPortrait) => ListView.builder(
+          shrinkWrap: isPortrait,
+          itemCount: deviceGroupItems.length + userItems.length,
+          itemBuilder: (context, index) => index < deviceGroupItems.length
+              ? _buildDeviceGroupItem(deviceGroupItems[index])
+              : _buildUserItem(userItems[index - deviceGroupItems.length],
+                  displayNameCount));
+      var maxHeight = max(MediaQuery.of(context).size.height / 6, 100.0);
+      return Obx(() => stateGlobal.isPortrait.isFalse
+          ? listView(false)
+          : LimitedBox(maxHeight: maxHeight, child: listView(true)));
+    });
+  }
+
+  Widget _buildUserItem(UserPayload user, Map<String, int> displayNameCount) {
+    final username = user.name;
+    final dn = user.displayNameOrName;
+    final isDuplicate = (displayNameCount[dn] ?? 0) > 1;
+    final displayName =
+        isDuplicate && user.displayName.trim().isNotEmpty
+            ? '${user.displayName} (@$username)'
+            : dn;
+    return InkWell(onTap: () {
+      isSelectedDeviceGroup.value = false;
+      if (selectedAccessibleItemName.value != username) {
+        selectedAccessibleItemName.value = username;
+      } else {
+        selectedAccessibleItemName.value = '';
+      }
+    }, child: Obx(
+      () {
+        bool selected = !isSelectedDeviceGroup.value &&
+            selectedAccessibleItemName.value == username;
+        final isMe = username == gFFI.userModel.userName.value;
+        final colorMe = MyTheme.color(context).me!;
+        return Container(
+          decoration: BoxDecoration(
+            color: selected ? MyTheme.color(context).highlight : null,
+            border: Border(
+                bottom: BorderSide(
+                    width: 0.7,
+                    color: Theme.of(context).dividerColor.withOpacity(0.1))),
+          ),
+          child: Container(
+            child: Row(
+              children: [
+                Container(
+                  width: 20,
+                  height: 20,
+                  decoration: BoxDecoration(
+                    color: str2color(username, 0xAF),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Align(
+                    alignment: Alignment.center,
+                    child: Center(
+                      child: Text(
+                        displayName.characters.first.toUpperCase(),
+                        style: TextStyle(color: Colors.white),
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  ),
+                ).marginOnly(right: 4),
+                if (isMe) Flexible(child: Text(displayName)),
+                if (isMe)
+                  Flexible(
+                    child: Container(
+                      margin: EdgeInsets.only(left: 5),
+                      padding: EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+                      decoration: BoxDecoration(
+                          color: colorMe.withAlpha(20),
+                          borderRadius: BorderRadius.all(Radius.circular(2)),
+                          border: Border.all(color: colorMe.withAlpha(100))),
+                      child: Text(
+                        translate('Me'),
+                        style: TextStyle(
+                            color: colorMe.withAlpha(200), fontSize: 12),
+                      ),
+                    ),
+                  ),
+                if (!isMe) Expanded(child: Text(displayName)),
+              ],
+            ).paddingSymmetric(vertical: 4),
+          ),
+        );
+      },
+    )).marginSymmetric(horizontal: 12).marginOnly(bottom: 6);
+  }
+
+  Widget _buildDeviceGroupItem(DeviceGroupPayload deviceGroup) {
+    final name = deviceGroup.name;
+    return InkWell(onTap: () {
+      isSelectedDeviceGroup.value = true;
+      if (selectedAccessibleItemName.value != name) {
+        selectedAccessibleItemName.value = name;
+      } else {
+        selectedAccessibleItemName.value = '';
+      }
+    }, child: Obx(
+      () {
+        bool selected = isSelectedDeviceGroup.value &&
+            selectedAccessibleItemName.value == name;
+        return Container(
+          decoration: BoxDecoration(
+            color: selected ? MyTheme.color(context).highlight : null,
+            border: Border(
+                bottom: BorderSide(
+                    width: 0.7,
+                    color: Theme.of(context).dividerColor.withOpacity(0.1))),
+          ),
+          child: Container(
+            child: Row(
+              children: [
+                Container(
+                  width: 20,
+                  height: 20,
+                  child: Icon(IconFont.deviceGroupOutline,
+                      color: MyTheme.accent, size: 19),
+                ).marginOnly(right: 4),
+                Expanded(child: Text(name)),
+              ],
+            ).paddingSymmetric(vertical: 4),
+          ),
+        );
+      },
+    )).marginSymmetric(horizontal: 12).marginOnly(bottom: 6);
+  }
+}''', r'''class _MyGroupState extends State<MyGroup> with WidgetsBindingObserver {
+  Timer? _refresh;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _refresh = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+          ModalRoute.of(context)?.isCurrent == true) _sync();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !gFFI.groupModel.groupLoading.value) _sync();
+    });
+  }
+
+  void _sync() {
+    if (gFFI.userModel.isLogin && !gFFI.groupModel.groupLoading.value) {
+      unawaited(gFFI.groupModel.pull(quiet: true));
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _sync();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _refresh?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final model = gFFI.groupModel;
+    return Obx(() {
+      if (!gFFI.userModel.isLogin) {
+        return Center(child: ElevatedButton(onPressed: loginDialog, child: const Text('登录')));
+      }
+      final busy = model.groupLoading.value;
+      final count = model.peers.length;
+      final error = model.groupLoadError.value.isNotEmpty || gFFI.userModel.networkError.isNotEmpty;
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
+          child: Row(children: [
+            Text('我的设备 · $count', style: Theme.of(context).textTheme.titleSmall),
+            if (error) const Expanded(child: Text('同步失败，点刷新重试',
+              textAlign: TextAlign.end, overflow: TextOverflow.ellipsis)),
+          ]),
+        ),
+        Expanded(child: count > 0
+            ? MyGroupPeerView(menuPadding: widget.menuPadding)
+            : Center(child: busy ? const CircularProgressIndicator()
+                : Text(error ? '暂时无法获取设备' : '登录此账号的电脑和手机会自动出现在这里'))),
+      ]);
+    });
+  }
+}''', "my_devices_mobile_view")
+    replace_exact(card, 'class MyGroupPeerCard extends BasePeerCard {', r'''Future<bool> confirmForgetBurgerDevice(BuildContext context, String id) async {
+  final account = gFFI.userModel;
+  final owner = account.userName.value;
+  final epoch = account.burgerEpoch;
+  final confirmed = await showDialog<bool>(context: context, builder: (dialog) =>
+    AlertDialog(
+      title: const Text('从我的设备移除？'),
+      content: Text('设备 $id 会保留登录，下次登录会重新加入。'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
+        TextButton(onPressed: () => Navigator.pop(dialog, true), child: const Text('确认移除')),
+      ],
+    ));
+  if (confirmed != true) return false;
+  await account.burgerAccountAction('forgetDevice', owner, epoch,
+      {'id': id, 'confirmed': true});
+  return true;
+}
+
+class MyGroupPeerCard extends BasePeerCard {''', "my_devices_confirm")
+    replace_exact(card, r'''    return menuItems;
+  }
+
+  @protected
+  @override
+  void _update() => gFFI.groupModel.pull();''', r'''    menuItems.add(MenuEntryButton<String>(
+      childBuilder: (style) => Text('从我的设备移除', style: style),
+      proc: () async {
+        try {
+          if (await confirmForgetBurgerDevice(context, peer.id)) {
+            showToast('已从我的设备移除');
+          }
+        } catch (_) {
+          showToast('移除失败，请刷新重试');
+        }
+      },
+      padding: super.menuPadding,
+      dismissOnClicked: true,
+    ));
+    return menuItems;
+  }
+
+  @protected
+  @override
+  void _update() => gFFI.groupModel.pull();''', "my_devices_mobile_remove")
 
 
 def apply_burger_portable_update(update_base_url: str) -> None:
