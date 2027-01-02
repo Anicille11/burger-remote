@@ -2029,13 +2029,196 @@ def apply_burger_ios() -> None:
                   '<image name="LaunchImage" width="104" height="104"/>', "ios_launch_icon")
 
 
+def apply_burger_android_shortcuts() -> None:
+    remote = pathlib.Path("flutter/lib/mobile/pages/remote_page.dart")
+    model = pathlib.Path("flutter/lib/models/input_model.dart")
+    # Use the same HID path as a physical Android keyboard. Do not send
+    # flutter_key: Rust only handles power and volume on that special path.
+    replace_exact(model, "  /// Send key stroke event.", r"""
+  bool get burgerTouchKeys => isAndroid && peerPlatform == kPeerPlatformWindows;
+  bool get _burgerCanPress => burgerTouchKeys && keyboardInputAllowed &&
+      keyboardPerm && !isViewOnly && !isViewCamera && parent.target?.closed == false;
+
+  static const _burgerHid = <String, int>{
+    'VK_CONTROL': 0xe0, 'VK_SHIFT': 0xe1, 'VK_MENU': 0xe2, 'Meta': 0xe3,
+    'VK_LEFT': 0x50, 'VK_RIGHT': 0x4f, 'VK_UP': 0x52, 'VK_DOWN': 0x51,
+    'VK_ESCAPE': 0x29, 'VK_TAB': 0x2b, 'VK_HOME': 0x4a, 'VK_END': 0x4d,
+    'VK_PRIOR': 0x4b, 'VK_NEXT': 0x4e, 'VK_INSERT': 0x49, 'VK_DELETE': 0x4c,
+    'VK_SNAPSHOT': 0x46, 'VK_SCROLL': 0x47, 'VK_PAUSE': 0x48, 'Apps': 0x65,
+    'VK_ENTER': 0x28, 'VK_RETURN': 0x28, 'VK_SPACE': 0x2c, 'VK_BACK': 0x2a,
+  };
+  static int? _burgerUsage(String key) {
+    if (_burgerHid.containsKey(key)) return _burgerHid[key];
+    final label = key.startsWith('VK_') ? key.substring(3) : key;
+    if (label.length == 1) {
+      final c = label.toUpperCase().codeUnitAt(0);
+      if (c >= 65 && c <= 90) return c - 65 + 4;
+      if (c >= 48 && c <= 57) return c == 48 ? 0x27 : c - 49 + 0x1e;
+    }
+    if (label.startsWith('F')) {
+      final n = int.tryParse(label.substring(1)) ?? 0;
+      if (n >= 1 && n <= 12) return 0x39 + n;
+    }
+    return null;
+  }
+
+  // Only release keys owned by the touch bar. Serialize the asynchronous
+  // bridge calls so a quick Ctrl+C cannot overtake Ctrl-down or strand a key.
+  final _burgerHeld = <String>{};
+  Future<void>? _burgerPending;
+  bool? _burgerMapped;
+
+  void _burgerEdge(String key, bool down) {
+    if (down) {
+      if (!_burgerCanPress || !_burgerHeld.add(key)) return;
+    } else if (!_burgerHeld.remove(key)) {
+      return;
+    }
+    final usage = _burgerUsage(key)!;
+    final mods = Set<String>.of(_burgerHeld);
+    final last = mods.isEmpty;
+    final previous = _burgerPending;
+    Future<void> dispatch() async {
+      if (previous != null) await previous;
+      if (parent.target?.closed != false) return;
+      _burgerMapped ??= await bind.sessionGetKeyboardMode(sessionId: sessionId) == kKeyMapMode;
+      if (parent.target?.closed != false || (down && !_burgerCanPress)) return;
+      if (_burgerMapped == true) {
+        await bind.sessionHandleFlutterKeyEvent(sessionId: sessionId,
+            character: '', usbHid: usage, lockModes: _buildLockModes(false), downOrUp: down);
+      } else {
+        await bind.sessionInputKey(sessionId: sessionId, name: key,
+            down: down, press: false, ctrl: mods.contains('VK_CONTROL'),
+            alt: mods.contains('VK_MENU'), shift: mods.contains('VK_SHIFT'),
+            command: mods.contains('Meta'));
+      }
+    }
+    late final Future<void> pending;
+    _burgerPending = pending = dispatch().catchError((Object error, StackTrace stack) {
+      debugPrint('[InputModel] touch shortcut dispatch failed (${error.runtimeType})');
+      assert(() { debugPrintStack(stackTrace: stack); return true; }());
+    }).whenComplete(() {
+      if (last) _burgerMapped = null;
+      if (identical(_burgerPending, pending)) _burgerPending = null;
+    });
+  }
+
+  void burgerModifier(String key, bool selected) {
+    if (!burgerTouchKeys) return;
+    _burgerEdge(key, selected);
+  }
+
+  void burgerArrow(String key, bool down) => _burgerEdge(key, down);
+
+  void burgerTap(String key, {bool withCtrl = false}) {
+    if (!burgerTouchKeys || _burgerUsage(key) == null) {
+      inputKey(key);
+      return;
+    }
+    if (!_burgerCanPress || _burgerHeld.contains(key)) return;
+    final addCtrl = withCtrl && !_burgerHeld.contains('VK_CONTROL') &&
+        !HardwareKeyboard.instance.isControlPressed;
+    if (addCtrl) _burgerEdge('VK_CONTROL', true);
+    _burgerEdge(key, true);
+    _burgerEdge(key, false);
+    if (addCtrl) _burgerEdge('VK_CONTROL', false);
+  }
+
+  void burgerReleaseTouchKeys() {
+    for (final key in _burgerHeld.toList().reversed) {
+      if (key == 'VK_CONTROL') ctrl = HardwareKeyboard.instance.isControlPressed;
+      if (key == 'VK_SHIFT') shift = HardwareKeyboard.instance.isShiftPressed;
+      if (key == 'VK_MENU') alt = HardwareKeyboard.instance.isAltPressed;
+      if (key == 'Meta') command = HardwareKeyboard.instance.isMetaPressed;
+      _burgerEdge(key, false);
+    }
+  }
+
+  /// Send key stroke event.""", "android_virtual_key_dispatch")
+    replace_exact(model, "  void resetModifiers() {\n    shift = ctrl = alt = command = false;",
+                  "  void resetModifiers() {\n    burgerReleaseTouchKeys();\n"
+                  "    shift = ctrl = alt = command = false;", "android_reset_touch_keys")
+    for field, key in (("ctrl", "VK_CONTROL"), ("alt", "VK_MENU"),
+                       ("shift", "VK_SHIFT"), ("command", "Meta")):
+        toggle = f"setState(() => inputModel.{field} = !inputModel.{field});"
+        replace_exact(remote, toggle, toggle + f"\n        inputModel.burgerModifier('{key}', inputModel.{field});",
+                      f"android_virtual_{field}")
+    for key in ("VK_$name", "VK_ESCAPE", "VK_TAB", "VK_HOME", "VK_END", "VK_INSERT",
+                "VK_DELETE", "VK_PRIOR", "VK_NEXT", "VK_SNAPSHOT", "VK_SCROLL",
+                "VK_PAUSE", "Apps", "VK_ENTER"):
+        replace_exact(remote, f"inputModel.inputKey('{key}');", f"inputModel.burgerTap('{key}');",
+                      "android_virtual_" + key.replace("$name", "function"))
+    for arrow in ("left", "up", "down", "right"):
+        key = "VK_" + arrow.upper()
+        replace_exact(remote, f"""      wrap('', () {{
+        inputModel.inputKey('{key}');
+      }}, icon: Icons.keyboard_arrow_{arrow}),""",
+                      f"      _burgerArrow('{key}', Icons.keyboard_arrow_{arrow}),",
+                      "android_virtual_arrow_" + arrow)
+    replace_exact(remote, """    inputModel.inputKey(char);
+  }
+
+  void openKeyboard()""", """    if (inputModel.burgerTouchKeys &&
+        (inputModel.ctrl || inputModel.alt || inputModel.shift || inputModel.command)) {
+      inputModel.burgerTap(char);
+    } else {
+      inputModel.inputKey(char);
+    }
+  }
+
+  void openKeyboard()""", "android_virtual_modified_character")
+    replace_exact(remote, "void sendPrompt(bool isMac, String key) {", """void sendPrompt(bool isMac, String key) {
+  if (gFFI.inputModel.burgerTouchKeys) {
+    gFFI.inputModel.burgerTap(key, withCtrl: true);
+    return;
+  }""", "android_virtual_quick_chords")
+    replace_exact(remote, """  Widget wrap(String text, void Function() onPressed,""", """  @override
+  void didUpdateWidget(KeyHelpTools oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.keyboardIsVisible && !widget.keyboardIsVisible) {
+      inputModel.burgerReleaseTouchKeys();
+    }
+  }
+
+  @override
+  void dispose() {
+    inputModel.burgerReleaseTouchKeys();
+    super.dispose();
+  }
+
+  Widget _burgerArrow(String key, IconData icon) {
+    if (!inputModel.burgerTouchKeys) {
+      return wrap('', () => inputModel.inputKey(key), icon: icon);
+    }
+    return Semantics(button: true, label: key.substring(3), excludeSemantics: true,
+      onTap: () => inputModel.burgerTap(key),
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (_) => inputModel.burgerArrow(key, true),
+        onPointerUp: (_) => inputModel.burgerArrow(key, false),
+        onPointerCancel: (_) => inputModel.burgerArrow(key, false),
+        child: wrap('', () {}, icon: icon),
+      ));
+  }
+
+  Widget wrap(String text, void Function() onPressed,""", "android_virtual_arrow_edges")
+    replace_exact(remote, """  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {""", """  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) inputModel.burgerReleaseTouchKeys();
+    if (state == AppLifecycleState.resumed) {""", "android_background_release")
+    replace_exact(remote, """  void onSoftKeyboardChanged(bool visible) {
+    if (!visible) {""", """  void onSoftKeyboardChanged(bool visible) {
+    if (!visible) {
+      inputModel.burgerReleaseTouchKeys();""", "android_hide_release")
+
+
 def main() -> None:
     server = os.environ.get("RENDEZVOUS_SERVER", "").strip()
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.40").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "108").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.41").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "109").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3476,6 +3659,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_book_preferences()
     apply_burger_nickname(update_host)
     apply_burger_account_tools(update_host)
+    apply_burger_android_shortcuts()
     apply_burger_my_devices()
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
