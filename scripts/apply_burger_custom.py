@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.38").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "106").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.39").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "107").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3470,6 +3470,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_video_window()
     apply_burger_pacing()
     apply_burger_fresh_stream()
+    apply_burger_ack_bursts()
     apply_burger_portable_update(update_base_url)
     apply_burger_accounts(update_host)
     apply_burger_book_preferences()
@@ -3479,6 +3480,219 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_burger_ack_bursts() -> None:
+    # Per-connection bounded, ACK-clocked KCP bursts for interactive video.
+    replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.h'),
+        r'''IUINT32 burger_rate, burger_tick;''',
+        r'''IUINT32 burger_rate, burger_tick;
+    IUINT32 burger_window, burger_minrtt, burger_epoch, burger_cut_at;
+    IUINT32 burger_hold, burger_bulk, burger_boosted, burger_last_data;''', 'burst_state')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.c'),
+        r'''kcp->burger_rate = kcp->burger_tick = 0;''',
+        r'''kcp->burger_rate = kcp->burger_tick = 0;
+    kcp->burger_window = 5;
+    kcp->burger_minrtt = kcp->burger_epoch = kcp->burger_cut_at = 0;
+    kcp->burger_hold = kcp->burger_bulk = kcp->burger_boosted = kcp->burger_last_data = 0;''', 'burst_init')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.c'),
+        r'''static void ikcp_update_ack(ikcpcb *kcp, IINT32 rtt)''',
+        r'''// A rate reduction must not leave a single complete frame waiting for
+// hundreds of milliseconds on an otherwise idle path. Extra admission is
+// clocked by actual KCP acknowledgments, before SN assignment and the RTO.
+// The original byte bucket still runs during a delay spike or a repair.
+static void burger_back_off(ikcpcb *kcp)
+{
+    kcp->burger_window = 3;
+    kcp->burger_cut_at = kcp->current;
+    kcp->burger_hold = 1;
+}
+
+static void ikcp_update_ack(ikcpcb *kcp, IINT32 rtt)''', 'burst_backoff')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.c'),
+        r'''	IINT32 rto = 0;
+	if (kcp->rx_srtt == 0) {''',
+        r'''    IINT32 rto = 0;
+    if (kcp->burger_rate) {
+        IUINT32 sample = (IUINT32)(rtt > 0 ? rtt : 1);
+        if (!kcp->burger_minrtt || kcp->current - kcp->burger_epoch >= 15000) {
+            kcp->burger_epoch = kcp->current;
+            kcp->burger_minrtt = sample;
+        }
+        kcp->burger_minrtt = _imin_(kcp->burger_minrtt, sample);
+        if (sample > kcp->burger_minrtt + 16) {
+            burger_back_off(kcp);
+        } else if (kcp->burger_hold && kcp->current - kcp->burger_cut_at >= 450
+                   && sample <= kcp->burger_minrtt + 8) {
+            kcp->burger_hold = 0;
+        }
+    }
+	if (kcp->rx_srtt == 0) {''', 'burst_delay')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.c'),
+        r'''	return 0;
+}
+
+
+//---------------------------------------------------------------------
+// ikcp_encode_seg''',
+        r'''    // Credit only a real reduction in unacknowledged segments. Duplicate
+    // ACKs, old UNA values and timers cannot grow the window. Only flush
+    // while a large message is queued, without waiting for the 10 ms tick.
+    if (kcp->burger_rate && kcp->burger_bulk && !kcp->burger_hold &&
+        kcp->nsnd_que && prev_nsnd_buf > kcp->nsnd_buf) {
+        IUINT32 n = prev_nsnd_buf - kcp->nsnd_buf;
+        if (kcp->burger_minrtt && (IUINT32)kcp->rx_srtt <= kcp->burger_minrtt + 8) {
+            kcp->burger_window = _imin_(24, kcp->burger_window + _imin_(n, 3));
+        }
+        if (kcp->nsnd_buf < kcp->burger_window) ikcp_flush(kcp);
+    }
+	return 0;
+}
+
+
+//---------------------------------------------------------------------
+// ikcp_encode_seg''', 'burst_ack_clock')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.c'),
+        r'''// Charge new segments BEFORE assigning an SN or starting the RTO.''',
+        r'''// Accelerate only a multi-segment backlog. Tiny ongoing frames keep
+    // the ordinary pacing budget. A quiet sender may probe again, but
+    // cannot accumulate unlimited idle credit.
+    if (kcp->burger_rate && kcp->nsnd_que >= 4) {
+        kcp->burger_bulk = 1;
+        if (kcp->nsnd_buf == 0 && kcp->current - kcp->burger_last_data > 1000)
+            kcp->burger_window = _imin_(kcp->burger_window, 5);
+    }
+    // Charge new segments BEFORE assigning an SN or starting the RTO.''', 'burst_bulk')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.c'),
+        r'''if (kcp->burger_credit < 0) break;
+			kcp->burger_credit -= newseg->len + IKCP_OVERHEAD + 44;''',
+        r'''if (kcp->burger_credit < 0) {
+                if (!kcp->burger_bulk || kcp->burger_hold ||
+                    kcp->nsnd_buf >= kcp->burger_window) break;
+                kcp->burger_boosted++;
+            } else {
+                kcp->burger_credit -= newseg->len + IKCP_OVERHEAD + 44;
+            }''', 'burst_admit')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.c'),
+        r'''		kcp->nsnd_que--;
+		kcp->nsnd_buf++;''',
+        r'''		kcp->nsnd_que--;
+		kcp->nsnd_buf++;
+        kcp->burger_last_data = current;
+        if (!kcp->nsnd_que) kcp->burger_bulk = 0;''', 'burst_drain')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/kcp/ikcp.c'),
+        r'''if (kcp->burger_rate && segment->xmit > 1) {''',
+        r'''if (kcp->burger_rate && segment->xmit > 1) {
+                burger_back_off(kcp);''', 'burst_repair')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/src/ffi_safe.rs'),
+        r'''let ret = unsafe { ikcp_input(self.kcp, data.as_ptr() as *const _, data.len() as _) };''',
+        r'''// The receive loop can process many ACKs within one timer tick.
+        // Refresh the timestamp before measuring RTT or flushing new data.
+        unsafe {
+            if (*self.kcp).burger_rate != 0 {
+                (*self.kcp).current = self.now.elapsed().as_millis() as IUINT32;
+            }
+        }
+        let ret = unsafe { ikcp_input(self.kcp, data.as_ptr() as *const _, data.len() as _) };''', 'burst_fresh_time')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/src/ffi_safe.rs'),
+        r'''pub fn flush(&mut self) {
+        unsafe {
+            ikcp_flush(self.kcp);''',
+        r'''pub fn flush(&mut self) {
+        unsafe {
+            if (*self.kcp).burger_rate != 0 {
+                (*self.kcp).current = self.now.elapsed().as_millis() as IUINT32;
+            }
+            ikcp_flush(self.kcp);''', 'burst_flush_time')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/src/ffi_safe.rs'),
+        r'''p.burger_tick = p.current;
+            p.burger_credit = 0;''',
+        r'''p.burger_tick = p.current;
+            p.burger_credit = 0;
+            p.burger_bulk = 0;
+            p.burger_hold = 0;
+            p.burger_window = 5;
+            p.burger_epoch = p.current;
+            p.burger_minrtt = p.rx_srtt.max(0) as u32;''', 'burst_reset')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/src/ffi_safe.rs'),
+        r'''[u64; 18]''',
+        r'''[u64; 21]''', 'burst_metrics_state')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/src/endpoint.rs'),
+        r'''[u64; 18]''',
+        r'''[u64; 21]''', 'burst_metrics_endpoint')
+
+    replace_exact(pathlib.Path('libs/burger-kcp/src/ffi_safe.rs'),
+        r'''p.burger_timeout as u64, p.burger_retrans_bytes as u64]''',
+        r'''p.burger_timeout as u64, p.burger_retrans_bytes as u64,
+         p.burger_window as u64, p.burger_hold as u64, p.burger_boosted as u64]''', 'burst_metrics')
+
+    replace_exact(pathlib.Path('src/kcp_stream.rs'),
+        r'''let counters = [v[15],v[16],v[17],drops];''',
+        r'''msg.push_str(&format!(" kcp_burst_window={} kcp_burst_hold={} kcp_extra_segments_total={}",v[18],v[19],v[20]));
+            let counters = [v[15],v[16],v[17],drops];''', 'burst_stats')
+
+    replace_exact(pathlib.Path('src/kcp_stream.rs'),
+        r'''// ACKs and tiny input/audio packets consume no pacing credit.
+        let due = self.due.unwrap_or(now);
+        // Outer payload (including retransmissions) is charged at socket send.
+        // Slightly above native admission to avoid serial queuing at both stages.
+        let rate = (kbps as u64 * 3 / 2 + 144).min(220_000);
+''',
+        r'''// Native admission already limits unacknowledged data and reacts
+        // to repairs. Only smooth the small datagram train here. Applying
+        // the codec rate downstream a second time would start RTOs in line.
+        let due = self.due.unwrap_or(now);
+        let rate = (kbps as u64 * 3 / 2 + 144).clamp(40_000, 220_000);
+''', 'burst_socket')
+
+    replace_exact(pathlib.Path('src/kcp_stream.rs'),
+        r'''if rate != 0 || pacer.due.is_some() {''',
+        r'''if (rate != 0 && n >= 224) || (rate == 0 && pacer.due.is_some()) {''', 'burst_tiny')
+
+    replace_exact(pathlib.Path('src/server/connection.rs'),
+        r'''let loaded = self.sent.len() >= 4 || self.full();''',
+        r'''let single_large = self.sent.len() == 1 && self.pending_bytes >= 16 * 1024;
+        let loaded = self.sent.len() >= 4 || self.full() || single_large;''', 'burst_loaded')
+
+    replace_exact(pathlib.Path('src/server/connection.rs'),
+        r'''self.sample_peak = self.sample_peak.max((ms-base) as u64);
+                    self.sample_loaded += 1;''',
+        r'''// A large update can span multiple RTTs even without a queue.
+                    // Count it toward sustained load but avoid the single-sample
+                    // severe cut when the only outstanding message just drained.
+                    let delta = (ms-base) as u64;
+                    let signal = if single_large && delta < 320 { delta.min(179) } else { delta };
+                    self.sample_peak = self.sample_peak.max(signal);
+                    self.sample_loaded += 1;''', 'burst_single')
+
+    replace_exact(pathlib.Path('src/server/connection.rs'),
+        r'''fn pace_only_after_a_loaded_rtt_spike() {''',
+        r'''fn isolated_large_receipt_sets_pacing_without_decreasing_rate() {
+        let mut flight = BurgerFlight::default();
+        let t = Instant::now();
+        flight.best_ms = Some(10);
+        flight.push(0,t,t,super::BurgerFrame {bytes: 36000,..Default::default()});
+        flight.acknowledge(1,t+Duration::from_millis(245));
+        assert!(flight.pacing(t+Duration::from_millis(450)));
+        assert_eq!(flight.feedback(t+Duration::from_millis(500)),None);
+        assert_eq!(flight.pending_bytes,0);
+        assert_eq!(flight.received,1);
+    }
+    #[test]
+    fn pace_only_after_a_loaded_rtt_spike() {''', 'burst_single_test')
 
 
 def _burger_kcp_sources() -> None:
