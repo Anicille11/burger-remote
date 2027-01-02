@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.33").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "101").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.34").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "102").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3470,6 +3470,8 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_video_window()
     apply_burger_pacing()
     apply_burger_portable_update(update_base_url)
+    apply_burger_accounts(update_host)
+    apply_burger_book_preferences()
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
@@ -12460,6 +12462,265 @@ mod burger_capture_tests {
     text(format, 313, 16, 11.5, _muted, align: 1, maxWidth: 190);""", "header_width")
 
 
+def apply_burger_book_preferences() -> None:
+    # An existing RustDesk opt-in must not upload local history to a new Burger account.
+    ab = pathlib.Path("flutter/lib/models/ab_model.dart")
+    replace_exact(ab, "final syncAbOption = 'sync-ab-with-recent-sessions';",
+                  "String get syncAbOption => 'burger-v1-sync-recent-${gFFI.userModel.userName.value}';",
+                  "burger_account_sync_opt_in")
+    replace_exact(ab, "final sortAbTagsOption = 'sync-ab-tags';",
+                  "final sortAbTagsOption = 'burger-v1-sync-ab-tags';", "burger_account_tag_sort")
+    replace_exact(ab, "final filterAbTagOption = 'filter-ab-by-intersection';",
+                  "final filterAbTagOption = 'burger-v1-filter-ab-by-intersection';", "burger_account_filter")
+    replace_exact(pathlib.Path("flutter/lib/consts.dart"), 'kOptionCurrentAbName = "current-ab-name";',
+                  'kOptionCurrentAbName = "burger-v1-current-ab-name";', "burger_account_last_book")
+
+
+def apply_burger_accounts(account_host: str) -> None:
+    """Use the build's HTTPS host. Never infer an account API from live ID/relay settings."""
+    import re
+
+    if not re.fullmatch(r"[a-zA-Z0-9.-]+", account_host):
+        raise RuntimeError("Invalid Burger account host")
+    origin = f"https://{account_host}"
+    base = origin + "/burger/v1"
+    ffi = pathlib.Path("src/flutter_ffi.rs")
+    replace_exact(ffi, """pub fn main_get_api_server() -> String {
+    get_api_server()
+}""", '''pub fn main_get_api_server() -> String {
+    "@BASE@".to_owned()
+}'''.replace("@BASE@", base), "burger_account_api")
+
+    # LocalConfig is shared with stock installations. Keep unrelated settings intact.
+    config = pathlib.Path("libs/hbb_common/src/config.rs")
+    replace_exact(config, "impl LocalConfig {", """impl LocalConfig {
+    fn burger_account_key(key: &str) -> &str {
+        match key {
+            "access_token" => "burger_v1_access_token",
+            "user_info" => "burger_v1_user_info",
+            _ => key,
+        }
+    }
+""", "burger_account_keys")
+    for method in ("get_option", "get_option_from_file"):
+        signature = f"    pub fn {method}(k: &str) -> String {{\n"
+        anchor = "        get_or(\n            &OVERWRITE_LOCAL_SETTINGS,"
+        replace_exact(config, signature + anchor,
+                      signature + "        let k = Self::burger_account_key(k);\n" + anchor,
+                      "burger_account_" + method)
+    replace_exact(config, """    pub fn set_option(k: String, v: String) {
+        if !is_option_can_save(&OVERWRITE_LOCAL_SETTINGS,""", """    pub fn set_option(k: String, v: String) {
+        let k = Self::burger_account_key(&k).to_owned();
+        if !is_option_can_save(&OVERWRITE_LOCAL_SETTINGS,""", "burger_account_write")
+    for cache in ("ab", "group"):
+        replace_exact(config, 'format!("{}_' + cache + '", APP_NAME.read().unwrap().clone())',
+                      'format!("{}_burger_v1_' + cache + '", APP_NAME.read().unwrap().clone())',
+                      "burger_account_cache_" + cache)
+
+    session = pathlib.Path("src/ui_session_interface.rs")
+    replace_exact(session, '    let token = LocalConfig::get_option("access_token");',
+                  '    let token = String::new(); // Burger tokens never go to rendezvous or relay.',
+                  "burger_no_rendezvous_bearer")
+    replace_exact(session, """    pub fn get_audit_server(&self, typ: String) -> String {
+        if LocalConfig::get_option("access_token").is_empty() {
+            return "".to_owned();
+        }
+        crate::get_audit_server(
+            Config::get_option("api-server"),
+            Config::get_option("custom-rendezvous-server"),
+            typ,
+        )
+    }""", """    pub fn get_audit_server(&self, _typ: String) -> String {
+        // A separate account service does not grant remote audit permissions.
+        String::new()
+    }""", "burger_no_external_audit")
+    lib = pathlib.Path("flutter/lib")
+    # The upstream Rust transport can retry with invalid certificates. Account traffic
+    # uses a validating Dart client, never follows redirects and never falls back.
+    replace_exact(lib / "utils/http_service.dart",
+                  "    // Use Rust HTTP implementation for non-web platforms for consistency.",
+                  """    final accountRequest = url.origin == '@ORIGIN@' &&
+        url.userInfo.isEmpty && url.path.startsWith('/burger/v1/api/');
+    if (headers.values.any((value) => value.startsWith('Bearer br1_')) &&
+        !accountRequest) {
+      throw StateError('Burger Remote 账户请求地址无效');
+    }
+    if (accountRequest) {
+      final client = http.Client();
+      try {
+        final req = http.Request(method.toString().split('.').last.toUpperCase(), url)
+          ..followRedirects = false
+          ..headers.addAll(headers);
+        if (body != null) req.body = body as String;
+        final res = await client.send(req).timeout(_requestTimeout);
+        return await http.Response.fromStream(res).timeout(_requestTimeout);
+      } finally {
+        client.close();
+      }
+    }
+    // Use Rust HTTP implementation for non-web platforms for consistency.""".replace("@ORIGIN@", origin),
+                  "burger_strict_account_http")
+    replace_exact(lib / "models/user_model.dart",
+                  "    final resp = await http.post(Uri.parse('$url/api/login'),",
+                  """    if (url != '@BASE@') throw StateError('Burger Remote 账户地址无效');
+    final resp = await http.post(Uri.parse('$url/api/login'),""".replace("@BASE@", base),
+                  "burger_account_login_origin")
+    replace_exact(lib / "models/ab_model.dart",
+                  "        peers.map((e) => e.toCustomJson(includingHash: true)).toList();",
+                  "        peers.map((e) => e.toCustomJson(includingHash: false)).toList();",
+                  "burger_book_no_peer_credentials")
+    import hashlib
+    dialog = lib / "common/widgets/login.dart"
+    prefix = dialog.read_text(encoding="utf-8").split("void logOutConfirmDialog()")[0]
+    if hashlib.sha256(prefix.encode()).hexdigest() != "0c71dda3b75d5d19bf4f067aac9ef48b37242e5eb26b7d21e3a8a50e8e84456c":
+        raise RuntimeError("Unexpected upstream login dialog")
+    replace_exact(dialog, prefix, r"""import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import '../../common.dart';
+
+Future<bool?>? _activeLoginDialog;
+
+Future<bool?> loginDialog() => _activeLoginDialog ??=
+    _openLoginDialog().whenComplete(() => _activeLoginDialog = null);
+
+Future<bool?> _openLoginDialog() async {
+  final email = TextEditingController();
+  final code = TextEditingController();
+  final focus = FocusNode();
+  var busy = false;
+  var sending = false;
+  var seconds = 0;
+  var status = '';
+  var failed = false;
+  var closed = false;
+  Timer? timer;
+  try {
+    return await gFFI.dialogManager.show<bool>((setState, close, context) {
+      Future<void> submit(bool send) async {
+        if (busy || closed || (send && seconds > 0)) return;
+        final address = email.text.trim();
+        setState(() {
+          busy = true;
+          sending = send;
+          status = '';
+          failed = false;
+        });
+        try {
+          if (send) {
+            await gFFI.userModel.sendBurgerCode(address);
+            if (closed) return;
+            code.clear();
+            focus.requestFocus();
+            seconds = 60;
+            status = '验证码已发送，5 分钟内有效';
+            timer = Timer.periodic(const Duration(seconds: 1), (t) {
+              if (closed) return t.cancel();
+              setState(() => seconds--);
+              if (seconds <= 0) t.cancel();
+            });
+          } else {
+            await gFFI.userModel.loginBurgerEmail(address, code.text);
+            if (!closed) close(true);
+          }
+        } catch (e) {
+          failed = true;
+          status = e is RequestException ? e.cause : '连接账户服务失败，请稍后重试';
+        } finally {
+          if (!closed && context.mounted) setState(() => busy = false);
+        }
+      }
+
+      return CustomAlertDialog(
+        title: const Text('登录 / 注册'),
+        content: Column(mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('首次验证邮箱后自动注册 Burger Remote 账户'),
+          TextField(controller: email, autofocus: true, readOnly: busy,
+            autocorrect: false, keyboardType: TextInputType.emailAddress,
+            autofillHints: const [AutofillHints.email],
+            decoration: const InputDecoration(labelText: '邮箱地址'),
+            onChanged: (_) { code.clear(); setState(() => status = ''); },
+            onSubmitted: (_) => submit(true)),
+          Row(children: [
+            Expanded(child: TextField(controller: code, focusNode: focus,
+              readOnly: busy, keyboardType: TextInputType.number,
+              autofillHints: const [AutofillHints.oneTimeCode],
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly,
+                LengthLimitingTextInputFormatter(6)],
+              decoration: const InputDecoration(labelText: '6 位验证码'),
+              onSubmitted: (_) => submit(false))),
+            TextButton(onPressed: busy || seconds > 0 ? null : () => submit(true),
+              child: Text(busy && sending ? '发送中' : seconds > 0 ? '$seconds 秒后重发' : '获取验证码')),
+          ]),
+          if (status.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 10),
+            child: Text(status, style: TextStyle(
+              color: failed ? Theme.of(context).colorScheme.error : null))),
+        ]),
+        actions: [
+          dialogButton('取消', onPressed: busy ? null : () => close(false), isOutline: true),
+          dialogButton(busy && !sending ? '登录中' : '登录 / 注册',
+              onPressed: busy ? null : () => submit(false)),
+        ],
+        onSubmit: () => submit(code.text.isEmpty),
+        onCancel: () { if (!busy) close(false); },
+      );
+    });
+  } finally {
+    closed = true;
+    timer?.cancel();
+    email.dispose();
+    code.dispose();
+    focus.dispose();
+  }
+}
+
+
+""", "burger_email_dialog")
+    anchor = "  Future<LoginResponse> login(LoginRequest loginRequest) async {"
+    replace_exact(lib / "models/user_model.dart", anchor, r"""  String _burgerEmail(String email) {
+    final address = email.trim().toLowerCase();
+    if (address.length > 254 || !RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(address)) {
+      throw RequestException(400, '请输入有效的邮箱地址');
+    }
+    return address;
+  }
+
+  Future<void> sendBurgerCode(String email) async {
+    if (bind.isDisableAccount()) throw RequestException(403, '账户已停用');
+    final address = _burgerEmail(email);
+    final response = await http.post(Uri.parse('@BASE@/api/email-code'),
+        body: jsonEncode({'email': address}));
+    if (response.statusCode != 200) {
+      final result = jsonDecode(decode_http_response(response));
+      throw RequestException(response.statusCode, result['error'] ?? '验证码发送失败');
+    }
+  }
+
+  Future<void> loginBurgerEmail(String email, String code) async {
+    if (bind.isDisableAccount()) throw RequestException(403, '账户已停用');
+    final address = _burgerEmail(email);
+    if (!RegExp(r'^[0-9]{6}$').hasMatch(code)) {
+      throw RequestException(400, '请输入 6 位数字验证码');
+    }
+    final result = await login(LoginRequest(
+      username: address, verificationCode: code,
+      id: await bind.mainGetMyId(), uuid: await bind.mainGetUuid(),
+      autoLogin: true, type: HttpType.kAuthReqTypeAccount,
+    ));
+    if (result.type != HttpType.kAuthResTypeToken || result.access_token == null ||
+        result.user == null) throw RequestException(400, '登录失败，请重试');
+    await bind.mainSetLocalOption(key: 'access_token', value: result.access_token!);
+    refreshCurrentUser();
+  }
+
+
+""".replace("@BASE@", base) + anchor, "burger_email_auth")
+    replace_exact(lib / "burger_gpui.dart", "@BURGER_PORTAL@", origin + "/", "burger_email_portal")
+
+
 def apply_burger_portable_update(update_base_url: str) -> None:
     """Update the downloaded Windows launcher, independently of the MSI/EXE install."""
     def patch(path, old, new, label):
@@ -13327,10 +13588,10 @@ def apply_gpui_desktop(version: str) -> None:
     replace_exact(
         main,
         "/// Basic window and launch properties.",
-        """import 'common/hbbs/hbbs.dart' as gpui_hbbs;
+        """import 'package:url_launcher/url_launcher.dart' as gpui_url;
+import 'common/hbbs/hbbs.dart' as gpui_hbbs;
 import 'common/widgets/keyboard_shortcuts/shortcut_constants.dart' as gpui_sc_const;
 import 'common/widgets/keyboard_shortcuts/shortcut_utils.dart' as gpui_sc_utils;
-import 'common/widgets/login.dart' as gpui_login;
 import 'common/widgets/peer_card.dart' as gpui_cards;
 import 'common/widgets/setting_widgets.dart' as gpui_defaults;
 import 'desktop/pages/desktop_setting_page.dart' as gpui_settings;
@@ -14095,8 +14356,9 @@ struct Desktop {
     proxy_host: Entity<InputState>,
     proxy_user: Entity<InputState>,
     proxy_pass: Entity<InputState>,
-    login_user: Entity<InputState>,
-    login_pass: Entity<InputState>,
+    login_email: Entity<InputState>,
+    login_code: Entity<InputState>,
+    mail_seconds: u32,
 
     // UI transient state
     edit: Option<String>,
@@ -14154,8 +14416,8 @@ impl Desktop {
         let proxy_host = make_input("例如 socks5://127.0.0.1:1080", 256, false, window, cx);
         let proxy_user = make_input("可选用户名", 128, false, window, cx);
         let proxy_pass = make_input("可选密码", 128, true, window, cx);
-        let login_user = make_input("用户名 / 邮箱", 128, false, window, cx);
-        let login_pass = make_input("密码", 128, true, window, cx);
+        let login_email = make_input("邮箱地址", 254, false, window, cx);
+        let login_code = make_input("6 位验证码", 6, false, window, cx);
 
         cx.subscribe_in(&target, window, |this, field, event, _, cx| match event {
             InputEvent::PressEnter { .. } => {
@@ -14184,7 +14446,14 @@ impl Desktop {
             }
         })
         .detach();
-        cx.subscribe_in(&login_pass, window, |this, _, event, _, cx| {
+        cx.subscribe_in(&login_email, window, |this, _, event, window, cx| {
+            match event {
+                InputEvent::Change => this.login_code.update(cx, |i, cx| i.set_value("", window, cx)),
+                InputEvent::PressEnter { .. } => this.send_email_code(cx),
+                _ => {}
+            }
+        }).detach();
+        cx.subscribe_in(&login_code, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_login(cx);
             }
@@ -14281,8 +14550,9 @@ impl Desktop {
             proxy_host,
             proxy_user,
             proxy_pass,
-            login_user,
-            login_pass,
+            login_email,
+            login_code,
+            mail_seconds: 0,
             edit: None,
             confirm_delete: false,
             confirm_logout: false,
@@ -14453,8 +14723,21 @@ impl Desktop {
                             self.pin_input
                                 .update(cx, |i, cx| i.set_value("", window, cx));
                         }
+                        "emailCode" => {
+                            self.login_code.update(cx, |i, cx| i.set_value("", window, cx));
+                            self.mail_seconds = 60;
+                            cx.spawn(async move |this, cx| {
+                                for _ in 0..60 {
+                                    Timer::after(Duration::from_secs(1)).await;
+                                    if this.update(cx, |this, cx| {
+                                        this.mail_seconds = this.mail_seconds.saturating_sub(1);
+                                        cx.notify();
+                                    }).is_err() { break; }
+                                }
+                            }).detach();
+                        }
                         "login" => {
-                            self.login_pass
+                            self.login_code
                                 .update(cx, |i, cx| i.set_value("", window, cx));
                         }
                         _ => {}
@@ -14519,7 +14802,7 @@ impl Desktop {
         // Only deduplicate identical in-flight operations; never lock out the whole UI.
         if matches!(
             op.as_str(),
-            "check" | "connect" | "login" | "saveNetwork" | "unlockSecurity" | "setPermanentPassword"
+            "check" | "connect" | "login" | "emailCode" | "saveNetwork" | "unlockSecurity" | "setPermanentPassword"
                 | "update" | "update_cancel" | "update_close" | "update_install"
         ) && self.pending_ops.contains(&op)
         {
@@ -14533,9 +14816,10 @@ impl Desktop {
         self.pending_ops.insert(op.clone());
         send(msg);
 
-        // Safety timeout so no pending indicator can ever get stuck indefinitely.
+        // Allow the account request to complete before enabling a retry.
+        let timeout = if op == "emailCode" || op == "login" { 65 } else { 12 };
         cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_secs(12)).await;
+            Timer::after(Duration::from_secs(timeout)).await;
             let _ = this.update(cx, |this, cx| {
                 if this.pending_ops.remove(&op) {
                     cx.notify();
@@ -14648,14 +14932,25 @@ impl Desktop {
         );
     }
 
-    fn submit_login(&mut self, cx: &mut Context<Self>) {
-        let user = self.login_user.read(cx).value().trim().to_string();
-        let pass = self.login_pass.read(cx).value().to_string();
-        if user.is_empty() || pass.is_empty() {
-            self.notice("请输入用户名和密码", true, cx);
+    fn send_email_code(&mut self, cx: &mut Context<Self>) {
+        if self.mail_seconds > 0 || self.is_pending("emailCode") || self.is_pending("login") { return; }
+        let email = self.login_email.read(cx).value().trim().to_string();
+        if !email.contains('@') {
+            self.notice("请输入有效的邮箱地址", true, cx);
             return;
         }
-        self.command(json!({"op":"login","username":user,"password":pass}), cx);
+        self.command(json!({"op":"emailCode","email":email}), cx);
+    }
+
+    fn submit_login(&mut self, cx: &mut Context<Self>) {
+        if self.is_pending("emailCode") || self.is_pending("login") { return; }
+        let email = self.login_email.read(cx).value().trim().to_string();
+        let code = self.login_code.read(cx).value().trim().to_string();
+        if !email.contains('@') || code.len() != 6 || !code.bytes().all(|v| v.is_ascii_digit()) {
+            self.notice("请输入邮箱和 6 位数字验证码", true, cx);
+            return;
+        }
+        self.command(json!({"op":"login","email":email,"code":code}), cx);
     }
 
     fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -17201,9 +17496,14 @@ impl Desktop {
                                 label(display, 14.5, pal.ink)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .truncate(),
-                            )
-                            .child(label(format!("@{}", s.user_name), 12.5, pal.muted).truncate()),
+                            ),
                     )
+                    .when(!self.confirm_logout, |el| {
+                        el.child(self.secondary_btn(
+                            "account-portal", "管理登录设备和通讯录",
+                            |this, _, cx| this.command(json!({"op":"accountPortal"}), cx), cx,
+                        ).h(px(28.)).child("账户中心"))
+                    })
                     .when(self.confirm_logout, |el| {
                         el.child(
                             self.secondary_btn(
@@ -17261,6 +17561,10 @@ impl Desktop {
             )
         } else {
             let logging_in = self.is_pending("login");
+            let sending = self.is_pending("emailCode");
+            let send_label = if sending { "发送中".to_owned() }
+                else if self.mail_seconds > 0 { format!("{} 秒后重发", self.mail_seconds) }
+                else { "获取验证码".to_owned() };
             col()
                 .mt(px(8.))
                 .max_w(px(420.))
@@ -17271,44 +17575,23 @@ impl Desktop {
                 .border_color(rgb(pal.hairline))
                 .gap(px(10.))
                 .child(
-                    label("登录服务端账户", 14., pal.ink)
+                    label("登录 / 注册", 14., pal.ink)
                         .font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(Input::new(&self.login_user).cleanable(true))
-                .child(Input::new(&self.login_pass).mask_toggle())
-                .child(
-                    row()
-                        .mt(px(2.))
-                        .gap(px(8.))
-                        .child(
-                            self.secondary_btn(
-                                "sso-login",
-                                "打开完整登录窗口（含第三方 OIDC / 二次验证）",
-                                |this, _, cx| {
-                                    this.command(
-                                        json!({"op":"advanced","tab":"account"}),
-                                        cx,
-                                    )
-                                },
-                                cx,
-                            )
-                            .h(px(30.))
-                            .gap(px(5.))
-                            .child("第三方登录")
-                            .child(icon("external-link", 12., pal.muted)),
-                        )
-                        .child(fill())
-                        .child(
-                            self.primary_btn(
-                                "submit-login",
-                                "",
-                                |this, _, cx| this.submit_login(cx),
-                                cx,
-                            )
-                            .h(px(30.))
-                            .child(if logging_in { "登录中" } else { "登录" }),
-                        ),
-                )
+                .child(Input::new(&self.login_email).cleanable(true))
+                .child(row().gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.login_code)))
+                    .child(self.secondary_btn("email-code", "",
+                        |this, _, cx| this.send_email_code(cx), cx)
+                        .h(px(30.)).when(self.mail_seconds > 0 || sending || logging_in, |el| el.opacity(0.55))
+                        .child(send_label)))
+                .child(row().mt(px(2.)).gap(px(8.))
+                    .child(label("首次验证邮箱后自动注册", 12., pal.muted))
+                    .child(fill())
+                    .child(self.primary_btn("submit-login", "",
+                        |this, _, cx| this.submit_login(cx), cx)
+                        .h(px(30.)).when(sending || logging_in, |el| el.opacity(0.55))
+                        .child(if logging_in { "登录中" } else { "登录 / 注册" })))
         }
     }
 
@@ -19546,47 +19829,20 @@ class _BurgerDesktop {
           await bind.mainSetSocks(proxy: host, username: user, password: pass);
           reply['text'] = host.isEmpty ? '已清除代理设置' : '代理设置已保存';
           break;
+        case 'accountPortal':
+          if (bind.isDisableAccount()) throw StateError('disabled');
+          if (!await gpui_url.launchUrl(Uri.parse('@BURGER_PORTAL@'),
+              mode: gpui_url.LaunchMode.externalApplication)) {
+            throw StateError('无法打开账户中心');
+          }
+          break;
+        case 'emailCode':
+          await gFFI.userModel.sendBurgerCode(msg['email'] as String);
+          reply['text'] = '验证码已发送，5 分钟内有效';
+          break;
         case 'login':
-          if (bind.isDisableAccount()) {
-            throw StateError('disabled');
-          }
-          final username = (msg['username'] as String? ?? '').trim();
-          final pass = msg['password'] as String? ?? '';
-          if (username.isEmpty || pass.isEmpty) {
-            reply.addAll({'error': true, 'text': '请输入用户名和密码'});
-            return;
-          }
-          final apiUrl = await bind.mainGetApiServer();
-          if (apiUrl.trim().isEmpty) {
-            reply.addAll({'error': true, 'text': '请先在网络设置中配置 API 服务器'});
-            return;
-          }
-          final req = gpui_hbbs.LoginRequest(
-            username: username,
-            password: pass,
-            id: await bind.mainGetMyId(),
-            uuid: await bind.mainGetUuid(),
-            autoLogin: true,
-            type: gpui_hbbs.HttpType.kAuthReqTypeAccount,
-          );
-          final resp = await gFFI.userModel.login(req);
-          if (resp.type == gpui_hbbs.HttpType.kAuthResTypeToken &&
-              resp.access_token != null) {
-            await bind.mainSetLocalOption(
-              key: 'access_token',
-              value: resp.access_token!,
-            );
-            gFFI.userModel.refreshCurrentUser();
-            reply['text'] = '登录成功';
-          } else {
-            // 2FA or email verification required: open full login dialog cleanly
-            _auxiliary = true;
-            await windowOnTop(null);
-            unawaited(gpui_login.loginDialog().whenComplete(() {
-              if (_auxiliary && _process == sender) closeAuxiliary();
-            }));
-            reply['text'] = '请在验证窗口完成二次验证';
-          }
+          await gFFI.userModel.loginBurgerEmail(msg['email'] as String, msg['code'] as String);
+          reply['text'] = '登录成功';
           break;
         case 'logout':
           if (!gFFI.userModel.isLogin) {
