@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.36").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "104").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.37").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "105").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3469,6 +3469,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_udp_direct()
     apply_burger_video_window()
     apply_burger_pacing()
+    apply_burger_fresh_stream()
     apply_burger_portable_update(update_base_url)
     apply_burger_accounts(update_host)
     apply_burger_book_preferences()
@@ -3477,6 +3478,1506 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def _burger_kcp_sources() -> None:
+    """Copy the pinned sources into a private path dependency. Never modify Cargo's cache."""
+    import hashlib, io, tarfile, urllib.request
+    sources = {
+        "build.rs": "df3583d0f5b970982b62c0bd58ab78c50f62411d6fafa89a68bcbfd45774e30c",
+        "Cargo.toml": "1825ebe2e51d258de8ab43a60234363bbb6bfc0a656ed5ef53cc0ce82b23aabb",
+        "kcp/ikcp.c": "2adb8ea6dc2e390ae24fff0564599d9a54e62425bdbcdb4ca8c7c68cc31c0a7b",
+        "kcp/ikcp.h": "ea9cc49524c7efaf349bad2045dd04a0ebf92c8ff84d9b2afbfc1bfadf0c18ed",
+        "LICENSE": "5e0d73300513476bb11bc3849919ff7ebd0ae8ef06a6f561fb805ada4da871bf",
+        "README.md": "a8702ba275146b77e66a90daf8b88baafef4ef8cf174c0cf66cb80976c669077",
+        "src/endpoint.rs": "3446806279f3632d18621e3e771bf67f3b2062c70de4b6b30c312953f96ac229",
+        "src/error.rs": "2a49ee273817e4f3da0015ad8a128f7ffd7091b9c785f43305bf3aaf812aa330",
+        "src/ffi.rs": "0c5eeaf708e40d71de4fef0e9711b9cdb0db88e399d8db0ace2cdd39cb7671be",
+        "src/ffi_safe.rs": "8e449aeaabda8654f4124462f758476d0be22ed203da43f0b0d134ddb7448a0d",
+        "src/lib.rs": "ffeef0129a63f3089906fab628fa3531149150beecf5e2a6a6291f15453a08d4",
+        "src/log_throttle.rs": "6a7d2dba5d03527daa16a4d1dfd49375fe12f16aef623619eea98e3da579dc9e",
+        "src/packet_def.rs": "32a3419aa9578c4710f0dfadef12477ccbef5740a3d0f59431531ceb774caf1a",
+        "src/state.rs": "417f6c530e783041ec004b34968276cc5b9e141ce68552e51fe4aba9a9f120ee",
+        "src/stream.rs": "4006cf11d2a930e2049279c041f53484a403688f2e88dfeb08baab639465da90",
+        "wrapper.h": "d65d92bb35b974dc156e5185e447e8703e5f9715af90aa56b705311a0fa41cdd"
+}
+    outer = '938eda3e5e9757a612385503af7a6cb1189b2cdd'
+    inner = '32da082e529a26730aea3eb19922f80634ee6dea'
+    checked = []
+    if os.environ.get('BURGER_KCP_SOURCE'):
+        checked.append(pathlib.Path(os.environ['BURGER_KCP_SOURCE']))
+    cargo = pathlib.Path(os.environ.get('CARGO_HOME', str(pathlib.Path.home() / '.cargo')))
+    checked.extend(sorted((cargo/'git/checkouts').glob('kcp-sys-*/938eda3*')))
+    archive = {}
+    def normalize(b):
+        return b.replace(b'\r\n', b'\n')
+    for name, expected in sources.items():
+        found = None
+        for folder in checked:
+            f = folder / name
+            if f.is_file():
+                data = normalize(f.read_bytes())
+                if hashlib.sha256(data).hexdigest() == expected:
+                    found = data
+                    break
+        if found is None:
+            sub = name.startswith('kcp/')
+            slug, rev = ('skywind3000/kcp', inner) if sub else ('rustdesk-org/kcp-sys', outer)
+            if rev not in archive:
+                with urllib.request.urlopen('https://codeload.github.com/' + slug + '/tar.gz/' + rev, timeout=60) as response:
+                    compressed = response.read(32*1024*1024)
+                with tarfile.open(fileobj=io.BytesIO(compressed), mode='r:gz') as tar:
+                    archive[rev] = {}
+                    for entry in tar:
+                        rel = ('kcp/' if sub else '') + entry.name.partition('/')[2]
+                        if rel in sources and entry.isfile() and entry.size < 2*1024*1024:
+                            archive[rev][rel] = normalize(tar.extractfile(entry).read())
+            found = archive[rev].get(name)
+        if found is None or hashlib.sha256(found).hexdigest() != expected:
+            raise RuntimeError("Pinned KCP source mismatch: " + name)
+        target = pathlib.Path('libs/burger-kcp') / name
+        target.parent.mkdir(exist_ok=True, parents=True)
+        if not target.exists() or target.read_bytes() != found:
+            target.write_bytes(found)
+
+
+def apply_burger_fresh_stream() -> None:
+    # A bounded, receipt-driven desktop stream. All on-wire additions are optional.
+    _burger_kcp_sources()
+    def patch(file: str, old: str, new: str, label: str) -> None:
+        replace_exact(pathlib.Path(file), old, new, 'fresh_' + label)
+
+    patch('Cargo.toml', r'''kcp-sys= { git = "https://github.com/rustdesk-org/kcp-sys", branch = "rustdesk-patches" }''',
+          r'''kcp-sys = { path = "libs/burger-kcp" }''', 'private_kcp')
+
+    patch('Cargo.toml', r'''exclude = ["vdi/host", "libs/burger-hwcodec"]''',
+          r'''exclude = ["vdi/host", "libs/burger-hwcodec", "libs/burger-kcp"]''', 'exclude_private_kcp')
+
+    patch('Cargo.lock', r'''source = "git+https://github.com/rustdesk-org/kcp-sys?branch=rustdesk-patches#938eda3e5e9757a612385503af7a6cb1189b2cdd"
+''',
+          r'''''', 'path_lock')
+
+    patch('libs/burger-kcp/kcp/ikcp.h', r'''	IUINT32 nrcv_que, nsnd_que;''',
+          r'''	IUINT32 nrcv_que, nsnd_que;
+	unsigned long long burger_fast, burger_timeout, burger_retrans_bytes;''', 'kcp_counters')
+
+    patch('libs/burger-kcp/kcp/ikcp.c', r'''	kcp->conv = conv;''',
+          r'''	kcp->conv = conv;
+	kcp->burger_fast = kcp->burger_timeout = kcp->burger_retrans_bytes = 0;''', 'init_counters')
+
+    patch('libs/burger-kcp/kcp/ikcp.c', r'''			kcp->xmit++;''',
+          r'''			kcp->xmit++;
+			kcp->burger_timeout++;
+			kcp->burger_retrans_bytes += segment->len;''', 'timeout_retrans')
+
+    patch('libs/burger-kcp/kcp/ikcp.c', r'''				change++;''',
+          r'''				change++;
+				kcp->burger_fast++;
+				kcp->burger_retrans_bytes += segment->len;''', 'fast_retrans')
+
+    patch('libs/burger-kcp/src/ffi_safe.rs', r'''    pub fn waitsnd(&self) -> i32 {''',
+          r'''    // The endpoint holds the connection's KCP mutex for this snapshot.
+    pub(crate) fn burger_snapshot(&self) -> [u64; 18] {
+        let p = unsafe { &*self.kcp };
+        [self.waitsnd() as u64, p.nsnd_que as u64, p.nsnd_buf as u64, p.nrcv_que as u64,
+         p.nrcv_buf as u64, p.cwnd as u64, p.snd_wnd as u64, p.rmt_wnd as u64,
+         p.rx_srtt.max(0) as u64, p.rx_rto.max(0) as u64, p.fastresend as u64,
+         p.mtu as u64, p.nodelay as u64, p.interval as u64, p.nocwnd as u64,
+         p.burger_fast as u64, p.burger_timeout as u64, p.burger_retrans_bytes as u64]
+    }
+
+    pub fn waitsnd(&self) -> i32 {''', 'snapshot')
+
+    patch('libs/burger-kcp/src/endpoint.rs', r'''    kcp: Arc<Mutex<Box<Kcp>>>,''',
+          r'''    kcp: Arc<Mutex<Box<Kcp>>>,
+    burger_output_drops: Arc<std::sync::atomic::AtomicU64>,''', 'output_drops')
+
+    patch('libs/burger-kcp/src/endpoint.rs', r'''            kcp: Arc::new(Mutex::new(kcp)),''',
+          r'''            kcp: Arc::new(Mutex::new(kcp)),
+            burger_output_drops: Default::default(),''', 'init_output_drops')
+
+    patch('libs/burger-kcp/src/endpoint.rs', r'''    pub fn run(&mut self, output_sender: KcpPakcetSender) {''',
+          r'''    pub fn run(&mut self, output_sender: KcpPakcetSender) {
+        let burger_output_drops = self.burger_output_drops.clone();''', 'drop_owner')
+
+    patch('libs/burger-kcp/src/endpoint.rs', r'''                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {''',
+          r'''                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        burger_output_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);''', 'inc_drops')
+
+    patch('libs/burger-kcp/src/endpoint.rs', r'''    pub fn conn_data(&self, conn_id: &ConnId) -> Option<Bytes> {''',
+          r'''    pub fn burger_snapshot(&self, id: &ConnId) -> Option<([u64; 18], u64, usize)> {
+        let conn = self.data.conn_map.get(id)?;
+        let values = conn.kcp.try_lock()?.burger_snapshot();
+        Some((values, conn.burger_output_drops.load(std::sync::atomic::Ordering::Relaxed),
+            self.output_sender.max_capacity().saturating_sub(self.output_sender.capacity())))
+    }
+
+    pub fn conn_data(&self, conn_id: &ConnId) -> Option<Bytes> {''', 'endpoint_snapshot')
+
+    patch('libs/burger-kcp/kcp/ikcp.h', r'''	IUINT32 nrcv_que, nsnd_que;''',
+          r'''	IUINT32 nrcv_que, nsnd_que;
+	IUINT32 burger_rate, burger_tick;
+	long long burger_credit;''', 'pace_state')
+
+    patch('libs/burger-kcp/kcp/ikcp.c', r'''	kcp->conv = conv;''',
+          r'''	kcp->conv = conv;
+	kcp->burger_rate = kcp->burger_tick = 0;
+	kcp->burger_credit = 0;''', 'init_pace_state')
+
+    patch('libs/burger-kcp/kcp/ikcp.c', r'''	// move data from snd_queue to snd_buf''',
+          r'''	// Charge new segments BEFORE assigning an SN or starting the RTO.
+	// No change to cwnd, ACKs, probes or fast/timeout recovery.
+	if (kcp->burger_rate) {
+		IUINT32 dt = _imin_(current - kcp->burger_tick, 30);
+		long long cap = ((long long)kcp->burger_rate * 12) / 8;
+		kcp->burger_tick = current;
+		kcp->burger_credit += (long long)dt * kcp->burger_rate / 8;
+		if (kcp->burger_credit > cap) kcp->burger_credit = cap;
+	}
+
+	// move data from snd_queue to snd_buf''', 'tick_credit')
+
+    patch('libs/burger-kcp/kcp/ikcp.c', r'''		newseg = iqueue_entry(kcp->snd_queue.next, IKCPSEG, node);''',
+          r'''		newseg = iqueue_entry(kcp->snd_queue.next, IKCPSEG, node);
+		if (kcp->burger_rate) {
+			if (kcp->burger_credit < 0) break;
+			kcp->burger_credit -= newseg->len + IKCP_OVERHEAD + 44;
+		}''', 'admit_segment')
+
+    patch('libs/burger-kcp/kcp/ikcp.c', r'''			need = IKCP_OVERHEAD + segment->len;''',
+          r'''			need = IKCP_OVERHEAD + segment->len;
+			// Repair holes promptly but debit repairs from subsequent sends.
+			if (kcp->burger_rate && segment->xmit > 1) {
+				kcp->burger_credit -= need + 44;
+				if (kcp->burger_credit < -2LL * kcp->mtu)
+					kcp->burger_credit = -2LL * kcp->mtu;
+			}''', 'repair_cost')
+
+    patch('libs/burger-kcp/src/ffi_safe.rs', r'''    pub fn waitsnd(&self) -> i32 {''',
+          r'''    pub(crate) fn burger_rate(&mut self, kbps: u32) {
+        let p = unsafe { &mut *self.kcp };
+        if kbps == 0 || p.burger_rate == 0 {
+            p.burger_tick = p.current;
+            p.burger_credit = 0;
+        }
+        p.burger_rate = kbps;
+    }
+
+    pub fn waitsnd(&self) -> i32 {''', 'rate_ffi')
+
+    patch('libs/burger-kcp/src/endpoint.rs', r'''    pub fn conn_data(&self, conn_id: &ConnId) -> Option<Bytes> {''',
+          r'''    pub fn burger_rate(&self, id: &ConnId, kbps: u32) {
+        if let Some(conn) = self.data.conn_map.get(id) {
+            conn.kcp.lock().burger_rate(kbps);
+        }
+    }
+
+    pub fn conn_data(&self, conn_id: &ConnId) -> Option<Bytes> {''', 'rate_endpoint')
+
+    patch('libs/burger-kcp/src/packet_def.rs', r'''pub struct KcpPacket {
+    inner: BytesMut,''',
+          r'''pub struct KcpPacket {
+    inner: BytesMut,
+    pub burger_output_at: Option<std::time::Instant>,''', 'output_time')
+
+    patch('libs/burger-kcp/src/packet_def.rs', r'''inner.resize(header_len, 0);
+        }
+        Self { inner }''',
+          r'''inner.resize(header_len, 0);
+        }
+        Self { inner, burger_output_at: None }''', 'packet_time0')
+
+    patch('libs/burger-kcp/src/packet_def.rs', r'''inner.resize(len, 0);
+        Self { inner }''',
+          r'''inner.resize(len, 0);
+        Self { inner, burger_output_at: None }''', 'packet_time1')
+
+    patch('libs/burger-kcp/src/packet_def.rs', r'''inner.extend_from_slice(payload);
+        Self { inner }''',
+          r'''inner.extend_from_slice(payload);
+        Self { inner, burger_output_at: None }''', 'packet_time2')
+
+    patch('libs/burger-kcp/src/endpoint.rs', r'''            let mut kcp_packet = KcpPacket::new_with_payload(&data);''',
+          r'''            let mut kcp_packet = KcpPacket::new_with_payload(&data);
+            kcp_packet.burger_output_at = Some(std::time::Instant::now());''', 'track_output')
+
+    patch('libs/hbb_common/src/socket_client.rs', r'''pub(crate) mod burger_route {''',
+          r'''pub mod burger_route {''', 'route_visibility')
+
+    patch('libs/hbb_common/src/socket_client.rs', r'''Networking::WinSock::{AF_INET, IPPROTO_IP, IP_UNICAST_IF, setsockopt, getsockopt, WSAGetLastError}''',
+          r'''Networking::WinSock::{AF_INET, IPPROTO_IP, IP_UNICAST_IF, AF_INET6, IPPROTO_IPV6, IPV6_UNICAST_IF, setsockopt, getsockopt, WSAGetLastError}''', 'route_readback_families')
+
+    patch('libs/hbb_common/src/socket_client.rs', r'''    pub(super) fn pinned(sock: &tokio::net::UdpSocket) -> bool {''',
+          r'''    fn burger_source(index: u32, dest: SocketAddr) -> std::io::Result<SocketAddr> {
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        pin(&sock,index)?;
+        sock.connect(dest)?;
+        sock.local_addr()
+    }
+
+    pub(super) fn pinned(sock: &tokio::net::UdpSocket) -> bool {''', 'physical_udp_source')
+
+    patch('libs/hbb_common/src/socket_client.rs', r'''    pub(super) fn pinned(sock: &tokio::net::UdpSocket) -> bool {''',
+          r'''    // Only pin when the existing authenticated TCP source is also the
+    // selected physical UDP source. Never change a system route or a proxy.
+    pub fn burger_media_bind(sock: &tokio::net::UdpSocket, dest: SocketAddr) {
+        let Some(index) = select(dest, true) else { return; };
+        let Ok(local) = sock.local_addr() else { return; };
+        match burger_source(index, dest) {
+            Ok(addr) if addr.ip() == local.ip() => {
+                if let Err(e) = pin(sock, index) {
+                    log::debug!("Burger media pin failed if_index={} code={:?} fallback=source_bound",
+                        index, e.raw_os_error());
+                }
+            }
+            Ok(_) => log::debug!("Burger media pin skipped reason=source_mismatch fallback=source_bound"),
+            Err(e) => log::debug!("Burger media pin skipped reason=source_lookup code={:?}", e.raw_os_error()),
+        }
+    }
+
+    pub fn burger_udp_route(sock: &tokio::net::UdpSocket) -> String {
+        use windows_sys::Win32::Networking::WinSock::SOCKADDR_INET;
+        fn native(a: SocketAddr) -> SOCKADDR_INET {
+            let mut result = SOCKADDR_INET::default();
+            match a {
+                SocketAddr::V4(v) => {
+                    result.Ipv4.sin_family = AF_INET;
+                    result.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(v.ip().octets());
+                    result.Ipv4.sin_port = v.port().to_be();
+                }
+                SocketAddr::V6(v) => {
+                    result.Ipv6.sin6_family = AF_INET6;
+                    result.Ipv6.sin6_addr.u.Byte = v.ip().octets();
+                    result.Ipv6.sin6_port = v.port().to_be();
+                    result.Ipv6.Anonymous.sin6_scope_id = v.scope_id();
+                }
+            }
+            result
+        }
+        fn kind(index: u32) -> &'static str {
+            let Some(row) = interface(index) else {return "na"};
+            let len = row.Alias.iter().position(|&v| v == 0).unwrap_or(row.Alias.len());
+            let alias = String::from_utf16_lossy(&row.Alias[..len]).to_ascii_lowercase();
+            if clash(&alias) || alias.contains("mihomo") { return "mihomo"; }
+            if alias.contains("tailscale") { return "tailscale"; }
+            if alias.contains("wireguard") { return "wireguard"; }
+            if row.InterfaceAndOperStatusFlags._bitfield & 1 == 0 {return "virtual";}
+            match row.Type {
+                IF_TYPE_ETHERNET_CSMACD => "ethernet",
+                IF_TYPE_IEEE80211 => "wifi",
+                _ => "other",
+            }
+        }
+        let (Ok(source), Ok(dest)) = (sock.local_addr(), sock.peer_addr()) else {
+            return "ip_family=na interface=na route=unconnected".into();
+        };
+        let v6 = source.is_ipv6();
+        let (level, key) = if v6 {(IPPROTO_IPV6,IPV6_UNICAST_IF)} else {(IPPROTO_IP,IP_UNICAST_IF)};
+        let mut b = [0u8;4]; let mut n = 4;
+        let ok = unsafe {getsockopt(sock.as_raw_socket() as _,level,key,b.as_mut_ptr(),&mut n)} == 0 && n==4;
+        let idx = if !ok {0} else if v6 {u32::from_ne_bytes(b)} else {u32::from_be_bytes(b)};
+        let pin = if !ok {"unknown"} else if idx>0 {"pinned"} else {"system"};
+        let local = native(source); let peer = native(dest);
+        let mut row = MIB_IPFORWARD_ROW2::default();
+        let mut addr = SOCKADDR_INET::default();
+        let rc = unsafe {GetBestRoute2(std::ptr::null(),idx,&local,&peer,0,&mut row,&mut addr)};
+        let mut default_row = MIB_IPFORWARD_ROW2::default();
+        let default_rc = unsafe {GetBestRoute2(std::ptr::null(),0,std::ptr::null(),&peer,0,&mut default_row,&mut addr)};
+        let default_kind = if default_rc==0 {kind(default_row.InterfaceIndex)} else {"na"};
+        let (which,via) = if rc==0 {(row.InterfaceIndex.to_string(),kind(row.InterfaceIndex))}
+            else if idx>0 {(idx.to_string(),kind(idx))} else {("na".to_string(),"na")};
+        let family = if v6 {6} else {4};
+        let src = match source.ip() {
+            ip if ip.is_loopback() => "loopback",
+            ip if ip.is_unspecified() => "any",
+            std::net::IpAddr::V4(ip) if ip.is_private() => "private",
+            std::net::IpAddr::V4(ip) if ip.octets()[0]==198 && matches!(ip.octets()[1],18|19) => "benchmark",
+            std::net::IpAddr::V6(ip) if ip.segments()[0]&0xfe00 == 0xfc00 => "ula",
+            _ => "other",
+        };
+        format!("ip_family={family} source_kind={src} binding={pin} if_index={which} interface={via} route_rc={rc} default_interface={default_kind} physical_egress=na")
+    }
+
+    pub(super) fn pinned(sock: &tokio::net::UdpSocket) -> bool {''', 'source_route')
+
+    patch('src/common.rs', r'''    async fn query(local: Ipv4Addr, server: String) -> ResultType<Candidate> {''',
+          r'''    async fn query(local: Ipv4Addr, remote: Ipv4Addr, server: String) -> ResultType<Candidate> {''', 'query_remote')
+
+    patch('src/common.rs', r'''    async fn discover(local: Ipv4Addr) -> Option<Candidate> {''',
+          r'''    async fn discover(local: Ipv4Addr, remote: Ipv4Addr) -> Option<Candidate> {''', 'discover_remote')
+
+    patch('src/common.rs', r'''query(local, s).boxed()''',
+          r'''query(local, remote, s).boxed()''', 'stun_candidate')
+
+    patch('src/common.rs', r'''=> discover(local).await.map''',
+          r'''=> discover(local, remote).await.map''', 'stun_route')
+
+    patch('src/common.rs', r'''        let socket = UdpSocket::bind((local, 0)).await?;''',
+          r'''        let socket = UdpSocket::bind((local, 0)).await?;
+        #[cfg(windows)]
+        hbb_common::socket_client::burger_route::burger_media_bind(&socket, (remote, 1).into());
+''', 'pin_before_stun')
+
+    patch('src/kcp_stream.rs', r'''    busy: Option<tokio::time::Instant>,
+''',
+          r'''''', 'pacer_no_busy')
+
+    patch('src/kcp_stream.rs', r'''        if bytes < 256 { return; }
+        let due = self.due.unwrap_or(now);
+        if now.saturating_duration_since(due) > std::time::Duration::from_millis(3) {
+            self.busy = None;
+        }
+        let start = *self.busy.get_or_insert(now);
+        let mut rate = (kbps as u64 * 3 / 2).clamp(2800, 180000);
+        // Drain long keyframes and retransmit traffic faster, before local
+        // pacing starts to look like packet loss to KCP.
+        let busy_ms = now.saturating_duration_since(start).as_millis();
+        if busy_ms >= 16 { rate *= 2; }
+        if busy_ms >= 36 { rate *= 2; }
+''',
+          r'''        let due = self.due.unwrap_or(now);
+        // Outer payload (including retransmissions) is charged at socket send.
+        // Slightly above native admission to avoid serial queuing at both stages.
+        let rate = (kbps as u64 * 3 / 2 + 144).min(220_000);
+''', 'udp_budget')
+
+    patch('src/kcp_stream.rs', r'''now.checked_sub(cost(2800))''',
+          r'''now.checked_sub(cost(1232).max(std::time::Duration::from_micros(1500)))''', 'udp_burst')
+
+    patch('src/kcp_stream.rs', r'''pub struct KcpStream {''',
+          r'''use std::sync::atomic::{AtomicU64, Ordering as BurgerOrd};
+
+#[derive(Default)]
+struct BurgerWire {
+    tx: AtomicU64, rx: AtomicU64, tx_err: AtomicU64, rx_err: AtomicU64,
+    short: AtomicU64, delay: AtomicU64, output: AtomicU64, sent: AtomicU64,
+    prev: std::sync::Mutex<Option<[u64;4]>>,
+}
+
+impl KcpStream {
+    pub(crate) fn burger_summary(&self, ms: u64) -> String {
+        let ms = ms.max(1);
+        let wire = &self.burger_wire;
+        let take = |v: &AtomicU64| v.swap(0, BurgerOrd::Relaxed);
+        let tx = take(&wire.tx)*8/ms;
+        let rx = take(&wire.rx)*8/ms;
+        let peak = take(&wire.delay);
+        let out = take(&wire.output);
+        let sent = take(&wire.sent);
+        let err = take(&wire.tx_err);
+        let bad = take(&wire.rx_err);
+        let short = take(&wire.short);
+        #[cfg(windows)]
+        let route = hbb_common::socket_client::burger_route::burger_udp_route(&self.burger_socket);
+        #[cfg(not(windows))]
+        let route = "interface=na";
+        let mut msg = format!("protocol=UDP/KCP {route} actual_udp_kbps={tx} udp_rx_kbps={rx} udp_send_errors={err} udp_recv_errors={bad} udp_short={short} udp_os_drops=na kcp_output_bytes={out} kcp_output_to_socket_max_ms={peak} udp_datagrams_out={sent} pace_video_kbps={}", self.burger_rate.load(BurgerOrd::Relaxed));
+        if let Some((v,drops,depth)) = self.endpoint.burger_snapshot(&self.conn_id) {
+            let names = ["waitsnd","snd_queue","snd_buf","rcv_queue","rcv_buf","cwnd","snd_wnd","rmt_wnd","srtt","rto","fastresend","mtu","nodelay","interval","nocwnd"];
+            for (name, value) in names.into_iter().zip(v) {
+                msg.push_str(&format!(" kcp_{name}={value}"));
+            }
+            let counters = [v[15],v[16],v[17],drops];
+            let previous = wire.prev.lock().unwrap().replace(counters);
+            msg.push_str(&format!(" kcp_output_queue={depth}"));
+            for (i,name) in ["fast_retrans","timeout_retrans","retrans_bytes","output_drops"].iter().enumerate() {
+                let delta = previous.map(|old| counters[i].saturating_sub(old[i]).to_string()).unwrap_or_else(|| "na".into());
+                msg.push_str(&format!(" kcp_{name}={delta} kcp_{name}_total={}",counters[i]));
+            }
+        } else {
+            msg.push_str(" kcp_snapshot=na");
+        }
+        msg
+    }
+}
+
+pub struct KcpStream {''', 'wire_telemetry')
+
+    patch('src/kcp_stream.rs', r'''pub struct KcpStream {''',
+          r'''pub struct KcpStream {
+    burger_socket: Arc<UdpSocket>,
+    burger_wire: Arc<BurgerWire>,''', 'peer_socket')
+
+    patch('src/kcp_stream.rs', r'''        self.burger_rate.store(kbps, std::sync::atomic::Ordering::Relaxed);''',
+          r'''        if self.burger_rate.swap(kbps, BurgerOrd::Relaxed) != kbps {
+            let rate = if kbps == 0 { 0 } else { (kbps.min(150_000)*5/4 + 112).min(200_000) };
+            self.endpoint.burger_rate(&self.conn_id, rate);
+        }''', 'set_kcp_budget')
+
+    patch('src/kcp_stream.rs', r'''    pub async fn accept(
+        udp_socket: Arc<UdpSocket>,
+        timeout: std::time::Duration,
+        init_packet: Option<BytesMut>,
+    ) -> ResultType<(Self, Stream)> {
+        let mut endpoint = KcpEndpoint::new();
+        Self::apply_kcp_config(&mut endpoint);
+        endpoint.run().await;
+
+        let (input, output) = (
+            endpoint.input_sender(),
+            endpoint
+                .output_receiver()
+                .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
+        );
+        let (stop_sender, stop_receiver) = oneshot::channel();
+        if let Some(packet) = init_packet {
+            if packet.len() >= std::mem::size_of::<KcpPacketHeader>() {
+                input.send(packet.into()).await?;
+            }
+        }
+        let burger_rate = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver, burger_rate.clone()).await;
+
+        let conn_id = tokio::time::timeout(timeout, endpoint.accept()).await??;
+        if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
+            Ok((
+                Self {
+                    endpoint,
+                    conn_id,
+                    stop_sender: Some(stop_sender),
+                    burger_rate,
+                },
+                Self::create_framed(stream, udp_socket.local_addr().ok()),
+            ))
+        } else {
+            Err(anyhow::anyhow!("Failed to create KcpStream"))
+        }
+    }
+
+''',
+          r'''    pub async fn accept(
+        udp_socket: Arc<UdpSocket>,
+        timeout: std::time::Duration,
+        init_packet: Option<BytesMut>,
+    ) -> ResultType<(Self, Stream)> {
+        let mut endpoint = KcpEndpoint::new();
+        Self::apply_kcp_config(&mut endpoint);
+        endpoint.run().await;
+
+        let (input, output) = (
+            endpoint.input_sender(),
+            endpoint
+                .output_receiver()
+                .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
+        );
+        let (stop_sender, stop_receiver) = oneshot::channel();
+        if let Some(packet) = init_packet {
+            if packet.len() >= std::mem::size_of::<KcpPacketHeader>() {
+                input.send(packet.into()).await?;
+            }
+        }
+        let burger_rate = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let burger_wire = Arc::new(BurgerWire::default());
+        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver, burger_rate.clone(), burger_wire.clone()).await;
+
+        let conn_id = tokio::time::timeout(timeout, endpoint.accept()).await??;
+        if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
+            Ok((
+                Self {
+                    endpoint,
+                    conn_id,
+                    stop_sender: Some(stop_sender),
+                    burger_rate,
+                    burger_socket: udp_socket.clone(), burger_wire,
+                },
+                Self::create_framed(stream, udp_socket.local_addr().ok()),
+            ))
+        } else {
+            Err(anyhow::anyhow!("Failed to create KcpStream"))
+        }
+    }
+
+''', 'wire_accept')
+
+    patch('src/kcp_stream.rs', r'''    pub async fn connect(
+        udp_socket: Arc<UdpSocket>,
+        timeout: std::time::Duration,
+    ) -> ResultType<(Self, Stream)> {
+        let mut endpoint = KcpEndpoint::new();
+        Self::apply_kcp_config(&mut endpoint);
+        endpoint.run().await;
+
+        let (input, output) = (
+            endpoint.input_sender(),
+            endpoint
+                .output_receiver()
+                .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
+        );
+        let (stop_sender, stop_receiver) = oneshot::channel();
+        let burger_rate = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver, burger_rate.clone()).await;
+
+        let conn_id = endpoint.connect(timeout, 0, 0, Bytes::new()).await?;
+        if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
+            Ok((
+                Self {
+                    endpoint,
+                    conn_id,
+                    stop_sender: Some(stop_sender),
+                    burger_rate,
+                },
+                Self::create_framed(stream, udp_socket.local_addr().ok()),
+            ))
+        } else {
+            Err(anyhow::anyhow!("Failed to create KcpStream"))
+        }
+    }
+
+''',
+          r'''    pub async fn connect(
+        udp_socket: Arc<UdpSocket>,
+        timeout: std::time::Duration,
+    ) -> ResultType<(Self, Stream)> {
+        let mut endpoint = KcpEndpoint::new();
+        Self::apply_kcp_config(&mut endpoint);
+        endpoint.run().await;
+
+        let (input, output) = (
+            endpoint.input_sender(),
+            endpoint
+                .output_receiver()
+                .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
+        );
+        let (stop_sender, stop_receiver) = oneshot::channel();
+        let burger_rate = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let burger_wire = Arc::new(BurgerWire::default());
+        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver, burger_rate.clone(), burger_wire.clone()).await;
+
+        let conn_id = endpoint.connect(timeout, 0, 0, Bytes::new()).await?;
+        if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
+            Ok((
+                Self {
+                    endpoint,
+                    conn_id,
+                    stop_sender: Some(stop_sender),
+                    burger_rate,
+                    burger_socket: udp_socket.clone(), burger_wire,
+                },
+                Self::create_framed(stream, udp_socket.local_addr().ok()),
+            ))
+        } else {
+            Err(anyhow::anyhow!("Failed to create KcpStream"))
+        }
+    }
+
+''', 'wire_connect')
+
+    patch('src/kcp_stream.rs', r'''        burger_rate: Arc<std::sync::atomic::AtomicU32>,
+    ) {''',
+          r'''        burger_rate: Arc<std::sync::atomic::AtomicU32>,
+        wire: Arc<BurgerWire>,
+    ) {''', 'wire_arg')
+
+    patch('src/kcp_stream.rs', r'''            let mut pacer = BurgerPacer::default();''',
+          r'''            let mut pacer = BurgerPacer::default();
+            let mut pending: Option<KcpPacket> = None;''', 'pending_output')
+
+    patch('src/kcp_stream.rs', r'''                    Some(data) = async {
+                        if let Some(due) = pacer.due {
+                            if due > tokio::time::Instant::now() {
+                                tokio::time::sleep_until(due).await;
+                            }
+                        }
+                        output.recv().await
+                    } => {
+                        let payload = data.inner();
+                        let rate = burger_rate.load(std::sync::atomic::Ordering::Relaxed);
+                        if let Err(e) = udp.send(&payload).await {
+                            if let Some(n) = KCP_SEND_ERR_LOG.due() {
+                                log::debug!("KCP send error x{n} (treated as loss), last: {e}");
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        } else if rate != 0 || pacer.due.is_some() {
+                            pacer.sent(tokio::time::Instant::now(), payload.len(), rate);
+                        }
+                    }
+''',
+          r'''                    Some(data) = output.recv(), if pending.is_none() => {
+                        wire.output.fetch_add((data.payload().len()+std::mem::size_of::<KcpPacketHeader>()) as u64, BurgerOrd::Relaxed);
+                        // Keep the packet across select cancellations while handling reverse traffic.
+                        pending = Some(data);
+                    }
+                    _ = async {
+                        if pending.as_ref().is_some_and(|p| p.payload().len() >= 224) {
+                            if let Some(due) = pacer.due {
+                                if due > tokio::time::Instant::now() { tokio::time::sleep_until(due).await; }
+                            }
+                        }
+                    }, if pending.is_some() => {
+                        let data = pending.take().unwrap();
+                        let rate = burger_rate.load(BurgerOrd::Relaxed);
+                        let at = data.burger_output_at;
+                        let payload = data.inner();
+                        match udp.send(&payload).await {
+                            Ok(n) => {
+                                wire.tx.fetch_add(n as u64, BurgerOrd::Relaxed);
+                                wire.sent.fetch_add(1, BurgerOrd::Relaxed);
+                                if n != payload.len() { wire.short.fetch_add(1, BurgerOrd::Relaxed); }
+                                if let Some(t) = at { wire.delay.fetch_max(t.elapsed().as_millis() as u64, BurgerOrd::Relaxed); }
+                                if rate != 0 || pacer.due.is_some() {
+                                    pacer.sent(tokio::time::Instant::now(), n, rate);
+                                }
+                            }
+                            Err(e) => {
+                                wire.tx_err.fetch_add(1, BurgerOrd::Relaxed);
+                                if let Some(n) = KCP_SEND_ERR_LOG.due() {
+                                    log::debug!("KCP send error x{n} (treated as loss), last: {e}");
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        }
+                    }
+''', 'pace_after_flush')
+
+    patch('src/kcp_stream.rs', r'''                            Ok((size, _)) => {''',
+          r'''                            Ok((size, _)) => {
+                                wire.rx.fetch_add(size as u64, BurgerOrd::Relaxed);''', 'rx_payload')
+
+    patch('src/kcp_stream.rs', r'''                                if let Some(n) = KCP_RECV_ERR_LOG.due() {''',
+          r'''                                wire.rx_err.fetch_add(1, BurgerOrd::Relaxed);
+                                if let Some(n) = KCP_RECV_ERR_LOG.due() {''', 'rx_error')
+
+    patch('libs/base/protos/message.proto', r'''  uint64 burger_encoded_ms = 102;''',
+          r'''  uint64 burger_encoded_ms = 102;
+  uint64 burger_frame_id = 103;
+  uint32 burger_queue_ms = 104;''', 'frame_correlation')
+
+    patch('libs/base/protos/message.proto', r'''  bool burger_udp_window = 123;''',
+          r'''  bool burger_udp_window = 123;
+  bool burger_can_repeat_receipt = 124;''', 'receipt_feature')
+
+    patch('libs/base/protos/message.proto', r'''  uint64 burger_video_receipt = 124;''',
+          r'''  uint64 burger_video_receipt = 124;
+  bool burger_receipt_query = 125;''', 'repeat_probe')
+
+    patch('src/client.rs', r'''            burger_udp_window: self.burger_udp_requested && self.conn_type == ConnType::DEFAULT_CONN,''',
+          r'''            burger_udp_window: self.burger_udp_requested && self.conn_type == ConnType::DEFAULT_CONN,
+            burger_can_repeat_receipt: self.burger_udp_requested && self.conn_type == ConnType::DEFAULT_CONN,''', 'advertise_repeat')
+
+    patch('src/server/connection.rs', r'''// KCP accepts a write into a reliable local queue before the peer has read
+// any of it. Bound new desktop production by the real number of unread frames.
+// This state lives only on the connection task. Input and audio are never gated.
+#[derive(Default)]
+struct BurgerFlight {
+    serial: u64,
+    received: u64,
+    sent: std::collections::VecDeque<(u64, Instant)>,
+    held: std::collections::HashMap<usize, Instant>,
+    deadline: Option<Instant>,
+    best_ms: Option<u32>,
+    stalls: u32,
+    pacing_until: Option<Instant>,
+    ack_peak: u32,
+}
+
+impl BurgerFlight {
+    fn limit(&self) -> u64 {
+        // One observed baseline round trip at 144 Hz plus four frames for
+        // wake-up jitter. A slow loss recovery must not enlarge the window.
+        let ms = self.best_ms.unwrap_or(28) as u64;
+        ((ms * 144 + 999) / 1000 + 4).clamp(6, 20)
+    }
+    fn next(&self) -> u64 { self.serial.saturating_add(1) }
+    fn sent(&mut self, display: usize, capture: Instant, now: Instant) -> bool {
+        self.serial = self.next();
+        if self.sent.len() >= 32 { self.sent.pop_front(); }
+        self.sent.push_back((self.serial, now));
+        if self.serial.saturating_sub(self.received) < self.limit() { return true; }
+        self.held.insert(display, capture);
+        self.deadline.get_or_insert(now + Duration::from_millis(500));
+        false
+    }
+    fn pacing(&self, now: Instant) -> bool {
+        self.pacing_until.is_some_and(|end| end > now)
+    }
+    fn acknowledge(&mut self, seq: u64, now: Instant) {
+        if seq <= self.received || seq > self.serial { return; }
+        let outstanding = self.serial - self.received;
+        self.received = seq;
+        while let Some(&(s, at)) = self.sent.front() {
+            if s > seq { break; }
+            self.sent.pop_front();
+            if s == seq {
+                let elapsed = now.saturating_duration_since(at).as_millis().min(2000) as u32;
+                // A slow RTT on an otherwise idle desktop is not evidence of a burst.
+                // Require at least four unread frames and a measured baseline.
+                self.ack_peak = self.ack_peak.max(elapsed);
+                if outstanding >= 4 && self.best_ms.is_some_and(|base| elapsed >= base + 65) {
+                    self.pacing_until = Some(now + Duration::from_secs(45));
+                }
+                self.best_ms = Some(self.best_ms.unwrap_or(2000).min(elapsed.max(1)));
+            }
+        }
+    }
+    fn release(&mut self, now: Instant, mut notify: impl FnMut(usize, Instant)) {
+        let Some(deadline) = self.deadline else { return; };
+        if self.serial.saturating_sub(self.received) >= self.limit() {
+            if now < deadline { return; }
+            // Permit a single new probe per display, not a whole new window.
+            self.stalls = self.stalls.saturating_add(1);
+            if self.stalls == 1 || self.stalls % 20 == 0 {
+                log::debug!("Burger UDP: capture credit timeout, outstanding={} window={}",
+                    self.serial.saturating_sub(self.received), self.limit());
+            }
+        }
+        for (display, frame) in self.held.drain() { notify(display, frame); }
+        self.deadline = None;
+    }
+}
+
+''',
+          r'''// A receipt covers every complete video message through this serial. A
+// timeout can ask for the high-water mark, but cannot manufacture credit.
+#[derive(Default, Clone, Copy)]
+struct BurgerFrame {
+    id: u64, bytes: u64, encode: u64, queue: u64, write: u64,
+}
+#[derive(Default)]
+struct BurgerStats {
+    sizes: Vec<u64>, receipts: Vec<u64>, bytes: u64, delivered: u64,
+    queue: u64, write: u64, encode: u64, timeouts: u32,
+}
+fn burger_quantiles(v: &mut [u64]) -> String {
+    if v.is_empty() { return "na/na/na".into(); }
+    v.sort_unstable();
+    let get = |p: usize| v[(p*v.len()+99)/100-1];
+    format!("{}/{}/{}", get(50), get(95), get(100))
+}
+#[derive(Default)]
+struct BurgerFlight {
+    serial: u64, received: u64,
+    sent: std::collections::VecDeque<(u64, Instant, BurgerFrame)>,
+    held: std::collections::HashMap<usize, Instant>,
+    deadline: Option<Instant>, best_ms: Option<u32>, stalls: u32,
+    pacing_until: Option<Instant>, ack_peak: u32,
+    pending_bytes: u64, budget: u64, sample_start: Option<Instant>,
+    sample_bytes: u64, sample_peak: u64, sample_loaded: u32,
+    diag: bool, stats: BurgerStats,
+}
+impl BurgerFlight {
+    fn limit(&self) -> u64 {
+        // A cold keyframe stuck in the queue is not a path RTT sample.
+        let ms = self.best_ms.unwrap_or(28).min(32) as u64;
+        ((ms * 144 + 999) / 1000 + 4).clamp(6, 20)
+    }
+    fn full(&self) -> bool {
+        self.sent.len() as u64 >= self.limit()
+            || (self.budget != 0 && self.pending_bytes >= self.budget)
+            || (self.received < 3 && self.pending_bytes >= 24*1024)
+    }
+    fn next(&self) -> u64 { self.serial.saturating_add(1) }
+    fn age(&self, now: Instant) -> u64 {
+        self.sent.front().map_or(0, |(_,at,_)| now.saturating_duration_since(*at).as_millis() as u64)
+    }
+    fn rate(&mut self, now: Instant, target: u32) -> u32 {
+        let rate = if self.pacing(now) { target } else { 0 };
+        let span = (self.best_ms.unwrap_or(28).min(64) as u64 + 40).clamp(55,180);
+        self.budget = if rate == 0 { 0 } else { (rate as u64 * span / 8).clamp(4800,524288) };
+        rate
+    }
+    fn note(&mut self, frame: BurgerFrame) {
+        if !self.diag { return; }
+        let s = &mut self.stats;
+        s.sizes.push(frame.bytes);
+        s.bytes += frame.bytes;
+        s.encode = s.encode.max(frame.encode);
+        s.queue = s.queue.max(frame.queue);
+        s.write = s.write.max(frame.write);
+    }
+    fn push(&mut self, display: usize, capture: Instant, now: Instant, frame: BurgerFrame) -> bool {
+        debug_assert!(!self.full());
+        self.serial = self.next();
+        self.sample_start.get_or_insert(now);
+        self.pending_bytes += frame.bytes;
+        self.sent.push_back((self.serial,now,frame));
+        if !self.full() { return true; }
+        self.held.insert(display,capture);
+        self.deadline.get_or_insert(now + Duration::from_millis(500));
+        false
+    }
+    #[cfg(test)]
+    fn sent(&mut self, display: usize, capture: Instant, now: Instant) -> bool {
+        self.push(display,capture,now,BurgerFrame::default())
+    }
+    fn pacing(&self, now: Instant) -> bool {
+        self.pacing_until.is_some_and(|end| end > now)
+    }
+    fn acknowledge(&mut self, seq: u64, now: Instant) {
+        if seq <= self.received || seq > self.serial { return; }
+        let loaded = self.sent.len() >= 4 || self.full();
+        self.received = seq;
+        while let Some(&(s, at, frame)) = self.sent.front() {
+            if s > seq { break; }
+            self.sent.pop_front();
+            self.pending_bytes -= frame.bytes;
+            self.sample_bytes += frame.bytes;
+            let elapsed = now.saturating_duration_since(at).as_millis() as u64;
+            if self.diag {
+                self.stats.delivered += frame.bytes;
+                self.stats.receipts.push(elapsed);
+                let peak = elapsed.max(frame.encode).max(frame.queue).max(frame.write);
+                if peak >= 100 {
+                    let tier = if peak >= 500 {500} else if peak >= 300 {300} else {100};
+                    log::info!("BurgerTrace host frame_id={} tier_ms={tier} bytes={} encode_ms={} app_queue_ms={} kcp_write_ms={} receipt_ms={elapsed} cumulative={} socket_frame_ms=na",
+                        frame.id,frame.bytes,frame.encode,frame.queue,frame.write,s != seq);
+                }
+            }
+            if s == seq {
+                let ms = elapsed.min(u32::MAX as u64) as u32;
+                self.ack_peak = self.ack_peak.max(ms);
+                let base = self.best_ms.unwrap_or(40);
+                if loaded && ms >= base + 65 {
+                    self.pacing_until = Some(now + Duration::from_secs(45));
+                    self.sample_peak = self.sample_peak.max((ms-base) as u64);
+                    self.sample_loaded += 1;
+                }
+                self.best_ms = Some(self.best_ms.unwrap_or(2000).min(ms.max(1)));
+            }
+        }
+        if self.deadline.is_some() { self.deadline = Some(now + Duration::from_millis(500)); }
+    }
+    // Only newly receipted video bytes count. No active queue, no bitrate cut.
+    fn feedback(&mut self, now: Instant) -> Option<(u32,bool)> {
+        let start = self.sample_start?;
+        let ms = now.saturating_duration_since(start).as_millis() as u64;
+        if ms < 400 { return None; }
+        let oldest = self.age(now);
+        if self.full() && oldest >= 160 {
+            self.sample_peak = self.sample_peak.max(oldest);
+            self.sample_loaded += 1;
+            self.pacing_until = Some(now + Duration::from_secs(45));
+        }
+        let peak = std::mem::take(&mut self.sample_peak);
+        let count = std::mem::take(&mut self.sample_loaded);
+        let bytes = std::mem::take(&mut self.sample_bytes);
+        self.sample_start = (!self.sent.is_empty()).then_some(now);
+        if (count < 4 || peak < 105) && peak < 180 { return None; }
+        Some(((bytes*8/ms).min(u32::MAX as u64) as u32, peak >= 220))
+    }
+    fn timeout(&mut self, now: Instant) -> bool {
+        if !self.full() || !self.deadline.is_some_and(|d| now >= d) { return false; }
+        self.stalls = self.stalls.saturating_add(1);
+        self.stats.timeouts = self.stats.timeouts.saturating_add(1);
+        self.deadline = Some(now + Duration::from_millis(500));
+        if self.stalls == 1 || self.stalls % 20 == 0 {
+            log::debug!("Burger UDP: credit held, outstanding={} window={} oldest_ms={}",self.sent.len(),self.limit(),self.age(now));
+        }
+        true
+    }
+    fn release(&mut self, now: Instant, mut notify: impl FnMut(usize, Instant)) {
+        if self.full() {
+            self.deadline.get_or_insert(now + Duration::from_millis(500));
+            return;
+        }
+        self.deadline = None;
+        for (display, frame) in self.held.drain() { notify(display,frame); }
+    }
+    fn summary(&mut self, ms: u64, flow: bool, is_kcp: bool) -> String {
+        let mut s = std::mem::take(&mut self.stats);
+        let ms = ms.max(1);
+        let sizes = burger_quantiles(&mut s.sizes);
+        let acks = burger_quantiles(&mut s.receipts);
+        let f = |v: u64| if flow {v.to_string()} else {"na".to_string()};
+        let now = Instant::now();
+        let write = if is_kcp && !s.sizes.is_empty() { s.write.to_string() } else {"na".to_string()};
+        format!("send_fps={} actual_video_kbps={} useful_delivery_kbps={} frame_size_p50/p95/max={sizes} encode_ms_max={} app_queue_ms_max={} kcp_write_ms_max={write} oldest_pending_frame_ms={} outstanding={} pending_bytes={} credit_window={} byte_window={} credit_timeout_count={} receipt_ms_p50/p95/max={acks} oldest_frame_id={}",
+            s.sizes.len() as u64 * 1000/ms,s.bytes*8/ms,f(s.delivered*8/ms),s.encode,s.queue,
+            f(self.age(now)),f(self.sent.len() as u64),f(self.pending_bytes),f(self.limit()),f(self.budget),f(s.timeouts as u64),
+            self.sent.front().map_or_else(|| "na".to_string(),|(_,_,v)|v.id.to_string()))
+    }
+}
+
+''', 'bounded_flight')
+
+    patch('src/server/connection.rs', r'''    fn one_timeout_releases_one_more_frame_per_display() {
+        let t=Instant::now();
+        let mut g=BurgerFlight::default();
+        for _ in 0..g.limit(){g.sent(1,t,t);}
+        assert!(!g.sent(3,t,t));
+        g.release(t+Duration::from_millis(499),|_,_|panic!("early"));
+        let mut ready=Vec::new();
+        g.release(t+Duration::from_millis(500),|d,_|ready.push(d));
+        ready.sort(); assert_eq!(ready,vec![1,3]);
+        assert!(!g.sent(1,t,t+Duration::from_millis(501)));
+        assert!(!g.sent(3,t,t+Duration::from_millis(502)));
+        g.release(t+Duration::from_millis(880),|_,_|panic!("new full window"));
+        g.acknowledge(g.serial,t+Duration::from_millis(940));
+        g.release(t+Duration::from_millis(941),|_,_|ready.push(0));
+        assert_eq!(ready.len(),4);
+        assert!(g.held.is_empty());
+    }
+''',
+          r'''    fn timeouts_do_not_mint_credit() {
+        let t=Instant::now();
+        let mut g=BurgerFlight::default();
+        g.best_ms = Some(12);
+        for _ in 0..6 {g.sent(1,t,t);}
+        for i in 1..=200 {
+            let now = t+Duration::from_millis(i*500);
+            assert!(g.timeout(now));
+            g.release(now, |_,_|panic!("timeout released video"));
+            assert_eq!((g.serial,g.sent.len()),(6,6));
+            assert!(g.full());
+        }
+        g.acknowledge(6,t+Duration::from_secs(101));
+        g.release(t+Duration::from_secs(101), |d,_| assert_eq!(d,1));
+        assert!(g.held.is_empty() && g.sent.is_empty());
+        assert_eq!(g.stats.timeouts,200);
+    }
+    #[test]
+    fn large_frame_blocks_next_capture_and_receipts_are_idempotent() {
+        let t=Instant::now();
+        let mut g=BurgerFlight::default();
+        g.pacing_until = Some(t + Duration::from_secs(10));
+        g.rate(t,760);
+        assert!(!g.push(0,t,t,super::BurgerFrame{bytes:98000,..Default::default()}));
+        assert!(g.full());
+        g.acknowledge(2,t); assert!(g.full());
+        g.acknowledge(1,t); g.acknowledge(1,t);
+        assert_eq!((g.sample_bytes,g.pending_bytes),(98000,0));
+        assert!(!g.full());
+    }
+
+''', 'flight_tests')
+
+    patch('src/server/video_service.rs', r'''    static ref BURGER_CAPTURE_PATH: Mutex<HashMap<usize, u32>> = Default::default();''',
+          r'''    static ref BURGER_CAPTURE_PATH: Mutex<HashMap<usize, u32>> = Default::default();
+    static ref BURGER_CREDIT_CONNECTIONS: Mutex<HashSet<i32>> = Default::default();''', 'credit_connections')
+
+    patch('src/server/video_service.rs', r'''#[inline]
+pub fn burger_capture_fps() -> HashMap<u32, u32> {''',
+          r'''// The legacy three-second fetch watchdog must not create extra encoded
+// frames while a negotiated reliable stream is backpressured.
+#[derive(Default)]
+pub(super) struct BurgerCreditLease(Option<i32>);
+impl BurgerCreditLease {
+    pub(super) fn set(&mut self, id: Option<i32>) {
+        if self.0 == id { return; }
+        let mut ids = BURGER_CREDIT_CONNECTIONS.lock().unwrap();
+        if let Some(old) = self.0.take() { ids.remove(&old); }
+        if let Some(new) = id { ids.insert(new); }
+        self.0 = id;
+    }
+}
+impl Drop for BurgerCreditLease {
+    fn drop(&mut self) { self.set(None); }
+}
+
+#[inline]
+pub fn burger_capture_fps() -> HashMap<u32, u32> {''', 'capture_lease')
+
+    patch('src/server/video_service.rs', r'''            && wait_begin.elapsed().as_millis() < timeout_millis as _''',
+          r'''            && sp.ok()
+            && (wait_begin.elapsed().as_millis() < timeout_millis as u128 || {
+                let live = BURGER_CREDIT_CONNECTIONS.lock().unwrap();
+                frame_controller.send_conn_ids.difference(&fetched_conn_ids).any(|id| live.contains(id))
+            })''', 'keep_credit_while_live')
+
+    patch('src/server/video_service.rs', r'''            vf.burger_encoded_ms = crate::server::burger_media_ms();''',
+          r'''            vf.burger_encoded_ms = crate::server::burger_media_ms();
+            static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            vf.burger_frame_id = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);''', 'frame_id')
+
+    patch('src/server/connection.rs', r'''        let mut burger_flight = BurgerFlight::default();''',
+          r'''        let mut burger_flight = BurgerFlight::default();
+        let mut burger_credit_lease = video_service::BurgerCreditLease::default();
+        let mut burger_tick = time::interval(Duration::from_millis(250));
+        burger_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut burger_sample_at = Instant::now();
+        let mut burger_diag_ready = false;
+        let mut burger_seen_displays = std::collections::HashSet::<usize>::new();
+        let mut burger_capture_last = (0u64,0u64);''', 'flight_tick')
+
+    patch('src/server/connection.rs', r'''            burger_flight.release(Instant::now(), |display, at| {''',
+          r'''            burger_credit_lease.set(flow.then_some(id));
+            burger_flight.release(Instant::now(), |display, at| {''', 'bind_lease')
+
+    patch('src/server/connection.rs', r'''                _ = time::sleep_until(credit_deadline.unwrap_or_else(Instant::now)), if credit_deadline.is_some() => {
+                    continue;
+                }
+                // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
+
+                // Both end an unauthorized connection at once, not on the next timer tick:
+                // told to go to make room, or past the grace for its authorization. Neither
+                // fires once the connection has authorized.
+''',
+          r'''                _ = time::sleep_until(credit_deadline.unwrap_or_else(Instant::now)), if credit_deadline.is_some() => {
+                    if burger_flight.timeout(Instant::now()) && flow && conn.lr.burger_can_repeat_receipt {
+                        let mut query = Message::new();
+                        query.burger_receipt_query = true;
+                        if let Err(e) = conn.stream.send(&query).await {
+                            conn.on_close(&e.to_string(), false).await;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ = burger_tick.tick() => {
+                    let now = Instant::now();
+                    if flow {
+                        if let Some((goodput,severe)) = burger_flight.feedback(now) {
+                            let target = {
+                                let mut qos = video_service::VIDEO_QOS.lock().unwrap();
+                                qos.burger_udp_feedback(id,goodput,severe)
+                            };
+                            if let Some(peer) = &conn.burger_kcp {
+                                peer.burger_pace_video(burger_flight.rate(now,target));
+                            }
+                        }
+                    }
+                    // BURGER_DIAG_TICK
+                }
+''', 'receipt_watchdog')
+
+    patch('src/server/connection.rs', r'''Some((instant, value)) = rx_video.recv() => {''',
+          r'''Some((instant, value)) = rx_video.recv(), if !flow || !burger_flight.full() => {''', 'stop_dequeue')
+
+    patch('src/server/connection.rs', r'''Arc::make_mut(&mut value).burger_video_serial = burger_flight.next();''',
+          r'''let msg = Arc::make_mut(&mut value);
+                        msg.burger_video_serial = burger_flight.next();
+                        if let Some(message::Union::VideoFrame(vf)) = &mut msg.union {
+                            vf.burger_queue_ms = burger_wait_ms;
+                        }''', 'app_queue_time')
+
+    patch('src/server/connection.rs', r'''if controlled && burger_flight.sent(vf.display as usize, instant, burger_write_start) {''',
+          r'''let frame = if controlled || burger_flight.diag {
+                            use base::message_proto::video_frame::Union as Enc;
+                            let payload = match &vf.union {
+                                Some(Enc::Vp9s(b)|Enc::Vp8s(b)|Enc::H264s(b)|Enc::H265s(b)|Enc::Av1s(b)) =>
+                                    b.frames.iter().map(|f| f.data.len() as u64).sum::<u64>(),
+                                _ => 0,
+                            };
+                            BurgerFrame { id:vf.burger_frame_id, bytes:payload,
+                                encode:vf.burger_encoded_ms.saturating_sub(vf.burger_media_ms),
+                                queue:burger_wait_ms as u64, write:burger_write_start.elapsed().as_millis() as u64 }
+                        } else { BurgerFrame::default() };
+                        burger_flight.note(frame);
+                        burger_seen_displays.insert(vf.display as usize);
+                        if controlled && burger_flight.push(vf.display as usize, instant, burger_write_start, frame) {''', 'commit_after_write')
+
+    patch('src/server/connection.rs', r'''kcp.burger_pace_video(target);''',
+          r'''kcp.burger_pace_video(burger_flight.rate(now,target));''', 'first_pressure_rate')
+
+    patch('src/server/connection.rs', r'''kcp.burger_pace_video(pace);''',
+          r'''kcp.burger_pace_video(burger_flight.rate(Instant::now(),pace));''', 'periodic_rate')
+
+    patch('src/client/io_loop.rs', r'''    burger_udp_live: bool,''',
+          r'''    burger_udp_live: bool,
+    burger_last_receipt: u64,''', 'peer_receipt')
+
+    patch('src/client/io_loop.rs', r'''            burger_udp_live: false,''',
+          r'''            burger_udp_live: false,
+            burger_last_receipt: 0,''', 'reset_receipt')
+
+    patch('src/client/io_loop.rs', r'''            if !msg_in.burger_udp_path.is_empty() && msg_in.union.is_none() {''',
+          r'''            if self.burger_udp_live && msg_in.burger_receipt_query && msg_in.union.is_none() {
+                // Never echo a serial supplied by the sender, even on a secured stream.
+                if self.burger_last_receipt != 0 {
+                    let mut receipt = Message::new();
+                    receipt.burger_video_receipt = self.burger_last_receipt;
+                    if peer.send(&receipt).await.is_err() { return false; }
+                }
+                return true;
+            }
+            if !msg_in.burger_udp_path.is_empty() && msg_in.union.is_none() {''', 'answer_with_high_water_mark')
+
+    patch('src/client/io_loop.rs', r'''receipt.burger_video_receipt = msg_in.burger_video_serial;''',
+          r'''self.burger_last_receipt = self.burger_last_receipt.max(msg_in.burger_video_serial);
+                        receipt.burger_video_receipt = self.burger_last_receipt;''', 'ack_monotonic')
+
+    patch('src/server/video_qos.rs', r'''    burger_first_stall: Option<Instant>,''',
+          r'''    burger_first_stall: Option<Instant>,
+    burger_udp_cut: Option<Instant>,
+    burger_udp_capacity: Option<(Instant,u32)>,''', 'udp_state')
+
+    patch('src/server/video_qos.rs', r'''            viewer.delay.burger_first_stall = None;''',
+          r'''            viewer.delay.burger_first_stall = None;
+            viewer.delay.burger_udp_cut = None;
+            viewer.delay.burger_udp_capacity = None;''', 'reset_pressure')
+
+    patch('src/server/video_qos.rs', r'''    pub fn burger_delivery_feedback(&mut self, id: i32, stall_ms: u32) {''',
+          r'''    fn burger_udp_age(&self) -> Option<Duration> {
+        self.users.values().filter_map(|u| u.delay.burger_udp_cut)
+            .map(|t| self.since(t)).min()
+    }
+
+    // Input is confirmed encoded payload, never socket bytes or retransmits.
+    // This is only called with measured queue pressure on an authenticated stream.
+    pub fn burger_udp_feedback(&mut self, id: i32, useful: u32, severe: bool) -> u32 {
+        let current = self.bitrate();
+        if current == 0 || !self.in_vbr_state() || self.displays.is_empty()
+            || !self.users.contains_key(&id)
+            || self.burger_udp_age().is_some_and(|age| age < Duration::from_millis(450)) {
+            return current;
+        }
+        let now = self.now();
+        // ACK compression and reverse-path stalls can make one sample arbitrarily
+        // small. Keep a short-lived delivered-rate peak to avoid ratcheting quality
+        // down on each delayed ACK. Expire it on a sustained lower capacity.
+        let d = &mut self.users.get_mut(&id).unwrap().delay;
+        let peak = d.burger_udp_capacity.filter(|(t,_)|
+            now.saturating_duration_since(*t) < Duration::from_secs(6));
+        let observed = useful.min(current.saturating_mul(5)/4);
+        if observed > 0 && peak.map_or(true, |(_,cap)| observed>cap) {
+            d.burger_udp_capacity = Some((now,observed));
+        }
+        let capacity = observed.max(peak.map_or(0, |(_,cap)|cap));
+        if useful < current/12 && d.burger_udp_cut.is_some_and(|at|
+            now.saturating_duration_since(at) < Duration::from_secs(3)) {return current;}
+        let factor = if capacity == 0 {
+            if severe {0.58} else {0.82}
+        } else {
+            let estimate = 0.76 * capacity as f32 / current as f32;
+            if estimate >= 0.97 && peak.is_some() {return current;}
+            estimate.clamp(if severe {0.48} else {0.60}, if severe {0.84} else {0.94})
+        };
+        let old = self.ratio;
+        let next = (old*factor).max(BR_MIN_HIGH_RESOLUTION);
+        self.users.get_mut(&id).unwrap().delay.burger_udp_cut = Some(now);
+        self.burger_trial = None;
+        if next >= old { return current; }
+        self.ratio = next;
+        self.adjust_ratio_instant = now;
+        let requested = (current as f32 * next / old).round() as u32;
+        log::debug!("Burger UDP pressure: useful_kbps={useful} target_before={current} requested_kbps={requested} severe={severe}");
+        requested
+    }
+
+    pub fn burger_delivery_feedback(&mut self, id: i32, stall_ms: u32) {''', 'adaptive_rate')
+
+    patch('src/server/video_qos.rs', r'''    pub fn burger_delivery_feedback(&mut self, id: i32, stall_ms: u32) {''',
+          r'''    pub fn burger_delivery_feedback(&mut self, id: i32, stall_ms: u32) {
+        if self.burger_udp_age().is_some_and(|a| a < Duration::from_secs(8)) { return; }''', 'no_duplicate_trial')
+
+    patch('src/server/video_qos.rs', r'''    fn min_ratio(&self) -> f32 {''',
+          r'''    fn min_ratio(&self) -> f32 {
+        if self.burger_udp_age().is_some() { return BR_MIN_HIGH_RESOLUTION; }''', 'pressure_floor')
+
+    patch('src/server/video_qos.rs', r'''        self.ratio = v.clamp(min, max);''',
+          r'''        if let Some(age) = self.burger_udp_age() {
+            if age < Duration::from_secs(6) { v = v.min(current_ratio); }
+            else if age < Duration::from_secs(30) { v = v.min(current_ratio*1.045); }
+        }
+        self.ratio = v.clamp(min, max);''', 'gentle_recovery')
+
+    patch('src/server/video_qos.rs', r'''    #[test]
+    fn burger_delivery_requires_repeated_live_feedback_from_one_viewer()''',
+          r'''    #[test]
+    fn burger_udp_goodput_not_wire_rate_and_hysteresis() {
+        let mut q = burger_delivery_session();
+        let mut rate = 3412;
+        for _ in 0..2 {
+            q.store_bitrate(rate);
+            rate = q.burger_udp_feedback(1,1000,true);
+            q.advance_ms(510);
+        }
+        assert!((600..=800).contains(&rate), "{rate}");
+        q.store_bitrate(rate);
+        let reduced = q.ratio();
+        q.adjust_ratio(true);
+        assert!(q.ratio() <= reduced);
+        q.abr_config = false;
+        assert_eq!(q.burger_udp_feedback(1,0,true),rate);
+        assert_eq!(q.ratio(),reduced);
+    }
+
+    #[test]
+    fn burger_delivery_requires_repeated_live_feedback_from_one_viewer()''', 'adaptive_test')
+
+    patch('src/client/io_loop.rs', r'''#[derive(Default)]
+struct BurgerDelivery {''',
+          r'''#[derive(Default)]
+struct BurgerViewStats {
+    received: u64, decoded: u64, submitted: u64, suppressed: u64,
+    decode: u64, submit: u64, queue: u64, receipt: u64,
+    arrivals: std::collections::BTreeMap<u64,(std::time::Instant,u64)>,
+}
+#[derive(Default)]
+struct BurgerView {
+    enabled: std::sync::atomic::AtomicBool,
+    inner: std::sync::Mutex<BurgerViewStats>,
+}
+impl BurgerView {
+    fn incoming(&self, id: u64, at: std::time::Instant, ack: u64, gap: u64, source: u64, encoded: u64, queue: u32, bytes: usize) {
+        if !self.enabled.load(Ordering::Relaxed) { return; }
+        let extra = gap.saturating_sub(source.max(encoded));
+        let worst = gap.max(ack).max(queue as u64);
+        {
+            let mut v = self.inner.lock().unwrap();
+            v.received += 1;
+            v.receipt = v.receipt.max(ack);
+            if id > 0 {
+                if v.arrivals.len() >= 256 {v.arrivals.pop_first();}
+                v.arrivals.insert(id,(at,worst));
+            }
+        }
+        if worst >= 100 {
+            let tier = if worst >= 500 {500} else if worst >= 300 {300} else {100};
+            log::info!("BurgerTrace receive frame_id={id} tier_ms={tier} message_bytes={bytes} source_gap_ms={source} encoded_gap_ms={encoded} arrival_gap_ms={gap} extra_ms={extra} host_queue_ms={queue} receipt_write_ms={ack} udp_frame_ms=na");
+        }
+    }
+    fn decoded(&self, id: u64, start: std::time::Instant, decoded: std::time::Instant, submitted: bool) {
+        if !self.enabled.load(Ordering::Relaxed) { return; }
+        let decode = decoded.saturating_duration_since(start).as_millis() as u64;
+        let submit = decoded.elapsed().as_millis() as u64;
+        let mut v = self.inner.lock().unwrap();
+        let matched = v.arrivals.remove(&id);
+        let wait = matched.map(|(arrival,_)|start.saturating_duration_since(arrival).as_millis() as u64);
+        v.decoded += 1;
+        if submitted {v.submitted += 1;} else {v.suppressed += 1;}
+        v.decode = v.decode.max(decode);
+        v.queue = v.queue.max(wait.unwrap_or(0));
+        v.submit = v.submit.max(submit);
+        drop(v);
+        let worst = matched.map_or(0,|(_,t)| t).max(wait.unwrap_or(0)).max(decode).max(submit);
+        if worst >= 100 {
+            let tier = if worst >= 500 {500} else if worst >= 300 {300} else {100};
+            let wait = wait.map_or_else(||"na".to_string(),|v|v.to_string());
+            log::info!("BurgerTrace decode frame_id={id} tier_ms={tier} receive_to_decode_ms={wait} decode_ms={decode} submitted={submitted} submit_ms={submit} scanout_ms=na");
+        }
+    }
+    fn sample(&self, ms: u64) -> String {
+        let mut v = self.inner.lock().unwrap();
+        let mut s = std::mem::take(&mut *v);
+        v.arrivals = std::mem::take(&mut s.arrivals);
+        let fps = |n: u64| n * 1000 / ms.max(1);
+        format!("receive_fps={} decode_fps={} render_submit_fps={} render_fps=na coalesced={} receive_to_decode_max_ms={} decode_max_ms={} submit_max_ms={} receipt_write_max_ms={}",
+            fps(s.received),fps(s.decoded),fps(s.submitted),s.suppressed,s.queue,s.decode,s.submit,s.receipt)
+    }
+}
+
+#[derive(Default)]
+struct BurgerDelivery {''', 'view_stats')
+
+    patch('src/client/io_loop.rs', r'''    burger_last_receipt: u64,''',
+          r'''    burger_last_receipt: u64,
+    burger_view: Arc<BurgerView>,''', 'view_instance')
+
+    patch('src/client/io_loop.rs', r'''            burger_last_receipt: 0,''',
+          r'''            burger_last_receipt: 0,
+            burger_view: Default::default(),''', 'view_init')
+
+    patch('src/client/io_loop.rs', r'''    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {''',
+          r'''    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
+        let burger_received_at = std::time::Instant::now();''', 'start_of_message')
+
+    patch('src/client/io_loop.rs', r'''                    if self.burger_udp_live && msg_in.burger_video_serial != 0 {''',
+          r'''                    let mut burger_receipt_write = 0u64;
+                    if self.burger_udp_live && msg_in.burger_video_serial != 0 {''', 'time_ack')
+
+    patch('src/client/io_loop.rs', r'''                        receipt.burger_video_receipt = self.burger_last_receipt;''',
+          r'''                        receipt.burger_video_receipt = self.burger_last_receipt;
+                        let ack_start = std::time::Instant::now();''', 'ack_clock')
+
+    patch('src/client/io_loop.rs', r'''                    }
+                    if !self.first_frame {
+                        self.first_frame = true;''',
+          r'''                        burger_receipt_write = ack_start.elapsed().as_millis() as u64;
+                    }
+                    if !self.first_frame {
+                        self.first_frame = true;''', 'ack_cost')
+
+    patch('src/client/io_loop.rs', r'''                    let incoming = Instant::now();
+                    let previous = thread.burger_last_recv.replace(incoming);''',
+          r'''                    let incoming = Instant::from_std(burger_received_at);
+                    let previous = thread.burger_last_recv.replace(incoming);''', 'stamp_before_receipt')
+
+    patch('src/client/io_loop.rs', r'''                    thread.burger_delivery.observe(incoming, gap, vf.burger_media_ms, vf.burger_encoded_ms, display);''',
+          r'''                    self.burger_view.incoming(vf.burger_frame_id, burger_received_at, burger_receipt_write, gap,
+                        vf.burger_media_ms.saturating_sub(thread.burger_delivery.media),
+                        vf.burger_encoded_ms.saturating_sub(thread.burger_delivery.encoded), vf.burger_queue_ms, data.len());
+                    thread.burger_delivery.observe(incoming, gap, vf.burger_media_ms, vf.burger_encoded_ms, display);''', 'incoming_sample')
+
+    patch('src/client.rs', r'''F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,''',
+          r'''F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool, u64, std::time::Instant) + Send,''', 'thread_timing')
+
+    patch('src/client.rs', r'''                            let burger_stamp = vf.burger_media_ms;''',
+          r'''                            let burger_stamp = vf.burger_media_ms;
+                            let burger_id = vf.burger_frame_id;''', 'thread_frame_id')
+
+    patch('src/client.rs', r'''                                        handler.texture.texture,
+                                        pixelbuffer,''',
+          r'''                                        handler.texture.texture,
+                                        pixelbuffer,
+                                        burger_id, start,''', 'pass_frame_id')
+
+    patch('src/client/io_loop.rs', r'''        crate::client::start_video_thread(''',
+          r'''        let burger_view = self.burger_view.clone();
+        crate::client::start_video_thread(''', 'view_handle')
+
+    patch('src/client/io_loop.rs', r'''                  pixelbuffer: bool| {
+                let depth = burst_queue.read().unwrap().len();''',
+          r'''                  pixelbuffer: bool, id: u64, start: std::time::Instant| {
+                let decoded = std::time::Instant::now();
+                let depth = burst_queue.read().unwrap().len();''', 'after_decode')
+
+    patch('src/client/io_loop.rs', r'''let Some(wait) = burger_present.plan(Instant::now(), burger_last_frame, depth)
+                    else { return; };''',
+          r'''let Some(wait) = burger_present.plan(Instant::now(), burger_last_frame, depth)
+                    else { burger_view.decoded(id,start,decoded,false); return; };''', 'coalesced_decode')
+
+    patch('src/client/io_loop.rs', r'''                    handler.on_texture(display, _texture);
+                }''',
+          r'''                    handler.on_texture(display, _texture);
+                }
+                burger_view.decoded(id,start,decoded,pixelbuffer || cfg!(all(feature="vram",feature="flutter")));''', 'submitted')
+
+    patch('src/client/io_loop.rs', r'''if !active || !(24..=1000).contains(&gap) { return; }''',
+          r'''if gap < 24 || (!active && !(gap >= 300 && source <= 48 && sent <= 60 && old_encoded != 0)) { return; }''', 'long_arrival_gap')
+
+    patch('src/client/io_loop.rs', r'''if elapsed >= Duration::from_millis(8) { return Some(Duration::ZERO); }''',
+          r'''if elapsed >= Duration::from_millis(24) { return Some(Duration::ZERO); }''', 'recovery_bound')
+
+    patch('src/client/io_loop.rs', r'''        if elapsed >= burst.spacing { return Some(Duration::ZERO); }''',
+          r'''        if elapsed >= burst.spacing && !(queued > 0 && burst.severe) { return Some(Duration::ZERO); }''', 'severe_coalesce')
+
+    patch('src/client/io_loop.rs', r'''    tail_available: bool,''',
+          r'''    tail_available: bool,
+    severe: bool,''', 'severe_flag')
+
+    patch('src/client/io_loop.rs', r'''tail_available: early,''',
+          r'''tail_available: early, severe: extra >= 300,''', 'severe_tier')
+
+    patch('src/client/io_loop.rs', r'''    #[test]
+    fn late_burst_keeps_first_and_last_and_stops_coalescing()''',
+          r'''    #[test]
+    fn second_long_burst_decodes_references_and_submits_tail() {
+        let t = Instant::now();
+        let mut d = flowing(t);
+        d.observe(t,1252,1056,1060,0);
+        assert_eq!(d.pending_ms,1245);
+        assert!(!d.present.should_present(t+Duration::from_millis(13),Some(t),3));
+        assert!(d.present.should_present(t+Duration::from_millis(13),Some(t),0));
+        assert!(d.present.should_present(t+Duration::from_millis(25),Some(t),3));
+    }
+
+    #[test]
+    fn late_burst_keeps_first_and_last_and_stops_coalescing()''', 'long_gap_test')
+
+    patch('src/kcp_stream.rs', r'''pub struct KcpStream {''',
+          r'''pub(crate) fn burger_diagnostics() -> bool {
+    if std::env::var_os("BURGER_STREAM_DIAG").is_some_and(|v| v == "1") {return true;}
+    #[cfg(windows)]
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        return std::path::PathBuf::from(pd).join("BurgerRemote").join("stream-diagnostics.on").is_file();
+    }
+    false
+}
+
+pub struct KcpStream {''', 'diagnostic_switch')
+
+    patch('src/server.rs', r'''    pub is_kcp: bool,''',
+          r'''    pub is_kcp: bool,
+    pub burger_relay_path: bool,
+    pub burger_native_path: Option<std::sync::Arc<std::sync::Mutex<crate::kcp_stream::KcpStream>>>,''', 'native_metrics')
+
+    patch('src/server.rs', r'''    create_tcp_connection(server, stream, peer_addr, secure, meta).await?;''',
+          r'''    let mut meta = meta;
+    meta.burger_relay_path = true;
+    create_tcp_connection(server, stream, peer_addr, secure, meta).await?;''', 'mark_relay')
+
+    patch('src/rendezvous_mediator.rs', r'''        meta.is_kcp = true;''',
+          r'''        meta.is_kcp = true;
+        meta.burger_native_path = Some(std::sync::Arc::new(std::sync::Mutex::new(stream.0)));''', 'native_kcp_guard')
+
+    patch('src/server/connection.rs', r'''            mut is_kcp,''',
+          r'''            mut is_kcp,
+            burger_relay_path, burger_native_path,''', 'initial_route')
+
+    patch('src/server/video_service.rs', r'''#[inline]
+pub fn burger_capture_fps() -> HashMap<u32, u32> {''',
+          r'''use std::sync::atomic::AtomicU64 as BurgerCount;
+const BURGER_COUNTERS: (BurgerCount,BurgerCount) = (BurgerCount::new(0),BurgerCount::new(0));
+static BURGER_FRAMES: [(BurgerCount,BurgerCount);64] = [BURGER_COUNTERS;64];
+pub(super) fn burger_totals(displays: &HashSet<usize>) -> Option<(u64,u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if displays.is_empty() { return None; }
+    let mut total = (0,0);
+    for &n in displays {
+        let pair = BURGER_FRAMES.get(n)?;
+        total.0 += pair.0.load(Relaxed);
+        total.1 += pair.1.load(Relaxed);
+    }
+    Some(total)
+}
+
+#[inline]
+pub fn burger_capture_fps() -> HashMap<u32, u32> {''', 'display_totals')
+
+    patch('src/server/video_service.rs', r'''burger_capture_counter += 1;''',
+          r'''burger_capture_counter += 1;
+                    if let Some(pair) = BURGER_FRAMES.get(display_idx) {
+                        pair.0.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    }''', 'capture_count')
+
+    patch('src/server/video_service.rs', r'''            vf.burger_encoded_ms = crate::server::burger_media_ms();''',
+          r'''            vf.burger_encoded_ms = crate::server::burger_media_ms();
+            if let Some(pair) = BURGER_FRAMES.get(display as usize) {
+                pair.1.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            }''', 'encode_count')
+
+    patch('src/server/connection.rs', r'''let mut burger_capture_last = (0u64,0u64);''',
+          r'''let mut burger_capture_last: Option<(u64,u64)> = None;''', 'display_init')
+
+    patch('src/server/connection.rs', r'''burger_seen_displays.insert(vf.display as usize);''',
+          r'''if burger_seen_displays.insert(vf.display as usize) {burger_capture_last = None;}''', 'display_reset')
+
+    patch('src/server/connection.rs', r'''                    // BURGER_DIAG_TICK''',
+          r'''                    if conn.authorized && (now.duration_since(burger_sample_at) >= Duration::from_millis(980) || !burger_diag_ready) {
+                        let enabled = crate::kcp_stream::burger_diagnostics();
+                        let ms = now.duration_since(burger_sample_at).as_millis().max(1) as u64;
+                        burger_sample_at = now;
+                        burger_diag_ready = true;
+                        if enabled {
+                            let stats = burger_flight.summary(ms,flow,is_kcp);
+                            let path = if burger_relay_path {"relay"} else {"direct"};
+                            let wire = if let Some(k) = &conn.burger_kcp { k.burger_summary(ms) }
+                                else if let Some(k) = &burger_native_path { k.lock().unwrap().burger_summary(ms) }
+                                else {
+                                    let protocol = match &*conn.stream {
+                                        Stream::Tcp(_) => "TCP", Stream::WebRTC(_) => "WebRTC", Stream::WebSocket(_) => "WebSocket",
+                                    };
+                                    format!("protocol={protocol} interface=na actual_udp_kbps=na")
+                                };
+                            let totals = video_service::burger_totals(&burger_seen_displays);
+                            let (cap,enc) = match (totals,burger_capture_last) {
+                                (Some((a,b)),Some((x,y))) => ((a.saturating_sub(x)*1000/ms).to_string(),(b.saturating_sub(y)*1000/ms).to_string()),
+                                _ => ("na".into(),"na".into()),
+                            };
+                            burger_capture_last = totals;
+                            let target = video_service::VIDEO_QOS.lock().unwrap().bitrate();
+                            if burger_flight.diag {
+                                log::info!("BurgerStats host sample_ms={ms} path={path} capture_fps={cap} encode_fps={enc} target_video_kbps={target} {stats} {wire}");
+                            }
+                        }
+                        burger_flight.diag = enabled;
+                    }''', 'report_server')
+
+    patch('src/client/io_loop.rs', r'''                let mut fps_instant = Instant::now();''',
+          r'''                let mut fps_instant = Instant::now();
+                let mut burger_diag_at = Instant::now();''', 'report_start')
+
+    patch('src/client/io_loop.rs', r'''                        _ = status_timer.tick() => {''',
+          r'''                        _ = status_timer.tick() => {
+                            let diag_ms = burger_diag_at.elapsed().as_millis() as u64;
+                            let enabled = crate::kcp_stream::burger_diagnostics();
+                            let was = self.burger_view.enabled.swap(enabled, Ordering::Relaxed);
+                            if enabled && (diag_ms >= 700 || !was) {
+                                let stats = self.burger_view.sample(diag_ms);
+                                let path = if direct {"direct"} else {"relay"};
+                                let wire = if let Some(k) = kcp.as_ref() {k.burger_summary(diag_ms)}
+                                    else {format!("protocol={stream_type} interface=na actual_udp_kbps=na")};
+                                if was {
+                                    log::info!("BurgerStats viewer sample_ms={diag_ms} path={path} {stats} {wire}");
+                                }
+                                burger_diag_at = Instant::now();
+                            }''', 'report_viewer')
+
+    patch('src/client/io_loop.rs', r'''    pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {''',
+          r'''    pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
+        self.burger_last_receipt = 0;
+        self.burger_udp_live = false;
+        self.burger_view = Default::default();''', 'session_boundary')
 
 
 def apply_burger_pacing() -> None:
