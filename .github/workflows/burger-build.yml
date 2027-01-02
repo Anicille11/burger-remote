@@ -12,6 +12,7 @@ on:
           - all
           - windows
           - android
+          - gpui-check
           - ios
       ios_runner:
         description: "Mac image for iOS builds only"
@@ -38,7 +39,48 @@ env:
   NDK_VERSION: "r28c"
 
 jobs:
+  gpui-android-check:
+    if: inputs.targets == 'gpui-check'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Prepare GPUI Android sources
+        run: |
+          python3 -c "from scripts.apply_burger_custom import generate_mobile_gpui; generate_mobile_gpui()"
+          git init -q gpui-mobile
+          git -C gpui-mobile fetch -q --depth 1 https://github.com/itsbalamurali/gpui-mobile.git 247d46235e3f5b09db8ef69c216d5ce3b354ce4e
+          git -C gpui-mobile checkout --detach FETCH_HEAD
+          test "$(git -C gpui-mobile rev-parse HEAD)" = 247d46235e3f5b09db8ef69c216d5ce3b354ce4e
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: burger-android-gpui
+          shared-key: burger-mobile-gpui-030
+          cache-on-failure: 'true'
+      - name: Build and link Android GPUI arm64
+        working-directory: burger-android-gpui
+        run: |
+          export PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          export CC_aarch64_linux_android=aarch64-linux-android26-clang
+          export CXX_aarch64_linux_android=aarch64-linux-android26-clang++
+          export AR_aarch64_linux_android=llvm-ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android26-clang
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--no-undefined"
+          cargo check --target aarch64-linux-android --locked
+          cargo build --target aarch64-linux-android --locked
+          file target/aarch64-linux-android/debug/libburger_gpui_android.so
+          readelf --dyn-syms --wide target/aarch64-linux-android/debug/libburger_gpui_android.so | grep Java_com_carriez_flutter_1hbb_MainActivity_gpui
+
   generate-bridge:
+    if: inputs.targets != 'gpui-check'
     name: Generate flutter-rust-bridge (3.22.3)
     runs-on: ubuntu-22.04
     steps:
