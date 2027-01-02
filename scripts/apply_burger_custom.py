@@ -2034,8 +2034,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.25").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "93").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.27").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "95").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3463,11 +3463,372 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_monitor_startup()
     apply_burger_windows_direct_route()
     apply_burger_tcp_backpressure()
+    apply_burger_transport_flow()
     apply_burger_portable_update(update_base_url)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_burger_transport_flow() -> None:
+    """Keep desktop TCP input live and pace the producer against real writes."""
+    def patch(path: str, old: str, new: str, label: str) -> None:
+        replace_exact(pathlib.Path(path), old, new, "burger_transport_" + label)
+
+    patch("libs/hbb_common/src/tcp.rs", r'''        let mut msg = msg;
+        if let Some(key) = self.2.as_mut() {
+            msg = key.enc(&msg);
+        }
+        self.send_bytes(bytes::Bytes::from(msg)).await?;
+        Ok(())''',
+          r'''        let bytes = self.burger_wire_bytes(msg);
+        self.send_bytes(bytes).await
+    }
+
+    #[inline]
+    fn burger_wire_bytes(&mut self, msg: Vec<u8>) -> Bytes {
+        let mut msg = msg;
+        if let Some(key) = self.2.as_mut() {
+            msg = key.enc(&msg);
+        }
+        Bytes::from(msg)
+    }
+
+    // One ordered sink and the same serializer as send(). No background queue,
+    // no retry of an already accepted packet and no cancellation of a partial write.
+    #[cfg(windows)]
+    pub async fn burger_feed_video(&mut self, msg: &impl Message) -> ResultType<()> {
+        let bytes = self.burger_wire_bytes(msg.write_to_bytes()?);
+        self.0.feed(bytes).await?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub async fn burger_flush_or_input(&mut self) -> io::Result<Option<BytesMut>> {
+        use std::future::{poll_fn, Future};
+        poll_fn(|cx| {
+            // Drive output first on every wake even when input floods the connection.
+            if let Poll::Ready(result) = self.0.poll_flush_unpin(cx) {
+                return Poll::Ready(result.map(|_| None));
+            }
+            // Both partial reads and the unsent tail are owned by Framed. next()
+            // completes decoding in the same poll that consumes a whole message.
+            match std::pin::pin!(self.next()).poll(cx) {
+                Poll::Ready(Some(result)) => Poll::Ready(result.map(Some)),
+                Poll::Ready(None) => Poll::Ready(Err(Error::new(ErrorKind::UnexpectedEof, "Reset by the peer"))),
+                Poll::Pending => Poll::Pending,
+            }
+        }).await''', "duplex_sink")
+
+    patch("src/server/connection.rs", r'''    async fn on_message(&mut self, msg: Message) -> bool {''',
+          r'''    // While the video writer is backpressured, continue to process peer input
+    // through the regular permission checks. Do not admit another video packet.
+    #[cfg(windows)]
+    async fn burger_write_desktop(&mut self, value: &Message, last_recv: &mut Instant) -> ResultType<bool> {
+        let Stream::Tcp(socket) = &mut *self.stream else { unreachable!() };
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(SEND_TIMEOUT_VIDEO);
+        time::timeout_at(deadline, socket.burger_feed_video(value)).await??;
+        let mut received = 0u32;
+        loop {
+            let Stream::Tcp(socket) = &mut *self.stream else { unreachable!() };
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Video send timeout").into());
+            }
+            let Some(bytes) = time::timeout_at(deadline, socket.burger_flush_or_input()).await?? else {
+                if received > 0 && started.elapsed() >= Duration::from_millis(80) {
+                    log::debug!("Burger TCP duplex: serviced={received} write_ms={}", started.elapsed().as_millis());
+                }
+                return Ok(true);
+            };
+            *last_recv = Instant::now();
+            if let Some(t) = self.session_last_recv_time.as_ref() {
+                *t.lock().unwrap() = Instant::now();
+            }
+            if let Ok(msg) = Message::parse_from_bytes(&bytes) {
+                if !self.on_message(msg).await {
+                    return Ok(false);
+                }
+                received = received.saturating_add(1);
+            }
+        }
+    }
+
+    async fn on_message(&mut self, msg: Message) -> bool {''', "desktop_writer")
+
+    patch("src/server/connection.rs", r'''                    if !conn.video_ack_required {
+                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                        }
+                    }
+                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
+                    }''',
+          r'''                    #[cfg(windows)]
+                    let duplex = !is_kcp && conn.is_authed_remote_conn()
+                        && matches!(&*conn.stream, Stream::Tcp(t) if t.0.get_ref().0.as_ref().burger_tcp().is_some());
+                    #[cfg(not(windows))]
+                    let duplex = false;
+                    let local_ack = !conn.video_ack_required;
+                    let notify = || {
+                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                        }
+                    };
+                    if local_ack && !duplex { notify(); }
+                    #[cfg(windows)]
+                    let sent = if duplex {
+                        conn.burger_write_desktop(&value, &mut last_recv_time).await
+                    } else {
+                        conn.stream.send(&value as &Message).await.map(|_| true)
+                    };
+                    #[cfg(not(windows))]
+                    let sent = conn.stream.send(&value as &Message).await.map(|_| true);
+                    match sent {
+                        Err(err) => {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
+                        Ok(false) => break,
+                        Ok(true) => {}
+                    }
+                    // Capture the next desktop *after* this flush. With a slow receiver,
+                    // a frame captured at dequeue would already be obsolete by then.
+                    if local_ack && duplex { notify(); }''', "ack_after_flush")
+
+    patch("src/server/connection.rs", r'''                        #[cfg(windows)]
+                        if !is_kcp && ms >= 80 && !burger_pressure_seen
+                            && burger_previous_tcp.is_some()
+                            && burger_last_pressure_read.map_or(true, |t| t.elapsed() >= Duration::from_millis(250))
+                        {
+                            burger_last_pressure_read = Some(Instant::now());
+                            if let Some((out, resent, _, _)) = burger_tcp_info(conn.stream) {
+                                let ppm = burger_retrans_ppm(burger_previous_tcp, Some((out, resent)));
+                                burger_pressure_seen = video_service::VIDEO_QOS.lock().unwrap()
+                                    .burger_tcp_backpressure(id, ppm, ms);
+                            }
+                        }''',
+          r'''                        #[cfg(windows)]
+                        if duplex && ms >= 80 {
+                            let mut ppm = None;
+                            if !burger_pressure_seen && burger_previous_tcp.is_some()
+                                && burger_last_pressure_read.map_or(true, |t| t.elapsed() >= Duration::from_millis(250))
+                            {
+                                burger_last_pressure_read = Some(Instant::now());
+                                if let Some((out, resent, _, _)) = burger_tcp_info(conn.stream) {
+                                    ppm = burger_retrans_ppm(burger_previous_tcp, Some((out, resent)));
+                                }
+                            }
+                            let mut qos = video_service::VIDEO_QOS.lock().unwrap();
+                            if !burger_pressure_seen && qos.burger_tcp_backpressure(id, ppm, ms) {
+                                burger_pressure_seen = true;
+                            } else if qos.burger_completed_write(id, ms) {
+                                burger_pressure_seen = true;
+                            }
+                        }''', "distinct_writes")
+
+    patch("src/server/video_qos.rs", r'''    burger_first_stall: Option<Instant>,''',
+          r'''    burger_first_stall: Option<Instant>,
+    #[cfg(any(windows, test))]
+    burger_slow_write: Option<(Instant, u32)>,''', "track_per_viewer")
+
+    patch("src/server/video_qos.rs", r'''    pub fn burger_tcp_backpressure(&mut self, id: i32, ppm: Option<u32>, write_ms: u32) -> bool {
+        let Some(ppm) = ppm else { return false };
+        if write_ms < 80 || ppm < 50_000 || !self.users.contains_key(&id)
+            || !self.can_reduce_bitrate()
+            || self.since(self.adjust_ratio_instant) < Duration::from_millis(1000)
+        {
+            return false;
+        }
+        let factor = if write_ms >= 200 && ppm >= 100_000 { 0.55 } else { 0.78 };''',
+          r'''    pub fn burger_tcp_backpressure(&mut self, id: i32, ppm: Option<u32>, write_ms: u32) -> bool {
+        let Some(ppm) = ppm else { return false };
+        if write_ms < 80 || ppm < 50_000 { return false; }
+        let factor = if write_ms >= 200 && ppm >= 100_000 { 0.55 } else { 0.78 };
+        self.burger_cut_transport(id, write_ms, Some(ppm), factor)
+    }
+
+    // Only actual, distinct writes enter this path. The 1s probe replays the
+    // peak for a whole interval and must never count it as a second write.
+    #[cfg(any(windows, test))]
+    pub fn burger_completed_write(&mut self, id: i32, ms: u32) -> bool {
+        if ms < 80 || !self.can_reduce_bitrate() { return false; }
+        let now = self.now();
+        let Some(user) = self.users.get_mut(&id) else { return false };
+        let Some((first, prev)) = user.delay.burger_slow_write.replace((now, ms)) else {
+            return false;
+        };
+        if now.saturating_duration_since(first) > Duration::from_secs(8) || prev.max(ms) < 160 {
+            return false;
+        }
+        let factor = if prev.min(ms) >= 300 { 0.65 } else { 0.80 };
+        self.burger_cut_transport(id, ms, None, factor)
+    }
+
+    #[cfg(any(windows, test))]
+    fn burger_cut_transport(&mut self, id: i32, write_ms: u32, ppm: Option<u32>, factor: f32) -> bool {
+        if !self.users.contains_key(&id) || !self.can_reduce_bitrate()
+            || self.since(self.adjust_ratio_instant) < Duration::from_millis(1000)
+        {
+            return false;
+        }''', "adapt_tcp")
+
+    patch("src/server/video_qos.rs", r'''        log::debug!("Burger TCP pressure: write_ms={write_ms} retrans_ppm={ppm} ratio={next:.3}");''',
+          r'''        for viewer in self.users.values_mut() {
+            viewer.delay.burger_slow_write = None;
+        }
+        log::debug!("Burger TCP pressure: write_ms={write_ms} retrans_ppm={ppm:?} ratio={next:.3}");''', "reset_writes")
+
+    patch("src/server/video_qos.rs", r'''    fn burger_blocked_tcp_needs_two_signals_and_respects_the_user() {''',
+          r'''    fn burger_independent_tcp_writes_only() {
+        let mut q = burger_delivery_session();
+        q.advance_ms(1000);
+        q.users.insert(2, UserData::default());
+        let base = q.ratio();
+        assert!(!q.burger_completed_write(1, 1099));
+        assert!(!q.burger_tcp_backpressure(1, None, 1099));
+        assert!(!q.burger_completed_write(2, 754));
+        assert!(!q.burger_completed_write(1, 79));
+        assert!(!q.burger_completed_write(99, 500));
+        assert_eq!(base, q.ratio());
+        q.advance_ms(4000);
+        assert!(q.burger_completed_write(1, 754));
+        assert_eq!(base * 0.65, q.ratio());
+        assert_eq!(q.fps(), FPS);
+        assert!(!q.burger_completed_write(2, 451));
+        assert!(!q.burger_tcp_backpressure(2, Some(200_000), 451));
+        q.advance_ms(8100);
+        assert!(!q.burger_completed_write(2, 151));
+        assert!(!q.burger_completed_write(2, 84));
+        assert!(q.burger_completed_write(2, 168));
+    }
+
+    #[test]
+    fn burger_slow_writes_respect_abr_and_floor() {
+        let mut q = burger_delivery_session();
+        q.advance_ms(1000);
+        let base = q.ratio();
+        q.abr_config = false;
+        for _ in 0..3 { assert!(!q.burger_completed_write(1, 725)); }
+        q.abr_config = true;
+        q.set_support_changing_quality("d", false);
+        for _ in 0..3 { assert!(!q.burger_completed_write(1, 725)); }
+        q.set_support_changing_quality("d", true);
+        assert_eq!(base, q.ratio());
+        assert!(!q.burger_completed_write(1, 725));
+        for _ in 0..25 {
+            q.advance_ms(1001);
+            q.burger_completed_write(1, 320);
+            assert!(q.ratio() >= q.min_ratio());
+        }
+        assert!(!q.can_reduce_bitrate());
+    }
+
+    #[test]
+    fn burger_blocked_tcp_needs_two_signals_and_respects_the_user() {''', "qos_tests")
+
+    patch("src/server/video_service.rs", r'''        // On direct connections the writer may already have taken this frame.
+        // Consume ready acknowledgements without entering the runtime in that case.
+        if let Ok(mut ready) = receiver.try_lock() {
+            while let Ok((id, _)) = ready.try_recv() {
+                if self.send_conn_ids.contains(&id) {
+                    fetched_conn_ids.insert(id);
+                }
+            }
+            if fetched_conn_ids.len() >= self.send_conn_ids.len() {
+                return;
+            }
+        }
+        self.rt.block_on(async {
+            let mut receiver_guard = receiver.lock().await;
+            match hbb_common::tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
+                Err(_) => {}
+                Ok(Some((id, instant))) => {
+                    if let Some(tm) = instant {
+                        log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                    }
+                    fetched_conn_ids.insert(id);
+                }
+                Ok(None) => {}
+            }
+            while !receiver_guard.is_empty() {
+                if let Some((id, instant)) = receiver_guard.recv().await {
+                    if let Some(tm) = instant {
+                        log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                    }
+                    fetched_conn_ids.insert(id);
+                }
+            }''',
+          r'''        let mut account = |id: i32, sent: Option<Instant>| {
+            // None releases a disconnected viewer. Ignore late packets for
+            // an older frame or an unrelated connection on the same monitor.
+            if self.send_conn_ids.contains(&id) && sent.map_or(true, |t| t >= self.cur) {
+                fetched_conn_ids.insert(id);
+            }
+            fetched_conn_ids.len() >= self.send_conn_ids.len()
+        };
+        if let Ok(mut ready) = receiver.try_lock() {
+            while let Ok((id, sent)) = ready.try_recv() {
+                if account(id, sent) { return; }
+            }
+        }
+        self.rt.block_on(async {
+            let mut receiver_guard = receiver.lock().await;
+            let until = hbb_common::tokio::time::Instant::now() + timeout_dur;
+            while let Ok(Some((id, sent))) =
+                hbb_common::tokio::time::timeout_at(until, receiver_guard.recv()).await
+            {
+                if account(id, sent) { break; }
+            }''', "frame_ack")
+
+    patch("src/server/video_service.rs", r'''struct BurgerVideoTiming {''',
+          r'''struct BurgerVideoTiming {
+    quality_retry: Option<Instant>,''', "quality_retry_clock")
+
+    patch("src/server/video_service.rs", r'''    if *ratio != target {
+        *ratio = target;
+        if encoder.support_changing_quality() {
+            allow_err!(encoder.set_quality(target));
+            let bitrate = encoder.bitrate();
+            VIDEO_QOS.lock().unwrap().store_bitrate(bitrate);
+        } else if switch_quality {
+            log::info!("switch to change quality");
+            bail!("SWITCH");
+        }
+    }''',
+          r'''    if *ratio != target {
+        if encoder.support_changing_quality() {
+            if timing.quality_retry.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
+                return Ok(());
+            }
+            if let Err(err) = encoder.set_quality(target) {
+                timing.quality_retry = Some(Instant::now());
+                log::warn!("Burger bitrate change rejected for display {display_idx}: {err}");
+                return Ok(());
+            }
+            VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
+        } else if switch_quality {
+            log::info!("switch to change quality");
+            bail!("SWITCH");
+        }
+        *ratio = target;
+    }
+    timing.quality_retry = None;''', "commit_after_driver")
+
+    patch("libs/scrap/src/common/hwcodec.rs", r'''            self.encoder.set_bitrate(bitrate as _).ok();''',
+          r'''            if self.encoder.set_bitrate(bitrate as _).is_err() {
+                bail!("Hardware encoder rejected bitrate {}", bitrate);
+            }''', "hw_bitrate")
+
+    patch("libs/scrap/src/common/vram.rs", r'''            if self.encoder.set_bitrate((bitrate) as _).is_ok() {
+                self.bitrate = bitrate;
+            }''',
+          r'''            if self.encoder.set_bitrate(bitrate as _).is_err() {
+                bail!("GPU encoder rejected bitrate {}", bitrate);
+            }
+            self.bitrate = bitrate;''', "gpu_bitrate")
 
 
 def apply_burger_tcp_backpressure() -> None:
