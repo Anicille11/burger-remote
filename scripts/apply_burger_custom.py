@@ -16881,7 +16881,13 @@ pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiSync(
     _:EnvUnowned<'_>, _:JObject<'_>, body:JString<'_>) {
     let text=body.to_string();
     if let Ok(state)=serde_json::from_str::<Value>(&text) {let _=MODELS.0.try_send(state);}
-}''')
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiFrames(
+    _:EnvUnowned<'_>, _:JObject<'_>) -> i64 {
+    gpui_mobile::BURGER_PRESENTS.load(std::sync::atomic::Ordering::Acquire) as i64
+}
+''')
     generate('src/lib.rs', r'''//! Burger Remote phone shell. No account secrets are sent to this renderer.
 use gpui::{div, px, rgb, prelude::*, App, Window, WindowOptions, Context};
 use std::sync::LazyLock;
@@ -16923,6 +16929,21 @@ impl Render for Shell {
             .text_size(px(24.)).child("Burger Remote"))
     }
 }''')
+
+
+def patch_mobile_gpui_backend() -> None:
+    # gpui-mobile is a dependency here. Only the application owns android_main.
+    root = pathlib.Path("gpui-mobile")
+    replace_exact(root / "Cargo.toml", 'crate-type = ["staticlib", "cdylib", "rlib"]',
+                  'crate-type = ["rlib"]', 'gpui_mobile_library')
+    window = root / "src/android/window.rs"
+    replace_exact(window, '        renderer.draw(scene);',
+                  '        renderer.draw(scene);\n        crate::BURGER_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Release);',
+                  'gpui_android_present')
+    replace_exact(root / "src/lib.rs", "pub mod android;",
+                  "pub mod android;\n#[cfg(target_os = \"android\")]\n"
+                  "pub static BURGER_PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);",
+                  'gpui_android_monitor')
 
 
 def apply_burger_portable_update(update_base_url: str) -> None:

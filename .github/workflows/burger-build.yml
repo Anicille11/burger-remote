@@ -56,6 +56,7 @@ jobs:
           git -C gpui-mobile fetch -q --depth 1 https://github.com/itsbalamurali/gpui-mobile.git 247d46235e3f5b09db8ef69c216d5ce3b354ce4e
           git -C gpui-mobile checkout --detach FETCH_HEAD
           test "$(git -C gpui-mobile rev-parse HEAD)" = 247d46235e3f5b09db8ef69c216d5ce3b354ce4e
+          python3 -c "from scripts.apply_burger_custom import patch_mobile_gpui_backend; patch_mobile_gpui_backend()"
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
           toolchain: stable
