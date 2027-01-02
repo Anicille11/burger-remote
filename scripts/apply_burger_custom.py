@@ -2225,8 +2225,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.44").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "112").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.45").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "113").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3666,6 +3666,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_my_devices()
     apply_android_controller_only(manifest, main_activity)
     apply_android_wifi_p2p()
+    apply_android_gpui(main_activity)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
@@ -17737,6 +17738,1659 @@ class MyGroupPeerCard extends BasePeerCard {''', "my_devices_confirm")
   @protected
   @override
   void _update() => gFFI.groupModel.pull();''', "my_devices_mobile_remove")
+
+
+def generate_mobile_gpui() -> None:
+    """ARM64 Android GPUI shell, isolated from the remote engine and Windows ABI."""
+    import base64
+    def generate(name, text):
+        path = pathlib.Path("burger-android-gpui") / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text("{{BURGER_GPUI_ANDROID}}", encoding="utf-8")
+        replace_exact(path, "{{BURGER_GPUI_ANDROID}}", text, "android_gpui_" + name)
+    generate('assets/arrow-left.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-left">
+  <path d="m12 19-7-7 7-7"/>
+  <path d="M19 12H5"/>
+</svg>''')
+    generate('assets/arrow-right.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-right">
+  <path d="M5 12h14"/>
+  <path d="m12 5 7 7-7 7"/>
+</svg>''')
+    generate('assets/book-open.svg', r'''<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    class="lucide lucide-book-open"
+><path d="M12 7v14" /><path
+        d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"
+    /></svg>''')
+    generate('assets/check.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-check">
+  <path d="M20 6 9 17l-5-5"/>
+</svg>''')
+    generate('assets/chevron-right.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-chevron-right">
+  <path d="m9 18 6-6-6-6"/>
+</svg>''')
+    generate('assets/circle-user.svg', r'''<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    class="lucide lucide-circle-user"
+><circle cx="12" cy="12" r="10" /><circle cx="12" cy="10" r="3" /><path
+        d="M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662"
+    /></svg>''')
+    generate('assets/close.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-x"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>''')
+    generate('assets/copy.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-copy"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>''')
+    generate('assets/download.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>''')
+    generate('assets/ellipsis.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-ellipsis"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>''')
+    generate('assets/folder.svg', r'''<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    class="lucide lucide-folder-icon lucide-folder"
+><path
+        d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+    /></svg>''')
+    generate('assets/keyboard.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></svg>''')
+    generate('assets/laptop.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>''')
+    generate('assets/log-out.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>''')
+    generate('assets/monitor.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>''')
+    generate('assets/moon.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-moon"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>''')
+    generate('assets/network.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>''')
+    generate('assets/plus.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-plus"><path d="M5 12h14"/><path d="M12 5v14"/></svg>''')
+    generate('assets/refresh.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>''')
+    generate('assets/search.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-search">
+  <circle cx="11" cy="11" r="8"/>
+  <path d="m21 21-4.3-4.3"/>
+</svg>''')
+    generate('assets/server.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>''')
+    generate('assets/settings.svg', r'''<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    class="lucide lucide-settings"
+><path
+        d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+    /><circle cx="12" cy="12" r="3" /></svg>''')
+    generate('assets/shield.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>''')
+    generate('assets/sliders.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>''')
+    generate('assets/smartphone.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>''')
+    generate('assets/star-filled.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>''')
+    generate('assets/star.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-star"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>''')
+    generate('assets/sun.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>''')
+    generate('assets/user.svg', r'''<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    class="lucide lucide-user-icon lucide-user"
+><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" /><circle
+        cx="12"
+        cy="7"
+        r="4"
+    /></svg>''')
+    generate('assets/video.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>''')
+    generate('assets/wifi.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/></svg>''')
+    generate('Cargo.lock', zlib.decompress(base64.b64decode(
+        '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'
+    )).decode('utf-8'))
+    generate('Cargo.toml', r'''[package]
+name = "burger-gpui-android"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+name = "burger_gpui_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+gpui = { version = "=0.3.0", default-features = false }
+serde_json = "1"
+async-channel = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui-mobile = { path = "../gpui-mobile", default-features = false }
+jni = "=0.22.5"
+ndk = { version = "=0.9.0", features = ["nativewindow"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+
+[profile.release]
+opt-level = 2
+codegen-units = 32
+debug = 0
+strip = "debuginfo"
+
+[profile.dev]
+debug = 0
+incremental = false
+''')
+    generate('src/android.rs', r'''use super::*;
+use gpui_mobile::android::{host, jni as platform};
+use jni::{EnvUnowned, objects::{JObject,JString,JValue}, errors::ThrowRuntimeExAndDefault};
+use ndk::native_window::NativeWindow;
+
+// Required by android-activity's glue even though this host supplies its own Surface.
+#[unsafe(no_mangle)]
+fn android_main(_: android_activity::AndroidApp) {}
+
+pub fn send(message: &str) {
+    let _ = platform::with_env(|env| {
+        let activity=platform::activity(env)?;
+        let body=env.new_string(message).map_err(|e|e.to_string())?;
+        let result=env.call_method(&activity, jni::jni_str!("burgerGpuiAction"),
+            jni::jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&body)]);
+        if result.is_err(){env.exception_clear();}
+        result.map(|_|()).map_err(|e|e.to_string())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiCreate<'a>(
+    mut env:EnvUnowned<'a>, activity:JObject<'a>) -> bool {
+    env.with_env(|env| -> jni::errors::Result<bool> {
+        if platform::set_host_activity(env,&activity).is_err(){return Ok(false);}
+        host::start_with_assets(assets::Assets, start);
+        Ok(true)
+    }).resolve::<ThrowRuntimeExAndDefault>()
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiSurface<'a>(
+    env:EnvUnowned<'a>, _:JObject<'a>, surface:JObject<'a>,scale:f32) -> bool {
+    if surface.is_null(){host::surface_destroyed();return true;}
+    // JNI local references stay valid for this call. NativeWindow retains its own reference.
+    if let Some(window)=unsafe{NativeWindow::from_surface(env.as_raw().cast(),surface.as_raw().cast())}{
+        host::surface_created(window,scale);
+        return true;
+    }
+    false
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiLifecycle(
+    _:EnvUnowned<'_>, _:JObject<'_>, active:bool) {
+    if active {host::resumed()} else {host::paused()}
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiPointer(
+    _:EnvUnowned<'_>, _:JObject<'_>, kind:i32, id:i32, x:f32, y:f32) {
+    if (0..=3).contains(&kind) && x.is_finite() && y.is_finite() {
+        host::motion_event(kind as u32,0,&[host::Pointer{id,x,y}]);
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiSync<'a>(
+    mut env:EnvUnowned<'a>, _:JObject<'a>, body:JString<'a>) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        if let Ok(state)=serde_json::from_str::<Value>(&body.to_string()) {
+            let _=MODELS.0.force_send(state);
+        }
+        Ok(())
+    }).resolve::<ThrowRuntimeExAndDefault>()
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiFrames(
+    _:EnvUnowned<'_>, _:JObject<'_>) -> i64 {
+    gpui_mobile::BURGER_PRESENTS.load(std::sync::atomic::Ordering::Acquire) as i64
+}
+''')
+    generate('src/assets.rs', r'''use gpui::{AssetSource,SharedString};
+use std::borrow::Cow;
+pub struct Assets;
+impl AssetSource for Assets {
+    fn load(&self,path:&str)->anyhow::Result<Option<Cow<'static,[u8]>>>{
+        let data:&'static [u8]=match path{
+            "arrow-left.svg" => include_bytes!("../assets/arrow-left.svg"),
+            "arrow-right.svg" => include_bytes!("../assets/arrow-right.svg"),
+            "book-open.svg" => include_bytes!("../assets/book-open.svg"),
+            "check.svg" => include_bytes!("../assets/check.svg"),
+            "chevron-right.svg" => include_bytes!("../assets/chevron-right.svg"),
+            "circle-user.svg" => include_bytes!("../assets/circle-user.svg"),
+            "close.svg" => include_bytes!("../assets/close.svg"),
+            "copy.svg" => include_bytes!("../assets/copy.svg"),
+            "download.svg" => include_bytes!("../assets/download.svg"),
+            "ellipsis.svg" => include_bytes!("../assets/ellipsis.svg"),
+            "folder.svg" => include_bytes!("../assets/folder.svg"),
+            "keyboard.svg" => include_bytes!("../assets/keyboard.svg"),
+            "laptop.svg" => include_bytes!("../assets/laptop.svg"),
+            "log-out.svg" => include_bytes!("../assets/log-out.svg"),
+            "monitor.svg" => include_bytes!("../assets/monitor.svg"),
+            "moon.svg" => include_bytes!("../assets/moon.svg"),
+            "network.svg" => include_bytes!("../assets/network.svg"),
+            "plus.svg" => include_bytes!("../assets/plus.svg"),
+            "refresh.svg" => include_bytes!("../assets/refresh.svg"),
+            "search.svg" => include_bytes!("../assets/search.svg"),
+            "server.svg" => include_bytes!("../assets/server.svg"),
+            "settings.svg" => include_bytes!("../assets/settings.svg"),
+            "shield.svg" => include_bytes!("../assets/shield.svg"),
+            "sliders.svg" => include_bytes!("../assets/sliders.svg"),
+            "smartphone.svg" => include_bytes!("../assets/smartphone.svg"),
+            "star-filled.svg" => include_bytes!("../assets/star-filled.svg"),
+            "star.svg" => include_bytes!("../assets/star.svg"),
+            "sun.svg" => include_bytes!("../assets/sun.svg"),
+            "user.svg" => include_bytes!("../assets/user.svg"),
+            "video.svg" => include_bytes!("../assets/video.svg"),
+            "wifi.svg" => include_bytes!("../assets/wifi.svg"),
+            "burger.png" => include_bytes!("../../res/64x64.png"),
+            _=>return Ok(None),
+        };
+        Ok(Some(Cow::Borrowed(data)))
+    }
+    fn list(&self,_:&str)->anyhow::Result<Vec<SharedString>>{Ok(vec![])}
+}
+''')
+    generate('src/lib.rs', r'''//! Burger Remote phone shell. No account secrets are sent to this renderer.
+use gpui::{div, px, rgb, prelude::*, App, Window, WindowOptions, Context};
+use std::sync::LazyLock;
+use serde_json::{Value, json};
+#[cfg(target_os = "android")]
+mod android;
+static MODELS: LazyLock<(async_channel::Sender<Value>, async_channel::Receiver<Value>)> =
+    LazyLock::new(|| async_channel::bounded(1));
+mod assets;
+mod ui;
+struct Shell { state: Value }
+pub fn start(cx: &mut App) {
+    cx.open_window(WindowOptions::default(), |_,cx| {
+        cx.new(|cx| {
+            cx.spawn(async move |this,cx| {
+                while let Ok(mut state) = MODELS.1.recv().await {
+                    while let Ok(next) = MODELS.1.try_recv() {state=next;}
+                    if this.update(cx, |this: &mut Shell,cx| {
+                        this.state=state;
+                        cx.notify();
+                    }).is_err() {break;}
+                }
+            }).detach();
+            Shell { state: Value::Null }
+        })
+    }).detach_and_log_err(cx);
+    cx.activate(true);
+}
+''')
+    generate('src/ui.rs', r'''use super::*;
+use gpui::{img, svg, AnyElement as E, Div, FontWeight, Role, SharedString, Stateful};
+
+#[derive(Clone,Copy)]
+struct Paint { base:u32, ink:u32, muted:u32, fill:u32, rule:u32, primary:u32, inverse:u32, danger:u32, ok:u32 }
+impl Paint {
+    fn new(dark:bool)->Self {
+        if dark { Self{base:0x181819,ink:0xf5f5f6,muted:0xaaaab1,fill:0x29292c,rule:0x38383a,primary:0xf3f3f4,inverse:0x19191b,danger:0xff8880,ok:0x57c995} }
+        else { Self{base:0xffffff,ink:0x1c1c1e,muted:0x68686d,fill:0xf3f3f4,rule:0xe6e6e8,primary:0x1c1c1e,inverse:0xffffff,danger:0xb52b29,ok:0x187751} }
+    }
+}
+fn label(t:impl Into<SharedString>,size:f32,c:u32)->Div {
+    div().min_w_0().text_size(px(size)).line_height(px(size+6.)).text_color(rgb(c)).truncate().child(t.into())
+}
+fn row()->Div{div().flex().flex_row().items_center().min_w_0().flex_none()}
+fn col()->Div{div().flex().flex_col().min_w_0()}
+fn icon(path:&str,n:f32,c:u32)->impl IntoElement {
+    svg().path(format!("{path}.svg")).size(px(n)).flex_none().text_color(rgb(c))
+}
+fn val<'a>(s:&'a Value, key:&str)->&'a str{s[key].as_str().unwrap_or_default()}
+fn yes(s:&Value,key:&str)->bool{s[key].as_bool()==Some(true)}
+fn fmt_id(t:&str)->String {
+    if !t.bytes().all(|b|b.is_ascii_digit()) || t.len()<7 {return t.to_string()}
+    t.chars().enumerate().flat_map(|(n,ch)| (n!=0 && (t.len()-n)%3==0).then_some(' ').into_iter().chain([ch])).collect()
+}
+struct View<'a>{s:&'a Value,p:Paint,small:bool}
+impl View<'_>{
+    fn t(&self,k:&str)->&str{val(self.s,k)}
+    fn b(&self,k:&str)->bool{yes(self.s,k)}
+    fn hit(&self,id:String,op:String,caption:String)->Stateful<Div>{
+        let generation=self.s["generation"].as_i64().unwrap_or_default();
+        let owner=self.s["host"].as_i64().unwrap_or_default();
+        let fill=self.p.fill;
+        div().id(id).flex().items_center().min_w_0().cursor_pointer().role(Role::Button)
+            .aria_label(SharedString::from(caption)).active(move |el|el.bg(rgb(fill)))
+            .on_click(move |_,_,cx|{
+                cx.stop_propagation();
+                let msg=json!({"op":op,"generation":generation,"host":owner}).to_string();
+                #[cfg(target_os="android")] super::android::send(&msg);
+                #[cfg(not(target_os="android"))] println!("{msg}");
+            })
+    }
+    fn glyph(&self,key:&str,op:&str,description:&str)->E{
+        self.hit(format!("button-{op}"),op.into(),description.into()).size(px(44.)).rounded(px(12.)).justify_center()
+            .child(icon(key,20.,self.p.ink)).into_any_element()
+    }
+    fn button(&self,txt:&str,op:&str,kind:u8)->E{
+        let p=self.p;
+        let danger=kind==2;
+        let filled=kind==1 || kind==3;
+        let bg=if kind==3{0xb82521}else if filled{p.primary}else{p.fill};
+        let c=if kind==3{0xffffff}else if filled{p.inverse}else if danger{p.danger}else{p.ink};
+        self.hit(format!("cta-{op}"),op.into(),txt.into()).rounded(px(12.)).flex_none().h(px(46.)).px(px(16.))
+            .justify_center().bg(rgb(bg)).active(move|el|el.opacity(0.76))
+            .child(label(txt.to_owned(),15.,c).font_weight(FontWeight::MEDIUM)).into_any_element()
+    }
+    fn input(&self,key:&str,hint:&str)->E {
+        let text=self.t(key);
+        let display=if text.is_empty(){hint.to_owned()}else if key=="remote"{fmt_id(text)}else{text.to_owned()};
+        self.hit(format!("field-{key}"),format!("edit|{key}"),hint.into()).flex_1().h(px(48.)).px(px(14.)).rounded(px(12.))
+            .bg(rgb(self.p.fill)).border_1().border_color(rgb(self.p.rule))
+            .child(label(display,if key=="remote"{18.}else{15.},if text.is_empty(){self.p.muted}else{self.p.ink})).into_any_element()
+    }
+    fn item(&self,key:&str,title:&str,op:&str,tail:&str,danger:bool)->E{
+        let p=self.p;let c=if danger{p.danger}else{p.ink};
+        self.hit(format!("row-{op}"),op.into(),title.into()).h(px(55.)).flex_none().w_full().gap(px(12.))
+            .child(icon(key,20.,c)).child(label(title.to_string(),16.,c).flex_1())
+            .when(!tail.is_empty(),|v|v.child(label(tail.to_owned(),13.,p.muted).max_w(px(118.))))
+            .child(icon("chevron-right",16.,p.muted)).into_any_element()
+    }
+    fn divider(&self)->E{div().flex_none().w_full().h(px(1.)).my(px(8.)).bg(rgb(self.p.rule)).into_any_element()}
+    fn tabs(&self,items:&[(&str,&str)],active:&str,base:&str)->E{
+        let p=self.p;
+        let mut r=row().w_full().h(px(44.)).rounded(px(12.)).bg(rgb(p.fill)).p(px(3.)).gap(px(2.));
+        for &(key,txt) in items{
+            let selected=active==key;
+            r=r.child(self.hit(format!("tab-{key}"),format!("{base}|{key}"),txt.into()).h_full().flex_1()
+                .rounded(px(9.)).justify_center()
+                .when(selected, |e|e.bg(rgb(p.base)).shadow_sm())
+                .child(label(txt.to_string(),14.,if selected{p.ink}else{p.muted}).font_weight(FontWeight::MEDIUM)));
+        }
+        r.into_any_element()
+    }
+    fn title(&self,txt:&str)->E{label(txt.to_owned(),14.,self.p.muted).flex_none().mt(px(13.)).mb(px(5.)).into_any_element()}
+    fn confirm(&self,op:&str,txt:&str,confirm:&str)->E{
+        if self.t("confirm")==op {
+            row().gap(px(10.)).child(self.button(confirm,&format!("confirm|{op}"),3)).child(self.button("取消","cancel",0)).into_any_element()
+        } else {
+            self.button(txt,&format!("ask|{op}"),2)
+        }
+    }
+    fn devices(&self)->Vec<E>{
+        let p=self.p;
+        let mut content=vec![];
+        let kind=self.t("list");
+        let rows=self.s["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if rows.is_empty(){
+            if self.b("loading") || self.s.is_null(){
+                for i in 0..3 {
+                    content.push(row().h(px(72.)).w_full().gap(px(12.)).child(div().size(px(40.)).rounded(px(10.)).bg(rgb(p.fill)))
+                        .child(col().gap(px(8.)).child(div().w(px(104.+i as f32*16.)).h(px(13.)).rounded_sm().bg(rgb(p.fill)))
+                        .child(div().w(px(148.)).h(px(10.)).rounded_sm().bg(rgb(p.fill)))).into_any_element());
+                }
+            }else{
+                let desc=if !self.t("error").is_empty() {"暂时无法加载"} else if !self.t("query").is_empty(){"没有匹配的设备"}else{match kind {
+                    "devices"=>"暂无设备","contacts"=>"通讯录为空","sessions"=>"暂无其他登录","favorites"=>"暂无收藏","lan"=>"未发现附近设备",_=>"暂无最近连接"
+                }};
+                content.push(col().items_center().justify_center().h(px(168.)).gap(px(12.))
+                    .child(icon(if kind=="contacts"{"book-open"}else if kind=="lan"{"wifi"}else{"monitor"},30.,p.muted))
+                    .child(label(desc,15.,p.muted)).into_any_element());
+            }
+        }
+        for (i,item) in rows.iter().enumerate(){
+            let id=val(item,"id"); let title=val(item,"title");
+            let platform=val(item,"os");
+            let local=yes(item,"current");let online=yes(item,"online");
+            let session=kind=="sessions";
+            let more=self.t("expanded")==id;
+            let op=if session||local{format!("more|{id}")}else{format!("connect|{id}")};
+            let name=if title.is_empty()||title==id{fmt_id(id)}else{title.to_owned()};
+            let device_icon=if platform.to_lowercase().contains("android")||platform=="iOS"{"smartphone"}else if session{"shield"}else{"monitor"};
+            let detail=if session{val(item,"detail").to_owned()}else{
+                let mut pieces=Vec::new();
+                if !title.is_empty()&&title!=id{pieces.push(fmt_id(id));}
+                if !platform.is_empty(){pieces.push(platform.to_owned());}
+                pieces.push(if local{"本机"}else if online{"在线"}else{"离线"}.to_owned());pieces.join("  ")
+            };
+            let mut r=self.hit(format!("peer-{i}-{id}"),op,name.clone()).flex_none().w_full().h(px(72.)).gap(px(12.)).rounded(px(10.))
+                .child(div().flex_none().flex().items_center().justify_center().rounded(px(11.)).size(px(40.)).bg(rgb(p.fill))
+                    .child(icon(device_icon,21.,if online&&!local{p.ok}else{p.ink})))
+                .child(col().flex_1().gap(px(3.)).child(label(name,16.,p.ink).font_weight(FontWeight::MEDIUM))
+                    .child(label(detail,13.,p.muted)));
+            if session && local {r=r.child(label("当前会话",12.,p.muted));}
+            else{r=r.child(self.glyph(if more{"close"}else{"ellipsis"},&format!("more|{id}"),if more{"收起"}else{"更多操作"}));}
+            content.push(r.into_any_element());
+            if more && !(session&&local) {
+                let mut panel=col().flex_none().w_full().pb(px(12.)).gap(px(8.));
+                if !session{
+                    if !local {
+                        panel=panel.child(self.item("folder","文件传输",&format!("files|{id}"),"",false))
+                            .child(self.item("video","查看摄像头",&format!("camera|{id}"),"",false))
+                            .child(self.item("keyboard","终端",&format!("terminal|{id}"),"",false))
+                            .child(self.item("shield","请求批准",&format!("approval|{id}"),"",false));
+                    }
+                    panel=panel.child(self.item("copy","复制设备 ID",&format!("copy|{id}"),"",false))
+                        .child(self.item("star",if yes(item,"fav"){"取消收藏"}else{"加入收藏"},&format!("favorite|{id}"),"",false));
+                    if self.b("book") && self.b("signed") && kind!="contacts"{
+                        panel=panel.child(self.item("book-open","添加到通讯录",&format!("save|{id}"),"",false));
+                    }
+                }
+                let action=match kind { "devices"=>Some(("forget","从我的设备移除","确认移除")),"contacts"=>Some(("remove","从通讯录移除","确认移除")),"sessions"=>Some(("revoke","退出此会话","确认退出")),"recent"=>Some(("clear","删除此记录","确认删除")),_=>None };
+                if let Some((key,txt,ok))=action{
+                    panel=panel.child(row().child(self.confirm(&format!("{key}|{id}"),txt,ok)));
+                    if kind=="devices"&&!self.t("confirm").is_empty(){panel=panel.child(label("保留登录，下次登录会重新加入",13.,p.muted));}
+                }
+                content.push(panel.into_any_element());
+            }
+        }
+        content
+    }
+}
+impl View<'_> {
+    fn body(&self)->Vec<E> {
+        let mut out=vec![];
+        let p=self.p;
+        let view=self.t("page");
+        match view {
+            "connect"|""=>{
+                out.push(row().w_full().gap(px(10.)).mb(px(19.)).child(self.input("remote","输入远程设备 ID"))
+                    .child(self.button("连接","dial",1)).into_any_element());
+                out.push(self.tabs(if self.b("lan"){&[("recent","最近"),("favorites","收藏"),("lan","局域网")]}else{&[("recent","最近"),("favorites","收藏")]},self.t("list"),"list"));
+            }
+            "devices"=>{
+                if !self.b("signed"){
+                    out.push(col().pt(px(44.)).gap(px(12.)).items_center()
+                        .child(icon("monitor",34.,p.muted)).child(label("登录后查看电脑和手机",16.,p.ink))
+                        .child(self.button("登录 / 注册","go|login",1)).into_any_element());
+                    return out;
+                }
+                if self.b("book") && self.b("group") {
+                    out.push(self.tabs(&[("devices","我的设备"),("contacts","通讯录")],self.t("list"),"list"));
+                }
+                if self.t("list")=="contacts"{
+                    out.push(self.item("plus","添加设备","go|add","",false));
+                }
+            }
+            "settings"=>{
+                if self.b("account"){
+                    let name=if self.b("signed"){self.t("name")}else{"登录 / 注册"};
+                    out.push(self.hit("profile".into(),if self.b("signed"){"go|account"}else{"go|login"}.into(),name.to_owned())
+                        .flex_none().w_full().h(px(72.)).gap(px(12.)).child(icon("circle-user",33.,p.ink))
+                        .child(col().flex_1().child(label(name.to_owned(),18.,p.ink).font_weight(FontWeight::MEDIUM))
+                            .when(self.b("signed")&&name!=self.t("owner"),|v|v.child(label(self.t("owner").to_owned(),13.,p.muted))))
+                        .child(icon("chevron-right",18.,p.muted)).into_any_element());
+                    out.push(self.divider());
+                }
+                if self.b("allowed"){
+                    out.push(self.item("sliders","显示与串流","display","",false));
+                    out.push(self.item("keyboard","键盘快捷键","keyboard","",false));
+                    out.push(self.title("外观"));
+                    out.push(self.tabs(&[("system","跟随系统"),("light","浅色"),("dark","深色")],self.t("theme"),"theme"));
+                    out.push(self.divider());
+                    out.push(self.item("settings","更多设置","advanced","网络与安全",false));
+                }
+                if self.b("hosting"){out.push(self.item("monitor","屏幕共享","sharing","",false));}
+                out.push(self.item("download","检查更新","update",self.t("version"),false));
+                out.push(self.item("circle-user","关于 Burger Remote","about","",false));
+                return out;
+            }
+            "account"=>{
+                out.push(label(self.t("owner").to_owned(),15.,p.muted).mb(px(12.)).into_any_element());
+                out.push(self.item("user","昵称","edit|nickname",self.t("name"),false));
+                out.push(self.item("shield","登录设备","go|sessions","",false));
+                if self.b("book"){out.push(self.item("book-open","个人通讯录","book","",false));}
+                out.push(self.divider());
+                out.push(row().mt(px(8.)).child(self.confirm("logout","退出登录","确认退出")).into_any_element());
+                out.push(self.item("log-out","注销账户","go|delete","",true));
+                return out;
+            }
+            "sessions"=>{}
+            "login"|"delete"=>{
+                let login=view=="login";
+                if login {out.push(row().mb(px(12.)).child(self.input("email","邮箱地址")).into_any_element());}
+                else {
+                    out.push(label(self.t("owner").to_owned(),15.,p.ink).mb(px(12.)).into_any_element());
+                    out.push(div().text_size(px(14.)).text_color(rgb(p.danger)).mb(px(16.)).child("注销后，账户、设备和通讯录将永久删除。").into_any_element());
+                }
+                let retry=self.s["retry"].as_i64().unwrap_or(0);
+                let txt=if retry>0{format!("{retry} 秒后重发")}else{"获取验证码".into()};
+                out.push(row().w_full().gap(px(8.)).child(self.input("code","验证码"))
+                    .child(div().flex_none().flex().w(px(128.)).justify_end().child(self.button(&txt,"sendCode",0))).into_any_element());
+                if login{
+                    out.push(label("首次验证后自动注册",13.,p.muted).mt(px(12.)).into_any_element());
+                    out.push(row().justify_end().mt(px(20.)).child(self.button("登录","login",1)).into_any_element());
+                }else{
+                    out.push(row().mt(px(24.)).child(self.confirm("delete","注销账户","确认永久注销")).into_any_element());
+                }
+                return out;
+            }
+            "add"=>{
+                out.push(row().mb(px(12.)).child(self.input("peer","设备 ID")).into_any_element());
+                out.push(row().mb(px(18.)).child(self.input("alias","备注（选填）")).into_any_element());
+                out.push(row().justify_end().child(self.button("添加","add",1)).into_any_element());
+                return out;
+            }
+            _=>return out
+        }
+        if self.b("searching") {
+            out.push(row().mt(px(9.)).child(self.input("query","搜索设备名称或 ID")).child(self.glyph("close","endSearch","清空搜索")).into_any_element());
+        }
+        out.push(div().h(px(6.)).flex_none().into_any_element());
+        out.extend(self.devices());
+        out
+    }
+    fn nav(&self)->E{
+        let p=self.p;let current=self.t("page");
+        let mut r=row().w_full().h(px(68.)).border_t_1().border_color(rgb(p.rule)).px(px(8.));
+        for (key,ico,text) in [("connect","monitor","连接"),("devices","laptop","设备"),("settings","settings","设置")]{
+            if key=="devices"&&(!self.b("account")||(!self.b("group")&&!self.b("book"))){continue;}
+            let active=match current {"connect"|""=>key=="connect","devices"|"add"=>key=="devices",_=>key=="settings"};
+            let c=if active{p.ink}else{p.muted};
+            r=r.child(self.hit(format!("nav-{key}"),format!("go|{key}"),text.into())
+                .flex_col().justify_center().flex_1().h_full().gap(px(2.))
+                .child(div().w(px(58.)).h(px(30.)).flex().items_center().justify_center().rounded(px(15.))
+                    .when(active,|el|el.bg(rgb(p.fill))).child(icon(ico,20.,c)))
+                .child(label(text,12.,c).font_weight(if active{FontWeight::SEMIBOLD}else{FontWeight::NORMAL})));
+        }
+        r.into_any_element()
+    }
+}
+impl Render for Shell {
+    fn render(&mut self, window:&mut Window, _: &mut Context<Self>)->impl IntoElement {
+        let s=&self.state;
+        let p=Paint::new(yes(s,"dark"));
+        let w=window.viewport_size().width;
+        let compact=window.viewport_size().height<px(430.);
+        let ui=View{s,p,small:w<px(360.)};
+        let side=if ui.small {14.}else{20.};
+        let page=ui.t("page");
+        let title=match page {"devices"=>"设备","settings"=>"设置","login"=>"登录 / 注册","sessions"=>"登录设备","account"=>"账户","add"=>"添加设备","delete"=>"注销账户",_=>"Burger Remote"};
+        let home=matches!(page,"connect"|"");
+        let mut header=row().w_full().h(px(if compact{52.}else{68.})).gap(px(9.));
+        if home {header=header.child(img("burger.png").size(px(29.)).flex_none());}
+        else if !matches!(page,"devices"|"settings"){header=header.child(ui.glyph("arrow-left","back","返回"));}
+        header=header.child(label(title,if home{20.}else{22.},p.ink).font_weight(FontWeight::SEMIBOLD).flex_1());
+        if home || (page=="devices"&&ui.b("signed")) || page=="sessions"{
+            if page!="sessions"{header=header.child(ui.glyph("search","search","搜索"));}
+            header=header.child(ui.glyph("refresh","refresh","刷新"));
+        }
+        let mut body=col().w_full().max_w(px(760.)).size_full().px(px(side)).child(header);
+        let mut scroll=col().id(format!("body-{}-{}",page,ui.t("list"))).w_full().flex_1().min_h_0().overflow_y_scroll().pb(px(14.));
+        if ui.b("upgrade")&&home {scroll=scroll.child(ui.item("download","有新版本","update","立即更新",false));}
+        scroll=scroll.children(ui.body());
+        body=body.child(scroll);
+        let alert=if !ui.t("error").is_empty(){ui.t("error")}else if ui.b("busy"){"正在处理…"}else{ui.t("notice")};
+        if !alert.is_empty(){
+            body=body.child(row().h(px(46.)).w_full().px(px(10.)).rounded(px(10.)).bg(rgb(p.fill))
+                .child(label(alert.to_owned(),14.,if ui.t("error").is_empty(){p.ink}else{p.danger}).flex_1())
+                .when(!ui.b("busy"),|v|v.child(ui.glyph("close","dismiss","关闭提示"))));
+        }
+        body=body.child(ui.nav());
+        col().size_full().bg(rgb(p.base)).text_color(rgb(p.ink)).items_center().child(body)
+    }
+}
+''')
+
+
+def patch_mobile_gpui_backend() -> None:
+    # gpui-mobile is a dependency here. Only the application owns android_main.
+    root = pathlib.Path("gpui-mobile")
+    replace_exact(root / "Cargo.toml", 'crate-type = ["staticlib", "cdylib", "rlib"]',
+                  'crate-type = ["rlib"]', 'gpui_mobile_library')
+    window = root / "src/android/window.rs"
+    replace_exact(window, '        renderer.draw(scene);',
+                  '        renderer.draw(scene);\n        crate::BURGER_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Release);',
+                  'gpui_android_present')
+    replace_exact(root / "src/lib.rs", "pub mod android;",
+                  "pub mod android;\n#[cfg(target_os = \"android\")]\n"
+                  "pub static BURGER_PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);",
+                  'gpui_android_monitor')
+
+
+def apply_android_gpui(activity: pathlib.Path) -> None:
+    """Keep session textures and keyboard delivery in the existing Android engine."""
+    generate_mobile_gpui()
+    home = pathlib.Path("flutter/lib/mobile/pages/home_page.dart")
+    conn = home.with_name("connection_page.dart")
+    settings = home.with_name("settings_page.dart")
+    page = home.with_name("burger_gpui_home.dart")
+    page.write_text("{{BURGER_MOBILE_HOME}}", encoding="utf-8")
+    replace_exact(page, "{{BURGER_MOBILE_HOME}}", r'''import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart' show Factory;
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
+import '../../common.dart';
+import '../../common/hbbs/hbbs.dart' show RequestException;
+import '../../consts.dart';
+import '../../models/model.dart';
+import '../../models/peer_model.dart' show Peer;
+import '../../models/platform_model.dart';
+import '../../models/state_model.dart';
+import 'mobile_keyboard_shortcuts_page.dart';
+import 'settings_page.dart';
+import 'server_page.dart';
+
+/// The platform surface owns layout and hit testing. Account credentials,
+/// session permissions and connection setup stay with the existing models.
+class BurgerMobileHome extends StatefulWidget {
+  final VoidCallback fallback;
+  final Future<void> Function(String) update;
+  const BurgerMobileHome({Key? key, required this.fallback, required this.update}) : super(key:key);
+  @override
+  State<BurgerMobileHome> createState() => _BurgerMobileState();
+}
+
+class _BurgerMobileState extends State<BurgerMobileHome> with WidgetsBindingObserver {
+  MethodChannel? _channel;
+  Timer? _tick, _startup;
+  bool _dark=false, _visible=true, _failed=false, _busy=false, _loading=false, _search=false;
+  int _host=-1, _epoch=-1, _generation=1, _request=0, _polls=0;
+  int _retryUntil=0, _clearAt=0;
+  String _page='connect', _kind='recent', _owner='', _last='', _me='', _version='';
+  String _expanded='', _confirm='', _notice='', _error='', _revision='';
+  String _from='settings', _returnKind='recent', _returnPage='connect';
+  final _fields=<String,String>{'remote':'','query':'','email':'','code':'','peer':'','alias':''};
+  Set<String> _favorites={};
+  List<Map<String,dynamic>> _contacts=[], _sessions=[];
+  late final _user=gFFI.userModel;
+  int get _now => DateTime.now().millisecondsSinceEpoch;
+  bool get _signed => !bind.isDisableAccount() && _user.isLogin && _owner.isNotEmpty;
+  bool get _lan => gFFI.peerTabModel.isVisibleEnabled[2];
+  bool get _active => mounted && !_failed;
+  bool get _onTop => _active && _visible && (ModalRoute.of(context)?.isCurrent ?? true);
+  bool get _isList => _page=='connect'||_page=='devices'||_page=='sessions';
+
+  @override
+  void initState(){
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _scope();
+    _startup=Timer(const Duration(seconds:11),_fallback);
+    _tick=Timer.periodic(const Duration(seconds:1),(_){
+      if(!_onTop) return;
+      _scope();
+      if(_now>=_clearAt) _notice='';
+      if(++_polls%30==0 && _isList && !_busy && !_loading){
+        if(_kind=='devices' && _signed) {
+          unawaited(_load(silent:true));
+        } else {
+          _online();
+        }
+      }
+      _sync();
+    });
+    unawaited(_init());
+  }
+  Future<void> _init() async {
+    try {
+      _me=await bind.mainGetMyId();
+      _version=await bind.mainGetVersion();
+      final last=await bind.mainGetLastRemoteId();
+      if(_fields['remote']!.isEmpty) _fields['remote']=last;
+      if(!_active)return;
+      bind.mainLoadFavPeers();
+      await _load();
+    } catch(_){ if(_active){_error='加载设备失败，请刷新';_sync();} }
+  }
+  @override
+  void didChangeDependencies(){
+    super.didChangeDependencies();
+    _dark=Theme.of(context).brightness==Brightness.dark;
+    WidgetsBinding.instance.addPostFrameCallback((_){if(_active) _sync();});
+  }
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state){
+    _visible=state==AppLifecycleState.resumed;
+    _channel?.invokeMethod<void>('visible',_visible);
+    if(_visible && _active){
+      _scope();
+      if(!_busy && _isList) unawaited(_load(silent:true));
+      _sync();
+    }
+  }
+  @override
+  void dispose(){
+    _tick?.cancel();_startup?.cancel();_request++;
+    WidgetsBinding.instance.removeObserver(this);
+    _channel?.setMethodCallHandler(null);
+    _fields.clear();_sessions.clear();_contacts.clear();
+    super.dispose();
+  }
+  void _fallback(){
+    if(!_active)return;
+    _failed=true;
+    _startup?.cancel();_tick?.cancel();
+    widget.fallback();
+  }
+  void _clearSelection(){
+    _confirm='';_expanded='';_search=false;_fields['query']='';
+    _notice='';_error='';
+  }
+  void _scope(){
+    final owner=_user.userName.value, epoch=_user.burgerEpoch;
+    if(owner==_owner && epoch==_epoch)return;
+    _epoch=epoch;_owner=owner;_generation++;_request++;_loading=false;
+    _contacts=[];_sessions=[];_revision='';_retryUntil=0;
+    _clearSelection();
+    for(final key in ['code','email','peer','alias']) {_fields[key]='';}
+    if(_page=='login' && _signed){_page=_from;_kind=_page=='devices'?(bind.isDisableGroupPanel()?'contacts':'devices'):'recent';}
+    if(['account','delete','sessions','add'].contains(_page)) {_page='settings';_kind='recent';}
+    if(_page=='devices' && _signed) scheduleMicrotask((){if(_active && _page=='devices') unawaited(_load());});
+  }
+  List<Map<String,dynamic>> _rows(){
+    if(!_isList || (_page!='connect' && !_signed))return [];
+    if(_kind=='sessions')return _sessions;
+    if(_kind=='contacts') {
+      final online=gFFI.abModel.currentAbPeers.where((p)=>p.online).map((p)=>p.id).toSet();
+      return [for(final item in _contacts) {
+      ...item,'current':item['id']==_me,'fav':_favorites.contains(item['id']),
+      'online':online.contains(item['id']),
+      }];
+    }
+    final List<Peer> list;
+    switch(_kind){
+      case 'recent': list=gFFI.recentPeersModel.peers;break;
+      case 'favorites': list=gFFI.favoritePeersModel.peers;break;
+      case 'lan': list=_lan?gFFI.lanPeersModel.peers:<Peer>[];break;
+      case 'devices': list=gFFI.groupModel.peers;break;
+      default:return [];
+    }
+    return [for(final p in list) if(p.id.isNotEmpty && p.id!='...') {
+      'id':p.id,'title':[p.alias,p.hostname,p.username,p.id].firstWhere((s)=>s.trim().isNotEmpty),
+      'os':p.platform,'online':p.online,'current':p.id==_me,'fav':_favorites.contains(p.id),
+    }];
+  }
+  void _online(){
+    if(!_active||_kind=='sessions')return;
+    final ids=_rows().map((p)=>p['id'] as String).where((id)=>id!=_me).take(100).toList();
+    if(ids.isNotEmpty)bind.queryOnlines(ids:ids);
+  }
+  Future<Map<String,dynamic>> _account(String action,[Map<String,dynamic> data=const {}]) =>
+    _user.burgerAccountAction(action,_owner,_epoch,data);
+  Future<void> _load({bool silent=false}) async{
+    if(!_active || !_isList || (_page!='connect'&&!_signed))return;
+    final serial=++_request, gen=_generation, kind=_kind;
+    bool valid()=>_active && _request==serial && gen==_generation &&
+      _epoch==_user.burgerEpoch && _owner==_user.userName.value;
+    _loading=!silent;
+    if(!silent)_error='';
+    _sync();
+    try{
+      final favs=(await bind.mainGetFav()).toSet();
+      if(!valid())return;
+      _favorites=favs;
+      if(kind=='recent') {await bind.mainLoadRecentPeers();}
+      if(kind=='favorites') {await bind.mainLoadFavPeers();}
+      if(kind=='lan' && _lan){await bind.mainLoadLanPeers();await bind.mainDiscover();}
+      if(kind=='devices' && !bind.isDisableGroupPanel()){
+        await gFFI.groupModel.pull(force:true,quiet:true);
+        if(valid()) _error=gFFI.groupModel.groupLoadError.value;
+      }
+      if(kind=='sessions'||kind=='contacts'){
+        final data=await _account(kind);
+        if(!valid())return;
+        final rows=(data['rows'] as List).cast<Map<String,dynamic>>().toList();
+        if(kind=='sessions'){_sessions=rows;}else{
+          _contacts=rows;_revision=data['revision'] as String;
+        }
+      }
+      if(valid())_online();
+    }catch(e){if(valid())_error=e is RequestException?e.cause:'暂时无法加载，请刷新';}
+    finally{ if(_active && _request==serial){_loading=false;_sync();} }
+  }
+  void _message(String msg){_notice=msg;_clearAt=_now+3200;}
+  Future<void> _sync() async {
+    final channel=_channel;
+    if(!_active || channel==null)return;
+    _scope();
+    final q=_fields['query']!.trim().toLowerCase();
+    final body=jsonEncode({
+      'host':_host,'generation':_generation,'page':_page,'list':_kind,
+      'version':_version,'upgrade':stateGlobal.updateUrl.value.isNotEmpty,
+      'rows':_rows().where((p)=>q.isEmpty||[p['id'],p['title'],p['os']].join(' ').toLowerCase().contains(q)).toList(),
+      'expanded':_expanded,'confirm':_confirm,'searching':_search,'busy':_busy,
+      'loading':_loading,'notice':_notice,'error':_error,'dark':_dark,'theme':MyTheme.getThemeModePreference().name,
+      'retry':((_retryUntil-_now)/1000).ceil().clamp(0,60),
+      'account':!bind.isDisableAccount(),'group':!bind.isDisableGroupPanel(),'book':!bind.isDisableAb(),
+      'hosting':!bind.isOutgoingOnly(),'allowed':!bind.isDisableSettings(),'lan':_lan,
+      'signed':_signed,'owner':_signed?_owner:'','name':_signed?_user.displayNameOrUserName:'',
+      for(final key in ['remote','peer','query','alias','email'])key:_fields[key],
+      'code':'•'*_fields['code']!.length,
+    });
+    if(body==_last)return;
+    _last=body;
+    try{if(await channel.invokeMethod<bool>('sync',body)!=true && channel==_channel)_fallback();}
+    catch(_){if(channel==_channel)_fallback();}
+  }
+  void _attach(int id){
+    if(!_active)return;
+    _channel?.setMethodCallHandler(null);
+    _host=id;_last='';
+    _channel=MethodChannel('burger/gpui/$id')..setMethodCallHandler(_receive);
+    _sync();
+  }
+  Future<dynamic> _receive(MethodCall call) async{
+    if(!_active)return;
+    if(call.method=='ready'){_startup?.cancel();return;}
+    if(call.method=='unavailable'){_fallback();return;}
+    if(!_onTop||_busy)return;
+    _scope();
+    final input=call.method=='input';
+    if(!input && call.method!='action')return;
+    final Map event=input?call.arguments:jsonDecode(call.arguments as String);
+    if(event['generation']!=_generation||(!input && event['host']!=_host))return;
+    _busy=true;_notice='';_error='';
+    final wait=Timer(const Duration(milliseconds:160),(){if(_active)_sync();});
+    try{
+      if(input){
+        final key=event['field'] as String,value=(event['text'] as String).trim();
+        if(key=='nickname' && _page=='account' && _signed){
+          await _user.setBurgerNickname(value);_message('昵称已保存');
+        }else if(_fields.containsKey(key)){
+          if(key=='email' && value!=_fields[key])_fields['code']='';
+          _fields[key]=value;_confirm='';
+        }
+      }else{await _act(event['op'] as String);}
+    }on RequestException catch(e){_error=e.cause;}
+    catch(_){_error='操作失败，请重试';}
+    finally{wait.cancel();_busy=false;if(_active)_sync();}
+  }
+  void _go(String page,[String? kind]){
+    if(!_active)return;
+    _generation++;_request++;_loading=false;_clearSelection();
+    _fields['code']='';
+    if(page=='login') _from=_page;
+    if(page=='add'){_returnPage=_page;_returnKind=_kind;}
+    if(page=='delete'||_page=='delete')_retryUntil=0;
+    _page=page;
+    _kind=kind??(page=='devices'?(bind.isDisableGroupPanel()?'contacts':'devices'):page=='sessions'?'sessions':'recent');
+    if(_isList)unawaited(_load());
+  }
+  Future<bool> _back({bool fromButton=false})async{
+    if(await _channel?.invokeMethod<bool>('back')==true)return false;
+    if((_busy && !fromButton) || !_active)return false;
+    if(_confirm.isNotEmpty){_confirm='';}
+    else if(_expanded.isNotEmpty){_expanded='';}
+    else if(_search){_search=false;_fields['query']='';}
+    else if(_page=='connect'){return true;}
+    else if(_page=='login'){_go(_from);}
+    else if(_page=='add'){_go(_returnPage,_returnKind);}
+    else if(_page=='sessions'||_page=='delete'){_go('account');}
+    else if(_page=='account'){_go('settings');}
+    else{_go('connect');}
+    _sync();
+    return false;
+  }
+  Future<void> _edit(String field)async{
+    const hints={'remote':'输入远程设备 ID','query':'搜索设备名称或 ID','nickname':'昵称',
+      'email':'邮箱地址','code':'6 位验证码','peer':'设备 ID','alias':'备注（选填）'};
+    if(!hints.containsKey(field))return;
+    await _channel?.invokeMethod<void>('edit',{
+      'field':field,'hint':hints[field],'dark':_dark,
+      'text':field=='nickname'?_user.displayNameOrUserName:_fields[field],
+    });
+  }
+  Future<void> _route(Widget child,[String? title])async{
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder:(_)=>title==null?
+      child:Scaffold(appBar:AppBar(title:Text(title)),body:SafeArea(child:child))));
+    if(_active){_last='';_scope();}
+  }
+  Future<void> _act(String action) async{
+    final split=action.indexOf('|');
+    final op=split<0?action:action.substring(0,split), arg=split<0?'':action.substring(split+1);
+    bool known(String id)=>id.isNotEmpty && _rows().any((v)=>v['id']==id);
+    switch(op){
+      case 'go':
+        if(['delete','sessions','account','add'].contains(arg)&&!_signed)return;
+        if(arg=='add'){_fields['alias']='';_fields['peer']='';}
+        _go(arg);return;
+      case 'list':
+        if(arg=='lan'&&!_lan)return;
+        _go(_page,arg);return;
+      case 'back':
+        await _back(fromButton:true);return;
+      case 'edit':await _edit(arg);return;
+      case 'search':_search=true;_expanded='';_confirm='';await _edit('query');return;
+      case 'endSearch':_search=false;_fields['query']='';return;
+      case 'refresh':await _load();return;
+      case 'dismiss':return;
+      case 'more':
+        if(known(arg)){_expanded=_expanded==arg?'':arg;_confirm='';}return;
+      case 'ask':_confirm=arg;return;
+      case 'cancel':_confirm='';return;
+      case 'confirm':
+        if(_confirm!=arg||arg.isEmpty)return;
+        _confirm='';
+        if(arg=='logout' && _page=='account' && _signed){
+          await _user.logOut();_scope();_go('settings');_message('已退出登录');return;
+        }
+        if(arg=='delete' && _page=='delete' && _signed){
+          await _account('deleteAccount',{'code':_fields['code'],'confirmed':true});
+          _scope();_go('settings');_message('账户已注销');return;
+        }
+        final id=_expanded;
+        if(!known(id))return;
+        if(arg=='forget|$id'&&_kind=='devices'){
+          await _account('forgetDevice',{'id':id,'confirmed':true});_message('已从我的设备移除');
+        }else if(arg=='revoke|$id'&&_kind=='sessions'){
+          await _account('revoke',{'id':id});_message('该设备已退出登录');
+        }else if(arg=='remove|$id'&&_kind=='contacts'){
+          await _account('removeContact',{'id':id,'revision':_revision});_message('已从通讯录移除');
+        }else if(arg=='clear|$id'&&_kind=='recent'){
+          await bind.mainRemovePeer(id:id);await bind.mainLoadFavPeers();_message('记录已删除');
+        }else{return;}
+        _expanded='';await _load();return;
+      case 'dial':
+      case 'connect':
+      case 'approval':
+      case 'camera':
+      case 'terminal':
+      case 'files':
+        if(bind.isIncomingOnly() || (op!='dial' && !known(arg)))return;
+        final id=(op=='dial'?_fields['remote']!:arg).replaceAll(RegExp(r'\s'),'');
+        if(id.isEmpty){await _edit('remote');return;}
+        if(id==_me||id==await bind.mainGetMyId()){_error='不能连接本机';return;}
+        if(!_onTop)return;
+        _fields['remote']=id;_expanded='';
+        await connect(context,id,isFileTransfer:op=='files',isTerminal:op=='terminal',
+          isViewCamera:op=='camera',loginMethod:op=='approval'?'request-approval':'');
+        if(_active)await bind.mainLoadRecentPeers();
+        return;
+      case 'favorite':
+        if(!known(arg))return;
+        final favs=(await bind.mainGetFav()).toList();
+        final removed=favs.remove(arg);
+        if(!removed)favs.add(arg);
+        await bind.mainStoreFav(favs:favs);
+        _favorites=favs.toSet();await bind.mainLoadFavPeers();_expanded='';
+        _message(removed?'已取消收藏':'已加入收藏');return;
+      case 'copy':
+        if(!known(arg))return;
+        await Clipboard.setData(ClipboardData(text:arg));_message('设备 ID 已复制');return;
+      case 'book':if(_signed && !bind.isDisableAb())_go('devices','contacts');return;
+      case 'save':
+        if(!_signed || !known(arg))return;
+        final book=await _account('contacts');
+        if(!_active || _epoch!=_user.burgerEpoch || _owner!=_user.userName.value)return;
+        _revision=book['revision'] as String;
+        _fields['peer']=arg;_fields['alias']='';_go('add');return;
+      case 'add':
+        if(!_signed || _page!='add')return;
+        await _account('addContact',{'revision':_revision,'id':_fields['peer'],'alias':_fields['alias']});
+        _go('devices','contacts');_message('设备已添加');return;
+      case 'sendCode':
+        if(_now<_retryUntil)return;
+        if(_page=='login'){await _user.sendBurgerCode(_fields['email']!);}
+        else if(_page=='delete' && _signed){await _account('deleteCode');}
+        else{return;}
+        _retryUntil=_now+60000;_message('验证码已发送，请查收邮件');return;
+      case 'login':
+        if(_page!='login'||_signed)return;
+        await _user.loginBurgerEmail(_fields['email']!,_fields['code']!);
+        if(!_active)return;
+        _fields['code']='';_scope();
+        if(_page=='login')_go(_from);
+        _message('登录成功');return;
+      case 'theme':
+        if(bind.isDisableSettings()||isOptionFixed(kCommConfKeyTheme))return;
+        MyTheme.changeDarkMode(ThemeMode.values.byName(arg));return;
+      case 'display':if(!bind.isDisableSettings())await _route(burgerDisplayPage());return;
+      case 'advanced':if(!bind.isDisableSettings())await _route(SettingsPage(),'更多设置');return;
+      case 'keyboard':if(!bind.isDisableSettings())await _route(const MobileKeyboardShortcutsPage());return;
+      case 'sharing':if(!bind.isOutgoingOnly())await _route(ServerPage(),'屏幕共享');return;
+      case 'about':showAbout(gFFI.dialogManager);return;
+      case 'update':
+        final url=stateGlobal.updateUrl.value.isEmpty?await triggerManualUpdateCheck():stateGlobal.updateUrl.value;
+        if(_active && url!=null && url.isNotEmpty)await widget.update(url);
+        return;
+    }
+  }
+  @override
+  Widget build(BuildContext context)=>WillPopScope(onWillPop:_back,child:PlatformViewLink(
+    viewType:'burger/gpui',
+    surfaceFactory:(context,controller)=>AndroidViewSurface(
+      controller:controller as AndroidViewController,
+      gestureRecognizers:{Factory<OneSequenceGestureRecognizer>(()=>EagerGestureRecognizer())},
+      hitTestBehavior:PlatformViewHitTestBehavior.opaque,
+    ),
+    onCreatePlatformView:(params){
+      final c=PlatformViewsService.initExpensiveAndroidView(
+        id:params.id,viewType:params.viewType,layoutDirection:TextDirection.ltr,
+        creationParams:const <String,dynamic>{},creationParamsCodec:const StandardMessageCodec(),
+        onFocus:()=>params.onFocusChanged(true));
+      c.addOnPlatformViewCreatedListener(params.onPlatformViewCreated);
+      c.addOnPlatformViewCreatedListener(_attach);
+      c.create().catchError((Object _){_fallback();});
+      return c;
+    },
+  ));
+}
+''', "mobile_gpui_controller")
+    marker = "class HomePageState extends State<HomePage> {"
+    replace_exact(home, marker, marker + "\n  bool _burgerFallback = false;", "mobile_gpui_fallback")
+    marker = "  Widget build(BuildContext context) {\n    return WillPopScope("
+    replace_exact(home, marker, """  Widget build(BuildContext context) {
+    if (isAndroid && !bind.isIncomingOnly() && !_burgerFallback) {
+      return Scaffold(body: SafeArea(child: ConnectionPage(
+        appBarActions: [],
+        burgerFallback: () { if (mounted) setState(() => _burgerFallback = true); },
+      )));
+    }
+    return WillPopScope(""", "mobile_gpui_root")
+    replace_exact(conn, "import 'home_page.dart';", "import 'home_page.dart';\nimport 'burger_gpui_home.dart';", "mobile_gpui_import")
+    replace_exact(conn, "  ConnectionPage({Key? key, required this.appBarActions}) : super(key: key);",
+                  "  final VoidCallback? burgerFallback;\n  ConnectionPage({Key? key, required this.appBarActions, this.burgerFallback}) : super(key: key);", "mobile_gpui_args")
+    marker = "    Provider.of<FfiModel>(context);\n    return CustomScrollView("
+    replace_exact(conn, marker, """    Provider.of<FfiModel>(context);
+    if (widget.burgerFallback != null) {
+      return BurgerMobileHome(fallback: widget.burgerFallback!, update: _handleAndroidAutoUpdate);
+    }
+    return CustomScrollView(""", "mobile_gpui_view")
+    replace_exact(conn, "        if (lastRemoteId != _idController.id) {", "        if (mounted && lastRemoteId != _idController.id) {", "mobile_gpui_last_id")
+    marker = "class _DisplayPage extends StatefulWidget {"
+    replace_exact(settings, marker, "Widget burgerDisplayPage() => const _DisplayPage();\n\n" + marker, "mobile_gpui_display")
+    marker = "class MainActivity : FlutterActivity() {"
+    replace_exact(activity, marker, "@androidx.annotation.Keep\n" + marker + "\n" + r'''    // This surface owns the Android shell only. Remote sessions keep their
+    // Flutter texture and existing input pipeline. No RustDesk ABI changes.
+    private var burgerView: BurgerGpuiView? = null
+    private external fun gpuiCreate(): Boolean
+    private external fun gpuiSurface(surface: android.view.Surface?, density: Float): Boolean
+    private external fun gpuiLifecycle(active: Boolean)
+    private external fun gpuiPointer(action: Int, id: Int, x: Float, y: Float)
+    private external fun gpuiSync(body: String)
+    private external fun gpuiFrames(): Long
+
+    @androidx.annotation.Keep
+    fun burgerGpuiAction(payload: String) {
+        runOnUiThread {
+            val current = burgerView ?: return@runOnUiThread
+            val event = runCatching { JSONObject(payload) }.getOrNull() ?: return@runOnUiThread
+            if (event.optInt("host", -1) == current.hostId && current.ready && !current.editing) {
+                current.channel.invokeMethod("action", payload)
+            }
+        }
+    }
+
+    private fun setupBurgerGpui(engine: FlutterEngine) {
+        engine.platformViewsController.registry.registerViewFactory("burger/gpui",
+            object : io.flutter.plugin.platform.PlatformViewFactory(io.flutter.plugin.common.StandardMessageCodec.INSTANCE) {
+                override fun create(context: Context, viewId: Int, args: Any?): io.flutter.plugin.platform.PlatformView {
+                    burgerView?.release()
+                    return BurgerGpuiView(context, viewId, engine).also { burgerView = it }
+                }
+            })
+    }
+
+    private inner class BurgerGpuiView(ctx: Context, val hostId: Int, engine: FlutterEngine) :
+        io.flutter.plugin.platform.PlatformView, android.view.SurfaceHolder.Callback {
+        val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "burger/gpui/$hostId")
+        private val root = android.widget.FrameLayout(ctx)
+        private val surface = android.view.SurfaceView(ctx)
+        private val density get() = root.resources.displayMetrics.density
+        private var initialized = false
+        private var attached = false
+        private var disposed = false
+        private var error = false
+        private var epoch = 0L
+        private var epochSent = 0L
+        private var firstFrame = -1L
+        private var startTime = 0L
+        private var pointer = -1
+        private var editor: android.widget.LinearLayout? = null
+        val editing get() = editor != null
+        var ready = false
+            private set
+        private val monitor = object : Runnable {
+            override fun run() {
+                if (disposed || !attached || error) return
+                if (gpuiFrames() > firstFrame) {
+                    ready = true
+                    channel.invokeMethod("ready", null)
+                } else if (android.os.SystemClock.elapsedRealtime() - startTime < 9000L) {
+                    root.postDelayed(this, 100L)
+                } else {
+                    fail()
+                }
+            }
+        }
+        init {
+            root.addView(surface, android.widget.FrameLayout.LayoutParams(-1,-1))
+            surface.holder.addCallback(this)
+            surface.setOnTouchListener { _, event ->
+                if (!ready || !attached || editing) return@setOnTouchListener true
+                when (event.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        pointer = event.getPointerId(0)
+                        gpuiPointer(0, pointer, event.x, event.y)
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        val i = event.findPointerIndex(pointer)
+                        if (i >= 0) gpuiPointer(2, pointer, event.getX(i), event.getY(i))
+                    }
+                    android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_POINTER_UP -> {
+                        val i = event.actionIndex
+                        if (pointer == event.getPointerId(i)) {
+                            gpuiPointer(1, pointer, event.getX(i), event.getY(i))
+                            pointer = -1
+                        }
+                    }
+                    android.view.MotionEvent.ACTION_CANCEL -> cancelTouch()
+                }
+                true
+            }
+            channel.setMethodCallHandler { call, result ->
+                if (disposed) { result.success(false); return@setMethodCallHandler }
+                when (call.method) {
+                    "sync" -> {
+                        val json = call.arguments as? String
+                        if (!initialized || error || json == null) { result.success(false); return@setMethodCallHandler }
+                        val next = JSONObject(json).getLong("generation")
+                        if (epoch != next) closeEditor()
+                        epoch = next
+                        val first = epochSent == 0L
+                        epochSent = next
+                        gpuiSync(json)
+                        if (first && ready) channel.invokeMethod("ready", null)
+                        result.success(true)
+                    }
+                    "edit" -> {
+                        openEditor(call.arguments as Map<*, *>)
+                        result.success(null)
+                    }
+                    "back" -> { val wasEditing = editing; closeEditor(); result.success(wasEditing) }
+                    "visible" -> {
+                        if (initialized && attached) gpuiLifecycle(call.arguments == true)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 26) {
+                initialized = try {
+                    System.loadLibrary("burger_gpui_android")
+                    gpuiCreate()
+                } catch (_: LinkageError) { false } catch (_: RuntimeException) { false }
+            }
+        }
+
+        private fun cancelTouch() {
+            if (pointer >= 0 && initialized) gpuiPointer(3, pointer, 0f, 0f)
+            pointer = -1
+        }
+        private fun fail() {
+            if (disposed || error) return
+            error = true
+            ready = false
+            root.post { if (!disposed) channel.invokeMethod("unavailable", null) }
+        }
+        private fun attach(holder: android.view.SurfaceHolder) {
+            if (!initialized || disposed || error || !holder.surface.isValid || holder.surfaceFrame.width() <= 0 || holder.surfaceFrame.height() <= 0) return
+            val frame = gpuiFrames()
+            if (!gpuiSurface(holder.surface, density)) { fail(); return }
+            if (!attached) {
+                attached = true
+                gpuiLifecycle(true)
+                firstFrame = frame
+                startTime = android.os.SystemClock.elapsedRealtime()
+                root.postDelayed(monitor, 100L)
+            }
+        }
+        override fun surfaceCreated(holder: android.view.SurfaceHolder) = attach(holder)
+        override fun surfaceChanged(holder: android.view.SurfaceHolder, format: Int, width: Int, height: Int) = attach(holder)
+        override fun surfaceDestroyed(holder: android.view.SurfaceHolder) = detachSurface()
+        private fun detachSurface() {
+            root.removeCallbacks(monitor)
+            cancelTouch()
+            if (attached) {
+                attached = false
+                ready = false
+                gpuiLifecycle(false)
+                gpuiSurface(null, density)
+            }
+        }
+
+        private fun closeEditor() {
+            val bar = editor ?: return
+            editor = null
+            val input = bar.getChildAt(0) as android.widget.EditText
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            imm.hideSoftInputFromWindow(input.windowToken, 0)
+            input.setText("")
+            root.removeView(bar)
+        }
+        private fun openEditor(args: Map<*, *>) {
+            closeEditor()
+            val key = args["field"] as? String ?: return
+            val at = epoch
+            val dark = args["dark"] == true
+            val ink = if (dark) 0xfff8f8fa.toInt() else 0xff1b1b1c.toInt()
+            val paper = if (dark) 0xff242426.toInt() else 0xffffffff.toInt()
+            val bar = android.widget.LinearLayout(root.context)
+            editor = bar
+            val margin = (8 * density).toInt()
+            bar.orientation = android.widget.LinearLayout.HORIZONTAL
+            bar.gravity = android.view.Gravity.CENTER_VERTICAL
+            bar.setPadding(margin, margin, margin, margin)
+            bar.setBackgroundColor(paper)
+            bar.elevation = 6f * density
+            val field = android.widget.EditText(root.context)
+            field.setTextColor(ink)
+            field.setHintTextColor(if (dark) 0xffbcbcc0.toInt() else 0xff727276.toInt())
+            field.hint = args["hint"] as? String
+            field.textSize = 16f
+            field.setSingleLine(true)
+            field.inputType = when (key) {
+                "email" -> 0x21
+                "code" -> 0x12
+                "remote", "peer" -> 0x80001
+                else -> 1
+            }
+            field.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE or 0x1000000 or 0x10000000
+            field.filters = arrayOf(android.text.InputFilter.LengthFilter(when(key) {
+                "code" -> 6
+                "nickname" -> 48
+                "alias" -> 128
+                else -> 254
+            }))
+            field.setText(args["text"] as? String ?: "")
+            field.setSelectAllOnFocus(true)
+            fun finish() {
+                if (editor !== bar) return
+                val text = field.text.toString()
+                closeEditor()
+                if (epoch == at && !disposed) channel.invokeMethod("input", mapOf("field" to key, "text" to text, "generation" to at))
+            }
+            field.setOnEditorActionListener { _, action, e ->
+                if (action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE || e?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                    finish(); true
+                } else false
+            }
+            bar.addView(field, android.widget.LinearLayout.LayoutParams(0, (48*density).toInt(), 1f))
+            for (caption in arrayOf("取消","完成")) {
+                val button = android.widget.Button(root.context, null, android.R.attr.borderlessButtonStyle)
+                button.text = caption
+                button.setTextColor(ink)
+                button.textSize = 15f
+                button.setPadding(0,0,0,0)
+                button.setOnClickListener { if (caption == "完成") finish() else closeEditor() }
+                bar.addView(button, android.widget.LinearLayout.LayoutParams((54*density).toInt(), (48*density).toInt()))
+            }
+            root.addView(bar, android.widget.FrameLayout.LayoutParams(-1,-2,android.view.Gravity.BOTTOM))
+            field.requestFocus()
+            field.post {
+                if (editor === bar) (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                    .showSoftInput(field, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+        override fun getView(): android.view.View = root
+        fun release() {
+            if (disposed) return
+            disposed = true
+            closeEditor()
+            surface.holder.removeCallback(this)
+            detachSurface()
+            channel.setMethodCallHandler(null)
+        }
+        override fun dispose() {
+            release()
+            if (burgerView === this) burgerView = null
+        }
+    }
+''', "mobile_gpui_android")
+    marker = "        super.configureFlutterEngine(flutterEngine)"
+    replace_exact(activity, marker, marker + "\n        setupBurgerGpui(flutterEngine)", "mobile_gpui_register")
+    marker = "        super.onDestroy()"
+    replace_exact(activity, marker, "        burgerView?.release()\n        burgerView = null\n" + marker, "mobile_gpui_dispose")
 
 
 def apply_burger_portable_update(update_base_url: str) -> None:
