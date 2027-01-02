@@ -1948,6 +1948,14 @@ def apply_burger_ios() -> None:
     import json
     import plistlib
 
+    # The controller-only iOS build has no server clock. The Android
+    # sampler does not run here, including when the Rust compiler still
+    # type-checks the disabled branch.
+    source = pathlib.Path("src/client/io_loop.rs")
+    replace_exact(source, 'self.burger_probe.begin(crate::server::burger_media_ms())',
+                  'self.burger_probe.begin(0)', 'ios_input_disabled')
+    replace_exact(source, 'self.burger_probe.received(msg_in.burger_input_sample, crate::server::burger_media_ms());',
+                  '// Android-only input sampling.', 'ios_input_disabled_echo')
     ios = pathlib.Path("flutter/ios")
     runner = ios / "Runner"
     bundle_id = "com.anicille.burgerremote"
@@ -2217,8 +2225,8 @@ def main() -> None:
     pub_key = os.environ.get("RS_PUB_KEY", "").strip()
     update_base_url = os.environ.get("UPDATE_BASE_URL", "").strip().rstrip("/")
     update_pub_key_bytes = os.environ.get("UPDATE_PUB_KEY_BYTES", "").strip()
-    version = os.environ.get("BURGER_VERSION", "1.5.41").strip()
-    build_num = os.environ.get("BURGER_BUILD_NUM", "109").strip()
+    version = os.environ.get("BURGER_VERSION", "1.5.45").strip()
+    build_num = os.environ.get("BURGER_BUILD_NUM", "113").strip()
 
     if not server or not pub_key:
         raise RuntimeError("RENDEZVOUS_SERVER and RS_PUB_KEY env vars must be set")
@@ -3513,7 +3521,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     replace_exact(
         manifest,
         '    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />',
-        '    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
+        '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
         "android_install_packages_permission",
     )
     replace_exact(
@@ -3521,12 +3529,6 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
         '        android:label="RustDesk"',
         '        android:label="Burger Remote"',
         "android_app_label",
-    )
-    replace_exact(
-        manifest,
-        '            android:label="RustDesk Input"',
-        '            android:label="Burger Remote Input"',
-        "android_input_label",
     )
     replace_exact(
         manifest,
@@ -3654,6 +3656,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_pacing()
     apply_burger_fresh_stream()
     apply_burger_ack_bursts()
+    apply_burger_android_view()
     apply_burger_portable_update(update_base_url)
     apply_burger_accounts(update_host)
     apply_burger_book_preferences()
@@ -3661,10 +3664,375 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     apply_burger_account_tools(update_host)
     apply_burger_android_shortcuts()
     apply_burger_my_devices()
+    apply_android_controller_only(manifest, main_activity)
+    apply_android_wifi_p2p()
+    apply_android_gpui(main_activity)
     if os.environ.get("BURGER_TARGET") == "ios":
         apply_burger_ios()
 
     print(f"All Burger Remote v{version} customizations applied cleanly.")
+
+
+def apply_android_wifi_p2p() -> None:
+    # Android-only peer socket selection. Keep the rendezvous, relay, public
+    # punches, DNS and other sessions on their existing networks.
+    application = pathlib.Path(
+        "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainApplication.kt")
+    replace_exact(application, "    companion object {", r"""    // Called on the dial worker, once per LAN candidate. Never retain a
+    // Network across changes of access point or pin the whole process to Wi-Fi.
+    @androidx.annotation.Keep
+    @Suppress("DEPRECATION")
+    fun burgerBindLan(fd: Int, peer: Int): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 23) return false
+        return try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val wifi = cm.allNetworks.singleOrNull { network ->
+                val caps = cm.getNetworkCapabilities(network) ?: return@singleOrNull false
+                if (!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+                    !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    return@singleOrNull false
+                }
+                cm.getLinkProperties(network)?.linkAddresses?.any { link ->
+                    val address = link.address
+                    address is java.net.Inet4Address && burgerOnLink(
+                        java.nio.ByteBuffer.wrap(address.address).int, link.prefixLength, peer)
+                } == true
+            } ?: return false
+            // fromFd duplicates the descriptor. Rust owns the original.
+            android.os.ParcelFileDescriptor.fromFd(fd).use { wifi.bindSocket(it.fileDescriptor) }
+            true
+        } catch (e: Exception) {
+            // VPN lockdown, missing permission or a disappearing network.
+            Log.i(TAG, "Wi-Fi socket unavailable: " + e.javaClass.simpleName)
+            false
+        }
+    }
+
+    companion object {
+        internal fun burgerOnLink(local: Int, prefix: Int, peer: Int): Boolean {
+            if (prefix !in 1..31 || local == peer) return false
+            val mask = -1 shl (32 - prefix)
+            if ((local and mask) != (peer and mask)) return false
+            val host = peer and mask.inv()
+            return prefix == 31 || (host != 0 && host != mask.inv())
+        }
+""", "android_wifi_socket")
+
+    # Reuse the app context captured by onAppStart, even on controller-only
+    # builds where MainService never starts. No Flutter bridge changes.
+    ffi = pathlib.Path("libs/scrap/src/android/ffi.rs")
+    anchor = "fn call_document_storage(request: &str) -> hbb_common::ResultType<String> {"
+    replace_exact(ffi, anchor, r"""pub fn burger_bind_lan(fd: i32, peer: std::net::Ipv4Addr) -> bool {
+    let Some(context) = APPLICATION_CONTEXT.read().unwrap().clone() else { return false };
+    let vm = JVM.read().unwrap();
+    let Some(vm) = vm.as_ref() else { return false };
+    let Ok(mut env) = vm.attach_current_thread_as_daemon() else { return false };
+    let result = env.with_local_frame(4, |env| -> JniResult<bool> {
+        env.call_method(&context, "burgerBindLan", "(II)Z", &[
+            JValue::Int(fd), JValue::Int(i32::from_be_bytes(peer.octets())),
+        ])?.z()
+    });
+    if result.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    result.unwrap_or(false)
+}
+
+""" + anchor, "android_wifi_jni")
+
+    client = pathlib.Path("src/client.rs")
+    anchor = "fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {"
+    replace_exact(client, anchor, r"""#[cfg(target_os = "android")]
+fn burger_lan_candidate(peer: SocketAddr, is_local: bool, forced: bool) -> bool {
+    is_local && !forced && peer.port() != 0
+        && matches!(peer.ip(), std::net::IpAddr::V4(ip) if ip.is_private())
+}
+
+#[cfg(target_os = "android")]
+async fn burger_android_tcp(
+    peer: SocketAddr, local: SocketAddr, budget: u64, lan: bool,
+) -> ResultType<Stream> {
+    use std::os::fd::AsRawFd;
+    let start = Instant::now();
+    if let (true, SocketAddr::V4(addr)) = (lan, peer) {
+        // The rendezvous socket may have a VPN source address. A LAN listener
+        // needs no NAT port reuse, so give Wi-Fi a fresh ephemeral source.
+        if let Ok(socket) = tokio::net::TcpSocket::new_v4() {
+            if scrap::android::burger_bind_lan(socket.as_raw_fd(), *addr.ip()) {
+                match timeout(budget, socket.connect(peer)).await {
+                    Ok(Ok(stream)) => {
+                        stream.set_nodelay(true).ok();
+                        let source = stream.local_addr()?;
+                        log::info!("Burger LAN: Wi-Fi TCP connected");
+                        return Ok(Stream::from(stream, source));
+                    }
+                    Ok(Err(e)) => log::debug!("Burger LAN: Wi-Fi connect failed: {}", e),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    // Keep working split tunnels and the existing TCP punch source when
+    // Android cannot select Wi-Fi. Never give a retry a second full budget.
+    let left = budget.saturating_sub(start.elapsed().as_millis() as u64);
+    connect_tcp_local(peer, Some(local), left).await
+}
+
+#[cfg(target_os = "android")]
+fn burger_lan_interrupted(error: &hbb_common::anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.is::<tokio::time::error::Elapsed>() || error.to_string() == "Reset by the peer"
+        || matches!(error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset |
+                 ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe | ErrorKind::TimedOut))
+}
+
+""" + anchor, "android_lan_dial")
+    replace_exact(client, """        if allow_tcp_punch {
+            let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);""",
+        """        #[cfg(target_os = "android")]
+        let lan = burger_lan_candidate(peer, is_local, interface.is_force_relay());
+        if allow_tcp_punch {
+            #[cfg(target_os = "android")]
+            let fut = burger_android_tcp(peer, local_addr, connect_timeout, lan);
+            #[cfg(not(target_os = "android"))]
+            let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);""",
+        "android_lan_only")
+    # Auto mode can have two concurrent requests. Don't let one round's
+    # fast relay preempt a viable direct result in the other round.
+    replace_exact(client, """        if has_webrtc_offerer {
+            return race_transports_prefer_webrtc(
+                preferred_fut,
+                vec![fallback_fut],
+                Self::relay_fallback_delay_ms(),""",
+        """        if has_webrtc_offerer || cfg!(target_os = "android") {
+            return race_transports_prefer_webrtc(
+                preferred_fut,
+                vec![fallback_fut],
+                if has_webrtc_offerer { Self::relay_fallback_delay_ms() } else { 600 },""",
+        "android_prefer_pending_p2p")
+    # Preserve the existing ordered IPv4/IPv6 mode when that feature is present.
+    # A transport failure in its native round still gets the enabled UDP/ICE round.
+    native_retry = ""
+    if "enum BurgerDialRound " in client.read_text(encoding="utf-8"):
+        native_retry = """        #[cfg(target_os = "android")]
+        if lan_retry && round == BurgerDialRound::Native {
+            return Err(BurgerTryExtra.into());
+        }
+"""
+    replace_exact(client, r"""        let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
+        let pk: Option<Vec<u8>> = match res {
+            Ok(pk) => pk,
+            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
+                // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
+                // coordinated relay instead of failing the whole attempt. The guard is dropped
+                // first so the bad pc is closed promptly.
+                log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);""",
+        r"""        let handshake = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn);
+        #[cfg(target_os = "android")]
+        let lan_tcp = lan && direct && typ == "TCP";
+        #[cfg(target_os = "android")]
+        let res = if lan_tcp {
+            // A VPN can accept a TCP socket locally without reaching the host.
+            match timeout(2500, handshake).await {
+                Ok(result) => result,
+                Err(elapsed) => Err(elapsed.into()),
+            }
+        } else { handshake.await };
+        #[cfg(target_os = "android")]
+        let lan_retry = lan_tcp && res.as_ref().err().is_some_and(burger_lan_interrupted);
+        #[cfg(not(target_os = "android"))]
+        let (res, lan_retry) = (handshake.await, false);
+""" + native_retry + r"""        let pk: Option<Vec<u8>> = match res {
+            Ok(pk) => pk,
+            Err(e) if (typ == "WebRTC" || lan_retry) && !relay_server.is_empty() => {
+                // Only before login. A newly coordinated relay runs the same
+                // peer verification and cannot re-enter this fallback branch.
+                log::warn!("{} handshake failed ({}), falling back to relay", typ, e);""",
+        "android_lan_handshake_fallback")
+    replace_exact(client, r'''                            "WebRTC secure failed ({}); relay fallback also failed: {}",
+                            e,
+                            relay_e''', r'''                            "{} secure failed ({}); relay fallback also failed: {}",
+                            typ, e, relay_e''', "android_lan_relay_error")
+
+
+def apply_android_controller_only(manifest: pathlib.Path, activity: pathlib.Path) -> None:
+    # The same patcher runs on Windows and Linux. Select by Rust target, not
+    # build host. Both Flutter navigation and RendezvousMediator use these flags.
+    config = pathlib.Path("libs/hbb_common/src/config.rs")
+    for mode, value in (("incoming", "false"), ("outgoing", "true")):
+        signature = f"pub fn is_{mode}_only() -> bool {{\n"
+        replace_exact(
+            config, signature + "    HARD_SETTINGS",
+            signature + '    if cfg!(target_os = "android") {\n'
+            f"        return {value};\n    }}\n    HARD_SETTINGS",
+            f"android_{mode}_only",
+        )
+
+    lib = pathlib.Path("flutter/lib")
+    replace_exact(
+        lib / "main.dart",
+        """  if (isAndroid) {
+    platformFFI.registerEventHandler(
+        'android_needs_deploy',""",
+        """  if (isAndroid && !bind.isOutgoingOnly()) {
+    platformFFI.registerEventHandler(
+        'android_needs_deploy',""",
+        "android_no_deploy_prompt",
+    )
+    server = lib / "models/server_model.dart"
+    replace_exact(
+        server, "    if (!isTest) {\n      Future.delayed(Duration.zero, () async {",
+        "    if (!isTest && !(isAndroid && bind.isOutgoingOnly())) {\n"
+        "      Future.delayed(Duration.zero, () async {",
+        "android_skip_host_polling",
+    )
+    replace_exact(
+        server, "  Future<void> startService() async {\n    _isStart = true;",
+        "  Future<void> startService() async {\n"
+        "    if (isAndroid && bind.isOutgoingOnly()) return;\n    _isStart = true;",
+        "android_no_host_start",
+    )
+    settings = lib / "mobile/pages/settings_page.dart"
+    replace_exact(
+        settings, "    if (state == AppLifecycleState.resumed) {",
+        "    if (state == AppLifecycleState.resumed && !bind.isOutgoingOnly()) {",
+        "android_skip_host_resume",
+    )
+    replace_exact(
+        settings, "      if (_hasIgnoreBattery) {\n        if (await checkAndUpdateIgnoreBatteryStatus()) {",
+        "      if (!bind.isOutgoingOnly() && _hasIgnoreBattery) {\n"
+        "        if (await checkAndUpdateIgnoreBatteryStatus()) {",
+        "android_skip_battery_check",
+    )
+    replace_exact(
+        settings, "      if (await checkAndUpdateStartOnBoot()) {",
+        "      if (!bind.isOutgoingOnly() && await checkAndUpdateStartOnBoot()) {",
+        "android_skip_boot_check",
+    )
+    replace_exact(
+        settings, "      var enableStartOnBoot =\n          await gFFI.invokeMethod(AndroidChannel.kGetStartOnBootOpt);",
+        "      var enableStartOnBoot = !bind.isOutgoingOnly() &&\n"
+        "          await gFFI.invokeMethod(AndroidChannel.kGetStartOnBootOpt);",
+        "android_ignore_legacy_boot_option",
+    )
+    replace_exact(
+        settings, "      var floatingWindowDisabled =\n",
+        "      var floatingWindowDisabled = bind.isOutgoingOnly() ||\n",
+        "android_skip_overlay_check",
+    )
+
+    # Remove Android entry points as well, including on upgrades with old
+    # boot preferences. Voice chat still uses MainActivity's audio recorder.
+    for permission in (
+        "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "RECEIVE_BOOT_COMPLETED",
+        "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PROJECTION",
+        "FOREGROUND_SERVICE_MICROPHONE", "FOREGROUND_SERVICE_SPECIAL_USE",
+    ):
+        replace_exact(
+            manifest, f'    <uses-permission android:name="android.permission.{permission}" />\n',
+            "", f"android_remove_{permission.lower()}",
+        )
+    replace_exact(manifest, """        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter android:priority="1000">
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <!--ACTION_BOOT_COMPLETED for debug test on no root device-->
+                <action android:name="com.carriez.flutter_hbb.DEBUG_BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".InputService"
+            android:enabled="true"
+            android:exported="false"
+            android:label="RustDesk Input"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+""", "", "android_remove_boot_and_input")
+    replace_exact(manifest, """        <activity
+            android:name=".PermissionRequestTransparentActivity"
+            android:excludeFromRecents="true"
+            android:theme="@style/Transparent" />
+
+        <service
+            android:name=".MainService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|mediaProjection|microphone">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="@string/foreground_service_special_use_subtype" />
+        </service>
+
+        <service
+            android:name=".FloatingWindowService"
+            android:enabled="true" />
+
+""", "", "android_remove_screen_host")
+    replace_exact(activity, """        if (MainService.isReady) {
+            Intent(activity, MainService::class.java).also {
+                bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
+            }
+        }
+""", "", "android_remove_service_rebind")
+    replace_exact(activity, """                "init_service" -> {
+                    Intent(activity, MainService::class.java).also {
+                        bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
+                    }
+                    if (MainService.isReady) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    requestMediaProjection()
+                    result.success(true)
+                }""", '                "init_service" -> result.success(false)',
+                  "android_reject_host_init")
+    replace_exact(activity, """    private fun requestMediaProjection() {
+        val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
+            action = ACT_REQUEST_MEDIA_PROJECTION
+        }
+        startActivityForResult(intent, REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION)
+    }
+
+""", "", "android_remove_projection_request")
+    replace_exact(activity, """    override fun onResume() {
+        super.onResume()
+        val inputPer = InputService.isOpen
+        activity.runOnUiThread {
+            flutterMethodChannel?.invokeMethod(
+                "on_state_changed",
+                mapOf("name" to "input", "value" to inputPer.toString())
+            )
+        }
+    }
+
+""", "", "android_remove_input_probe")
+    replace_exact(activity, """    override fun onStop() {
+        super.onStop()
+        val disableFloatingWindow = FFI.getLocalOption("disable-floating-window") == "Y"
+        if (!disableFloatingWindow && MainService.isReady) {
+            startService(Intent(this, FloatingWindowService::class.java))
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        stopService(Intent(this, FloatingWindowService::class.java))
+    }
+""", "", "android_remove_floating_window")
 
 
 def apply_burger_ack_bursts() -> None:
@@ -3894,6 +4262,932 @@ static void ikcp_update_ack(ikcpcb *kcp, IINT32 rtt)''', 'burst_backoff')
     }
     #[test]
     fn pace_only_after_a_loaded_rtt_spike() {''', 'burst_single_test')
+
+
+def apply_burger_android_view() -> None:
+    """Bound Android video latency without changing the bridge or wire format."""
+    def patch(name, before, after, label):
+        replace_exact(pathlib.Path(name), before, after, 'burger_view_' + label)
+
+    codec = 'libs/scrap/src/common/codec.rs'
+    client = 'src/client.rs'
+    io = 'src/client/io_loop.rs'
+    model = 'flutter/lib/models/model.dart'
+    chart = 'flutter/lib/common/widgets/overlay.dart'
+    page = 'flutter/lib/mobile/pages/remote_page.dart'
+    activity = 'flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainActivity.kt'
+    bridge = 'flutter/android/app/src/main/kotlin/ffi.kt'
+
+    # PEER_DECODINGS is locked by Encoder::update. Remember a short-lived loss
+    # of HEVC eligibility, not a user's explicit codec choice. Never change
+    # the reported capabilities or carry a preference into the next session.
+    patch(codec, 'impl Encoder {', r'''// Encoder negotiation can be called several times for the same capability
+// update. Count transitions, not calls. An explicit preference wins.
+struct BurgerCodecHistory {
+    avc_since: Option<Instant>,
+}
+impl BurgerCodecHistory {
+    const fn new() -> Self { Self { avc_since: None } }
+    fn observe(&mut self, now: Instant, connected: bool, auto: bool, was_hevc: bool,
+               avc: bool, hevc: bool) -> bool {
+        if !connected || !auto || !avc {
+            self.avc_since = None;
+            return false;
+        }
+        if !hevc && (was_hevc || self.avc_since.is_some()) {
+            self.avc_since = Some(now);
+        }
+        if self.avc_since.map_or(false, |at| now.saturating_duration_since(at).as_secs() >= 45) {
+            self.avc_since = None;
+        }
+        self.avc_since.is_some()
+    }
+}
+#[cfg(test)]
+mod burger_codec_history_tests {
+    use super::*;
+    #[test]
+    fn one_fallback_then_steady_during_ten_second_oscillation() {
+        let t = Instant::now();
+        let mut h = BurgerCodecHistory::new();
+        let mut hevc = true;
+        let mut switches = 0;
+        for i in 0..180 {
+            let allowed = i % 10 < 3;
+            let hold = h.observe(t + std::time::Duration::from_secs(i), true, true, hevc, true, allowed);
+            let next = allowed && !hold;
+            switches += (next != hevc) as usize;
+            hevc = next;
+        }
+        assert_eq!(switches, 1);
+        assert!(!h.observe(t + std::time::Duration::from_secs(225), true, true, false, true, true));
+    }
+    #[test]
+    fn new_session_manual_choice_or_no_avc_release_the_guard() {
+        for (connected, auto, avc) in [(false,true,true),(true,false,true),(true,true,false)] {
+            let mut h = BurgerCodecHistory::new();
+            let t = Instant::now();
+            assert!(!h.observe(t,true,true,false,true,false));
+            assert!(h.observe(t,true,true,true,true,false));
+            assert!(!h.observe(t,connected,auto,false,avc,true));
+            assert!(!h.observe(t,true,true,false,true,true));
+        }
+    }
+}
+
+impl Encoder {''', 'auto_guard')
+    patch(codec, '''        if h265_useable {
+            auto_codec = CodecFormat::H265;
+        }''', r'''        static BURGER_HISTORY: Mutex<BurgerCodecHistory> = Mutex::new(BurgerCodecHistory::new());
+        let keep_avc = BURGER_HISTORY.lock().unwrap().observe(
+            Instant::now(), !decodings.is_empty(), matches!(preference, PreferCodec::Auto),
+            *format == CodecFormat::H265, h264_useable, h265_useable,
+        );
+        if h265_useable && !keep_avc {
+            auto_codec = CodecFormat::H265;
+        }''', 'avoid_codec_flap')
+
+    # Retain long gaps in their own series. Source idle time does not count
+    # towards the measured extra transit delay and cannot throttle rendering.
+    patch(io, 'if ms <= 500 { thread.burger_in_gap = thread.burger_in_gap.max(ms as u32); }',
+          'thread.burger_in_gap = thread.burger_in_gap.max(ms.min(u32::MAX as u128) as u32);', 'arrival')
+    patch(io, '''                    if gap <= 500 {
+                        burger_max_gap_ms.fetch_max(gap, Ordering::Relaxed);
+                    }''', '''                    burger_max_gap_ms.fetch_max(gap, Ordering::Relaxed);''', 'output')
+    patch(client, 'pending: std::collections::VecDeque<T>,',
+          'pending: std::collections::VecDeque<(T, std::time::Instant)>,', 'stamp_queue')
+    patch(client, '        self.pending.push_back(frame);',
+          '        self.pending.push_back((frame, now));', 'stamp_push')
+    patch(client, '''    pub fn pop(&mut self, generation: u64) -> Option<T> {
+        if generation != self.generation { return None; }
+        self.pending.pop_front()
+    }''', '''    #[cfg(test)]
+    pub fn pop(&mut self, generation: u64) -> Option<T> {
+        self.pop_timed(generation).map(|(item, _)| item)
+    }
+    pub fn pop_timed(&mut self, generation: u64) -> Option<(T, std::time::Instant)> {
+        if generation != self.generation { return None; }
+        self.pending.pop_front()
+    }''', 'stamp_pop')
+    patch(io, '.offer(vf, key, std::time::Instant::now());', '.offer(vf, key, burger_received_at);', 'received_at')
+    patch(client, 'let Some(vf) = video_queue.write().unwrap().pop(generation) else {',
+          'let Some((vf, burger_received)) = video_queue.write().unwrap().pop_timed(generation) else {', 'carry_stamp')
+    patch(client, 'bool, u64, std::time::Instant) + Send,',
+          'bool, u64, std::time::Instant, std::time::Instant) + Send,', 'local_time_type')
+    patch(client, '                                        burger_id, start,',
+          '                                        burger_id, start, burger_received,', 'local_time_call')
+    patch(io, 'pixelbuffer: bool, id: u64, start: std::time::Instant| {',
+          '''pixelbuffer: bool, id: u64, start: std::time::Instant, received: std::time::Instant| {
+                if pixelbuffer {
+                    let ms = received.elapsed().as_millis().min((u32::MAX-1) as u128) as u32;
+                    burger_decode_ms.fetch_max(ms + 1, Ordering::Relaxed);
+                }''', 'local_decode')
+    patch(io, '        let mut burger_last_frame: Option<Instant> = None;',
+          '''        let burger_decode_ms = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut burger_last_frame: Option<Instant> = None;''', 'sample_start')
+    for before, after, label in (
+        ('burger_max_gap_ms: Arc<std::sync::atomic::AtomicU32>,', 'burger_decode_ms: Arc<std::sync::atomic::AtomicU32>,', 'field'),
+        ('burger_max_gap_ms: burger_max_gap_ms.clone(),', 'burger_decode_ms: burger_decode_ms.clone(),', 'new'),
+        ('burger_max_gap_ms: Default::default(),', 'burger_decode_ms: Default::default(),', 'test'),
+    ):
+        patch(io, before, before + '\n            ' + after, 'local_' + label)
+    patch(io, '''                            let local_stats = serde_json::json!({''', '''                            let local_decode: HashMap<_,_> = self.video_threads.iter().filter_map(|(&k, v)|
+                                v.burger_decode_ms.swap(0, Ordering::Relaxed).checked_sub(1).map(|n| (k,n))).collect();
+                            let local_stats = serde_json::json!({
+                                "local_decode": local_decode,''', 'sample_end')
+
+
+    patch(bridge, 'object FFI {', r'''import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.view.Surface
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.view.TextureRegistry
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+// The page owns the texture. Only the video decoder thread submits compressed
+// access units. Flutter sees a handle and sparse measurements, never YUV bytes.
+internal object BurgerViewport {
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var page: Page? = null
+    private var binding: MethodChannel? = null
+
+    fun attach(engine: FlutterEngine) {
+        detach()
+        val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "burger/viewport")
+        binding = channel
+        channel.setMethodCallHandler { call, result ->
+            val epoch = call.argument<Number>("epoch")?.toLong()
+            if (call.method == "close") {
+                if (epoch == page?.epoch) closePage()
+                result.success(null)
+            } else if (call.method == "open" && epoch != null) {
+                closePage()
+                if (Build.VERSION.SDK_INT >= 29) {
+                    try {
+                        val texture = engine.renderer.createSurfaceTexture()
+                        page = Page(epoch, texture, channel)
+                    } catch (_: Exception) {
+                        android.util.Log.w("BurgerVideo", "Texture unavailable, using pixels")
+                    }
+                }
+                result.success(page != null)
+            } else result.notImplemented()
+        }
+    }
+    fun detach() {
+        binding?.setMethodCallHandler(null)
+        binding = null
+        closePage()
+    }
+    private fun closePage() {
+        val old = page ?: return
+        page = null
+        old.close()
+    }
+    fun offer(id: Long, kind: Int, width: Int, height: Int, key: Boolean,
+              age: Int, bytes: ByteArray): Boolean =
+        page?.offer(id, kind, width, height, key, age, bytes) == true
+
+    private class Page(val epoch: Long, val entry: TextureRegistry.SurfaceTextureEntry,
+                       val channel: MethodChannel) {
+        @Volatile var decoder: AvcHevc? = null
+        @Volatile var closed = false
+        private var latest = 0L
+        private val rejected = mutableSetOf<Triple<Int,Int,Int>>()
+        private val worker = HandlerThread("BurgerVideoOut").apply { start() }
+        val events = Handler(worker.looper)
+
+        fun notify(owner: AvcHevc?, kind: String, latency: Int = 0, fps: Int = 0, gap: Int = 0) {
+            main.post {
+                if (page === this && !closed && decoder === owner) {
+                    channel.invokeMethod(kind, mapOf("epoch" to epoch, "id" to entry.id(),
+                        "ms" to latency, "fps" to fps, "gap" to gap))
+                }
+            }
+        }
+        // Decoder start/stop can take a long time on vendor firmware. The
+        // main thread never acquires this lock or waits for a codec.
+        @Synchronized fun offer(id: Long, kind: Int, w: Int, h: Int, key: Boolean,
+                                age: Int, bytes: ByteArray): Boolean {
+            if (closed || id < latest) return false
+            val shape = Triple(kind,w,h)
+            var current = decoder
+            if (id > latest || kind == 0 || current?.shape != shape || current.failed.get()) {
+                if (current != null) {
+                    decoder = null
+                    current.release()
+                    notify(null, "pixels")
+                }
+                latest = id
+                current = null
+            }
+            if (kind == 0 || closed || shape in rejected) return false
+            if (current == null) {
+                if (!key || w !in 16..8192 || h !in 16..8192) return false
+                val next = AvcHevc(this, shape)
+                decoder = next
+                try {
+                    next.start()
+                    current = next
+                } catch (_: Exception) {
+                    rejected.add(shape)
+                    decoder = null
+                    next.release()
+                    notify(null, "pixels")
+                    return false
+                }
+            }
+            if (closed || !current.submit(bytes, age)) {
+                rejected.add(shape)
+                decoder = null
+                current.release()
+                notify(null, "pixels")
+                return false
+            }
+            return true
+        }
+        @Synchronized fun lost(owner: AvcHevc) {
+            if (closed || decoder !== owner) return
+            decoder = null
+            rejected.add(owner.shape)
+            owner.release()
+            notify(null, "recover")
+        }
+        fun close() {
+            closed = true
+            events.post {
+                synchronized(this) {
+                    decoder?.release()
+                    decoder = null
+                }
+                main.post { entry.release() }
+                worker.quitSafely()
+            }
+        }
+    }
+
+    private class AvcHevc(val page: Page, val shape: Triple<Int,Int,Int>) : MediaCodec.Callback() {
+        private var codec: MediaCodec? = null
+        private var surface: Surface? = null
+        private val inputs = ArrayBlockingQueue<Int>(64)
+        private val stopped = AtomicBoolean()
+        val failed = AtomicBoolean()
+        private var first = true
+        private var began = System.nanoTime()
+        private var count = 0
+        private var peak = 0
+        private var gap = 0
+        private var prevNs = 0L
+        private var lastPts = 0L
+        // A stream of compressed inputs is not proof of decoder progress.
+        // Arm on the first pending access unit. Only a rendered frame can
+        // extend the deadline. Idle decoders and retired streams have no work.
+        private val progress = Any()
+        private var waitingSinceNs: Long? = null
+        private var lastInput = 0L
+        private var armed = false
+        private val watchdog = object : Runnable {
+            override fun run() {
+                if (stopped.get() || page.closed || page.decoder !== this@AvcHevc) return
+                val remaining = synchronized(progress) {
+                    val start = waitingSinceNs
+                    if (start == null) {
+                        armed = false
+                        return
+                    }
+                    350000000L - (System.nanoTime() - start)
+                }
+                if (remaining <= 0L) fail()
+                else page.events.postDelayed(this, (remaining + 999999L) / 1000000L)
+            }
+        }
+
+        fun start() {
+            if (Build.VERSION.SDK_INT < 29) throw IllegalStateException()
+            val (kind,w,h) = shape
+            val mime = if (kind == 264) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
+            val info = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { candidate ->
+                try {
+                    !candidate.isEncoder && candidate.isHardwareAccelerated &&
+                        candidate.supportedTypes.any { it.equals(mime,true) } &&
+                        candidate.getCapabilitiesForType(mime).videoCapabilities?.isSizeSupported(w,h) == true
+                } catch (_: Exception) { false }
+            } ?: throw IllegalStateException()
+            val fmt = MediaFormat.createVideoFormat(mime,w,h)
+            if (Build.VERSION.SDK_INT >= 30 && info.getCapabilitiesForType(mime)
+                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
+                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY,1)
+            }
+            fmt.setInteger(MediaFormat.KEY_PRIORITY,0)
+            val texture = page.entry.surfaceTexture()
+            texture.setDefaultBufferSize(w,h)
+            val target = Surface(texture)
+            surface = target
+            val mc = MediaCodec.createByCodecName(info.name)
+            codec = mc
+            mc.setCallback(this,page.events)
+            mc.configure(fmt,target,null,0)
+            mc.start()
+        }
+
+        fun submit(data: ByteArray, age: Int): Boolean {
+            val mc = codec ?: return false
+            if (failed.get() || stopped.get() || data.isEmpty()) return false
+            val arrived = System.nanoTime()/1000 - age.toLong()*1000
+            try {
+                val slot = inputs.poll(if (lastPts == 0L) 100L else 24L, TimeUnit.MILLISECONDS) ?: return false
+                val buf = mc.getInputBuffer(slot) ?: return false
+                buf.clear()
+                if (buf.remaining() < data.size) return false
+                buf.put(data)
+                // Use local arrival time as the opaque presentation timestamp.
+                // No subtraction of clocks from different endpoints.
+                lastPts = maxOf(lastPts+1, arrived)
+                synchronized(progress) {
+                    lastInput = lastPts
+                    if (waitingSinceNs == null) waitingSinceNs = System.nanoTime()
+                    if (!armed) {
+                        armed = true
+                        page.events.postDelayed(watchdog,350L)
+                    }
+                }
+                mc.queueInputBuffer(slot,0,data.size,lastPts,0)
+                return true
+            } catch (_: Exception) { return false }
+        }
+
+        override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+            if (!stopped.get() && !inputs.offer(index)) fail()
+        }
+        override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            if (stopped.get() || page.closed || page.decoder !== this) return
+            try {
+                val render = info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                mc.releaseOutputBuffer(index,render)
+                if (!render) return
+                val now = System.nanoTime()
+                val pts = info.presentationTimeUs
+                synchronized(progress) {
+                    waitingSinceNs = if (pts < lastInput) now else null
+                }
+                if (prevNs != 0L) gap = maxOf(gap,((now-prevNs)/1000000L).coerceAtMost(60000).toInt())
+                prevNs = now
+                count++
+                peak = maxOf(peak, ((now/1000-pts)/1000).coerceIn(0L,60000L).toInt())
+                if (first) {
+                    first = false
+                    page.notify(this,"surface",peak)
+                }
+                val elapsed = now-began
+                if (elapsed >= 500000000L) {
+                    page.notify(this,"stats",peak,((count*1000000000L+elapsed/2)/elapsed).toInt(),gap)
+                    began = now
+                    peak = 0
+                    gap = 0
+                    count = 0
+                }
+            } catch (_: Exception) { fail() }
+        }
+        override fun onOutputFormatChanged(mc: MediaCodec, fmt: MediaFormat) {}
+        override fun onError(mc: MediaCodec, error: MediaCodec.CodecException) { fail() }
+        private fun fail() {
+            if (!stopped.get() && failed.compareAndSet(false,true)) page.events.post { page.lost(this) }
+        }
+        fun release() {
+            if (!stopped.compareAndSet(false,true)) return
+            page.events.removeCallbacks(watchdog)
+            try { codec?.release() } catch (_: Exception) {}
+            try { surface?.release() } catch (_: Exception) {}
+            codec = null
+            surface = null
+        }
+    }
+}
+
+object FFI {
+    fun burgerVideo(id: Long, kind: Int, w: Int, h: Int, key: Boolean, age: Int, data: ByteArray) =
+        BurgerViewport.offer(id,kind,w,h,key,age,data)
+''', 'media_surface')
+    patch('flutter/android/app/proguard-rules', '# Keep class members from protobuf generated code.',
+          '''-keepclassmembers class ffi.FFI { boolean burgerVideo(long,int,int,int,boolean,int,byte[]); }
+# Keep class members from protobuf generated code.''', 'keep_method')
+    patch(activity, '        super.configureFlutterEngine(flutterEngine)',
+          '''        super.configureFlutterEngine(flutterEngine)
+        ffi.BurgerViewport.attach(flutterEngine)''', 'attach_texture')
+    patch(activity, '    override fun onDestroy() {',
+          '''    override fun onDestroy() {
+        ffi.BurgerViewport.detach()''', 'detach_texture')
+
+
+    jni = 'libs/scrap/src/android/ffi.rs'
+    jvm = '    static ref APPLICATION_CONTEXT: RwLock<Option<GlobalRef>> = RwLock::new(None);'
+    patch(jni, jvm, jvm + '''
+    static ref BURGER_VIDEO: RwLock<Option<GlobalRef>> = RwLock::new(None);''', 'ffi_receiver')
+    patch(jni, '            *APPLICATION_CONTEXT.write().unwrap() = Some(context);',
+          '''            *BURGER_VIDEO.write().unwrap() = env.new_global_ref(&_class).ok();
+            *APPLICATION_CONTEXT.write().unwrap() = Some(context);''', 'ffi_capture')
+    patch(jni, 'pub fn get_codec_info() -> Option<MediaCodecInfos> {', r'''// The Kotlin FFI singleton is provided by onAppStart, so attached worker
+// threads do not need FindClass or a reference to a particular Activity.
+pub fn burger_video(id: i64, kind: i32, width: i32, height: i32, key: bool,
+                    age: i32, bytes: &[u8]) -> bool {
+    let Some(target) = BURGER_VIDEO.read().unwrap().clone() else { return false; };
+    let guard = JVM.read().unwrap();
+    let Some(vm) = guard.as_ref() else { return false; };
+    let Ok(mut env) = vm.attach_current_thread_as_daemon() else { return false; };
+    let res = env.with_local_frame(6, |env| -> JniResult<bool> {
+        let data = JObject::from(env.byte_array_from_slice(bytes)?);
+        env.call_method(&target, "burgerVideo", "(JIIIZI[B)Z", &[
+            JValue::Long(id), JValue::Int(kind), JValue::Int(width), JValue::Int(height),
+            JValue::Bool(key as jboolean), JValue::Int(age), JValue::Object(&data),
+        ])?.z()
+    });
+    if res.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    res.unwrap_or(false)
+}
+
+pub fn get_codec_info() -> Option<MediaCodecInfos> {''', 'compressed_submit')
+    patch(client, '/// Start video thread.', r'''// One compressed packet per access unit, as in handle_hwram_video_frame.
+// Never skip a reference on the software path after a Surface failure.
+#[cfg(target_os = "android")]
+struct BurgerAndroidVideo {
+    id: i64,
+    running: bool,
+    need_key: bool,
+    kind: i32,
+    dimensions: (i32, i32),
+}
+#[cfg(target_os = "android")]
+impl BurgerAndroidVideo {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        Self { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            running:false, need_key:false, kind:0, dimensions:(0,0) }
+    }
+
+    fn stop(&mut self) {
+        if self.running {
+            scrap::android::ffi::burger_video(self.id,0,0,0,false,0,&[]);
+            self.running = false;
+        }
+        self.kind = 0;
+    }
+}
+#[cfg(target_os = "android")]
+impl Drop for BurgerAndroidVideo {
+    fn drop(&mut self) { self.stop(); }
+}
+
+/// Start video thread.''', 'android_decoder_state')
+    patch(client, '        let mut video_handler = None;', '''        #[cfg(target_os = "android")]
+        let mut android_video = BurgerAndroidVideo::new();
+        let mut video_handler = None;''', 'android_thread')
+    patch(client, '''                            let burger_id = vf.burger_frame_id;
+                            match handler.handle_frame''', r'''                            let burger_id = vf.burger_frame_id;
+                        #[cfg(target_os = "android")]
+                        {
+                            use video_frame::Union::{H264s,H265s};
+                            let packet = match vf.union.as_ref() {
+                                Some(H264s(v)) => Some((264, v)),
+                                Some(H265s(v)) => Some((265, v)),
+                                _ => None,
+                            };
+                            let is_key = match vf.union.as_ref() {
+                                Some(H264s(f) | H265s(f) | video_frame::Union::Vp8s(f)
+                                  | video_frame::Union::Vp9s(f) | video_frame::Union::Av1s(f)) =>
+                                    f.frames.first().map_or(false, |p| p.key),
+                                _ => false,
+                            };
+                            let before = android_video.running;
+                            let mut first = false;
+                            let mut queued = false;
+                            if let Some((kind, units)) = packet {
+                                if is_key {
+                                    let cfg = session.lc.read().unwrap();
+                                    android_video.dimensions = cfg.peer_info.as_ref()
+                                        .and_then(|info| info.displays.get(display))
+                                        .map(|item| (item.width as i32, item.height as i32))
+                                        .unwrap_or_default();
+                                }
+                                let (w,h) = android_video.dimensions;
+                                let active = before && kind == android_video.kind;
+                                if !is_view_camera && !handler.record && w > 0 && h > 0
+                                    && (is_key || active) && !units.frames.is_empty()
+                                    && (!is_key || scrap::codec::enable_hwcodec_option()) {
+                                    queued = units.frames.iter().all(|unit| {
+                                        let age = burger_received.elapsed().as_millis().min(60000) as i32;
+                                        scrap::android::ffi::burger_video(android_video.id,kind,w,h,
+                                            unit.key,age,&unit.data)
+                                    });
+                                    if queued {
+                                        first = !active || format_changed;
+                                        android_video.running = true;
+                                        android_video.kind = kind;
+                                        android_video.need_key = false;
+                                    }
+                                }
+                            }
+                            if queued && !first {
+                                burger_av.decoded(burger_stamp);
+                                video_callback(display, &mut handler.rgb, handler.texture.texture,
+                                    false, burger_id, start, burger_received);
+                                fps_calculate(&mut skip_beginning, &fps, false, start.elapsed(),
+                                    &mut count, &mut duration);
+                                continue;
+                            }
+                            // Decode one anchor to initialize the existing Flutter
+                            // canvas, cursor mapping, first-image and zoom logic.
+                            if !queued && before {
+                                android_video.stop();
+                                android_video.need_key = true;
+                                if !is_key { session.refresh_video(display as _); }
+                            }
+                            if android_video.need_key {
+                                if !is_key { continue; }
+                                handler.reset(Some(format));
+                                android_video.need_key = false;
+                            }
+                        }
+                            match handler.handle_frame''', 'android_submit')
+    patch(client, '''                    MediaData::Reset => {
+                        if let Some(handler) = video_handler.as_mut() {''', '''                    MediaData::Reset => {
+                        #[cfg(target_os = "android")]
+                        if android_video.running {
+                            android_video.stop();
+                            android_video.need_key = true;
+                        }
+                        if let Some(handler) = video_handler.as_mut() {''', 'android_stop')
+
+
+    # Optional echo travels on the existing encrypted stream. The number
+    # carries no key, text, coordinates or wall time. Each side measures only
+    # differences on its own monotonic clock.
+    proto = 'libs/base/protos/message.proto'
+    host = 'src/server/connection.rs'
+    patch(proto, '  bool burger_receipt_query = 125;', '''  bool burger_receipt_query = 125;
+  uint64 burger_input_sample = 126;''', 'input_sample')
+    patch(host, '    last_test_delay: Option<Instant>,', '''    last_test_delay: Option<Instant>,
+    burger_input_sample: Option<(u64, u64)>,''', 'host_input')
+    patch(host, '            last_test_delay: None,', '''            last_test_delay: None,
+            burger_input_sample: None,''', 'host_input_init')
+    patch(host, '''            match msg.union {
+                #[allow(unused_mut)]
+                Some(message::Union::MouseEvent(mut me)) => {''',
+          '''            if msg.burger_input_sample != 0 && self.is_authed_remote_conn()
+                && self.peer_keyboard_enabled() && matches!(msg.union.as_ref(),
+                    Some(message::Union::MouseEvent(_) | message::Union::KeyEvent(_)
+                        | message::Union::PointerDeviceEvent(_))) {
+                self.burger_input_sample = Some((msg.burger_input_sample, crate::server::burger_media_ms()));
+            }
+            match msg.union {
+                #[allow(unused_mut)]
+                Some(message::Union::MouseEvent(mut me)) => {''', 'host_input_store')
+    patch(host, '''                    let mut value = value;
+                    if controlled {''',
+          '''                    let mut value = value;
+                    if let (Some((sample, mark)), Some(message::Union::VideoFrame(vf))) =
+                        (conn.burger_input_sample, value.union.as_ref()) {
+                        // Exclude frames already captured or queued on arrival of the input.
+                        if vf.burger_media_ms > mark {
+                            Arc::make_mut(&mut value).burger_input_sample = sample;
+                            conn.burger_input_sample = None;
+                        }
+                    }
+                    if controlled {''', 'host_input_echo')
+    patch(io,'    burger_last_receipt: u64,','''    burger_last_receipt: u64,
+    burger_probe: BurgerInputSample,''', 'viewer_input')
+    patch(io,'            burger_last_receipt: 0,','''            burger_last_receipt: 0,
+            burger_probe: Default::default(),''', 'viewer_input_init')
+    patch(io, '        self.burger_last_receipt = 0;', '''        self.burger_last_receipt = 0;
+        self.burger_probe = Default::default();''','viewer_input_reset')
+    patch(io,'                let msg = self.trusted_device.outgoing(msg);',
+          '''                let mut msg = self.trusted_device.outgoing(msg);
+                if cfg!(target_os = "android") && matches!(msg.union.as_ref(),
+                    Some(message::Union::MouseEvent(_) | message::Union::KeyEvent(_)
+                        | message::Union::PointerDeviceEvent(_))) {
+                    msg.burger_input_sample = self.burger_probe.begin(crate::server::burger_media_ms());
+                }''','viewer_input_mark')
+    patch(io,'                    let mut burger_receipt_write = 0u64;',
+          '''                    self.burger_probe.received(msg_in.burger_input_sample, crate::server::burger_media_ms());
+                    let mut burger_receipt_write = 0u64;''','viewer_input_done')
+    patch(io,'                                "local_decode": local_decode,',
+          '''                                "input_frame": self.burger_probe.peak.take(),
+                                "local_decode": local_decode,''','input_display')
+    patch(io, '#[derive(Default)]\nstruct BurgerViewStats {', r'''#[derive(Default)]
+struct BurgerInputSample {
+    last: u64,
+    pending: bool,
+    peak: Option<u64>,
+}
+impl BurgerInputSample {
+    fn begin(&mut self, now: u64) -> u64 {
+        let spacing = if self.pending { 6000 } else { 220 };
+        if self.last != 0 && now.saturating_sub(self.last) < spacing { return 0; }
+        self.pending = true;
+        self.last = now;
+        now
+    }
+    fn received(&mut self, tag: u64, now: u64) {
+        if !self.pending || tag == 0 || tag != self.last { return; }
+        self.pending = false;
+        if let Some(ms) = now.checked_sub(tag).filter(|&ms| ms <= 6000) {
+            self.peak = Some(self.peak.unwrap_or(0).max(ms));
+        }
+    }
+}
+#[cfg(test)]
+mod burger_input_sample_tests {
+    use super::*;
+    #[test]
+    fn no_duplicate_out_of_order_or_foreign_echo() {
+        let mut p = BurgerInputSample::default();
+        assert_eq!(p.begin(12),12);
+        assert_eq!(p.begin(354),0);
+        p.received(11,400);
+        p.received(0,450);
+        assert_eq!(p.peak,None);
+        p.received(12,2718);
+        p.received(12,4418);
+        assert_eq!(p.peak.take(),Some(2706));
+        assert_eq!(p.begin(2720),2720);
+        p.received(2720,2740);
+        assert_eq!(p.peak.take(),Some(20));
+        assert_eq!(p.begin(2750),0);
+    }
+    #[test]
+    fn old_host_and_late_frames_dont_invent_a_latency() {
+        let mut p = BurgerInputSample::default();
+        assert_eq!(p.begin(10),10);
+        assert_eq!(p.begin(6009),0);
+        assert_eq!(p.begin(6010),6010);
+        p.received(10,6050);
+        p.received(6010,13519);
+        assert_eq!(p.peak,None);
+    }
+}
+
+#[derive(Default)]
+struct BurgerViewStats {''', 'input_tracker')
+
+
+    patch(model,'  ImageModel(this.parent) {',r'''  static const _surfaceChannel = MethodChannel('burger/viewport');
+  static int _nextEpoch = 0;
+  static int? _owner;
+  int? _epoch;
+  int? burgerTexture;
+  Future<void> openBurgerSurface() async {
+    if (!isAndroid) return;
+    final epoch = ++_nextEpoch;
+    _epoch = _owner = epoch;
+    _surfaceChannel.setMethodCallHandler((call) async {
+      final args = call.arguments;
+      if (args is! Map || args['epoch'] != epoch || _epoch != epoch ||
+          _owner != epoch || parent.target == null) return;
+      final history = parent.target!.qualityMonitorModel.burgerHistory;
+      if (call.method == 'surface' || call.method == 'stats') {
+        final id = args['id'];
+        if (id is! int) return;
+        history.surfaceSample(args['ms'] as int?, args['fps'] as int?,
+            args['gap'] as int?);
+        if (burgerTexture != id) {
+          burgerTexture = id;
+          notifyListeners();
+        }
+      } else if (call.method == 'recover' || call.method == 'pixels') {
+        clearBurgerSurface();
+        if (call.method == 'recover') {
+          await sessionRefreshVideo(sessionId, parent.target!.ffiModel.pi);
+        }
+      }
+    });
+    try {
+      await _surfaceChannel.invokeMethod<bool>('open', {'epoch':epoch});
+    } catch (e) {
+      debugPrint('Android texture unavailable: $e');
+    }
+  }
+
+  void clearBurgerSurface() {
+    parent.target?.qualityMonitorModel.burgerHistory.surfaceOff();
+    if (burgerTexture != null) {
+      burgerTexture = null;
+      notifyListeners();
+    }
+  }
+
+  void closeBurgerSurface() {
+    final epoch = _epoch;
+    _epoch = null;
+    burgerTexture = null;
+    parent.target?.qualityMonitorModel.burgerHistory.surfaceOff();
+    if (epoch == null || _owner != epoch) return;
+    _owner = null;
+    _surfaceChannel.setMethodCallHandler(null);
+    unawaited(_surfaceChannel.invokeMethod<void>('close', {'epoch':epoch})
+        .catchError((Object e) { debugPrint('Closing video surface: $e'); }));
+  }
+
+  ImageModel(this.parent) {''','viewport_events')
+    patch(page, '    gFFI.ffiModel.updateEventListener(sessionId, widget.id);',
+          '''    if (isAndroid) unawaited(gFFI.imageModel.openBurgerSurface());
+    gFFI.ffiModel.updateEventListener(sessionId, widget.id);''','open')
+    patch(page, '    unawaited(bind.sessionClose(sessionId: sessionId));',
+          '''    gFFI.imageModel.closeBurgerSurface();
+    unawaited(bind.sessionClose(sessionId: sessionId));''','close')
+    patch(page, '''    final adjust = c.getAdjustY();
+    return CustomPaint(
+      painter: ImagePainter(
+          image: m.image,''', '''    final adjust = c.getAdjustY();
+    final texture = m.burgerTexture;
+    final image = m.image;
+    if (isAndroid && texture != null && image != null && s.isFinite && s > 0 &&
+        c.x.isFinite && (c.y + adjust).isFinite) {
+      return IgnorePointer(child: SizedBox.expand(child: Stack(children: [
+        Positioned(left: c.x, top: c.y + adjust, width: image.width * s,
+            height: image.height * s, child: Texture(textureId: texture,
+                filterQuality: FilterQuality.low)),
+      ])));
+    }
+    return CustomPaint(
+      painter: ImagePainter(
+          image: m.image,''', 'texture_widget')
+    # Once an asynchronous codec has taken over, its own frame output is
+    # authoritative. Track the peak for this interval and expire old values.
+    patch(model, '  final int? selected, requested, cap, hz, queue, sent, target, capturePath;',
+          '''  final int? selected, requested, cap, hz, queue, sent, target, capturePath;
+  final int? localMs, inputMs;
+  final bool surface;''', 'metric_fields')
+    patch(model,'      this.allDisplays = false});',
+          '''      this.localMs, this.inputMs, this.surface = false,
+      this.allDisplays = false});''','metric_values')
+    patch(model, '''  void reset(bool isDirect, String path) {
+    hasVideo = false;''', '''  int? _surfaceMs, _surfaceFps, _surfaceGap, _surfaceAt;
+  void surfaceSample(int? ms, int? fps, int? gap) {
+    _surfaceAt = _clock.elapsedMilliseconds;
+    if (ms != null && ms >= 0) _surfaceMs = max(_surfaceMs ?? 0, ms);
+    if (gap != null && gap > 0) _surfaceGap = max(_surfaceGap ?? 0, gap);
+    if (fps != null && fps >= 0) _surfaceFps = fps;
+  }
+  void surfaceOff() {
+    _surfaceMs = _surfaceFps = _surfaceGap = _surfaceAt = null;
+  }
+  void reset(bool isDirect, String path) {
+    surfaceOff();
+    hasVideo = false;''','surface_sample')
+    patch(model,'''    points.add(BurgerSample(now, [
+      forDisplay(decode('fps'))?.toDouble(),''', '''    final native = _surfaceAt != null;
+    final fresh = native && _clock.elapsedMilliseconds - _surfaceAt! <= 1750;
+    points.add(BurgerSample(now, [
+      (native ? (fresh ? _surfaceFps : 0) : forDisplay(decode('fps')))?.toDouble(),''', 'measured_fps')
+    patch(model,'''      gapMs: forDisplay(local['gap']),''', '''      gapMs: native ? _surfaceGap : forDisplay(local['gap']),
+      localMs: native ? _surfaceMs : forDisplay(local['local_decode']),
+      inputMs: number(local['input_frame']),
+      surface: native,''','local_stats')
+    patch(model,'''    if (direct != null && (points.last.values.first ?? 0) > 0) {''',
+          '''    _surfaceMs = _surfaceGap = null;
+    if (direct != null && (points.last.values.first ?? 0) > 0) {''','consume')
+    patch(chart,'''      final render = last?.renderMode == 2 ? 'GPU' : last?.renderMode == 1 ? 'CPU' : null;''',
+          '''      final render = last?.surface == true ? label('硬解', 'HW') :
+          isAndroid ? (last?.renderMode == 1 ? label('软解', 'SW') : null) :
+          last?.renderMode == 2 ? 'GPU' : last?.renderMode == 1 ? 'CPU' : null;''','actual_mode')
+    patch(chart, '''      t('往返延迟', 'Delay'),''',
+          '''      isAndroid ? t('网络往返', 'Network RTT') : t('往返延迟', 'Delay'),''','rtt')
+    retry = "relayed ? t('主机到中继重传', 'Host retry') : t('TCP 重传', 'TCP retry'),"
+    kcp = "route.contains('KCP') ? t('KCP 重传', 'KCP retry') : "
+    if kcp + retry in pathlib.Path(chart).read_text(encoding='utf8'):
+        retry = kcp + retry
+    patch(chart,retry,"isAndroid ? t('操作到帧', 'Input to RX') : " + retry, 'input_title')
+    patch(chart,'''    final units = ['FPS', 'ms', hasIcmp ? '%' : 'ms', '%', 'Mbps'];''',
+          '''    final units = ['FPS', 'ms', hasIcmp ? '%' : 'ms', isAndroid ? 'ms' : '%', 'Mbps'];''','input_unit')
+    patch(chart,'''        (row == 2 && !hasIcmp) ? p.gapMs?.toDouble() : p.values[row];''',
+          '''        (row == 2 && !hasIcmp) ? p.gapMs?.toDouble() :
+        row == 3 && isAndroid ? p.inputMs?.toDouble() : p.values[row];''','input_row')
+    patch(chart,'''      final decimals = (row < 2 || (row == 2 && !hasIcmp)) ? 0 : row == 3 ? 2 : 1;''',
+          '''      final decimals = (row < 2 || (row == 2 && !hasIcmp) || (row == 3 && isAndroid)) ? 0 : row == 3 ? 2 : 1;''','input_precision')
+    patch(chart,'''    final stageNames = [t('取帧','Grab'), t('排队','Queue'), t('写入','Write'), t('音频','Audio'),''',
+          '''    final stageNames = [t('取帧','Grab'), t('排队','Queue'),
+        isAndroid ? t('本机解码','Local') : t('写入','Write'), t('音频','Audio'),''','decode_title')
+    patch(chart,'''        recentPeak((p) => p.sendMs), last?.audioMs, recentPeak((p) => p.checksMs),''',
+          '''        recentPeak((p) => isAndroid ? p.localMs : p.sendMs), last?.audioMs, recentPeak((p) => p.checksMs),''','decode_values')
+    patch(chart,'''    text('TCP $rttText', 168, 290, 10.5, _muted, maxWidth: 68);''',
+          '''    text(isAndroid ? (last?.surface == true ? 'MediaCodec' : 'Pixels') : 'TCP $rttText',
+        168, 290, 10.5, _muted, maxWidth: 68);''','pipeline')
+
+
+
+    # A phone renders a single monitor. Stale threads must not own its
+    # surface if we return to an earlier display or change its resolution.
+    patch(io, '''                        self.handler.handle_peer_switch_display(&s);
+                        if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {''',
+          '''                        #[cfg(target_os = "android")]
+                        {
+                            self.video_threads.retain(|&d, _| d == s.display as usize);
+                            if s.width > 0 && s.height > 0 {
+                                let mut lc = self.handler.lc.write().unwrap();
+                                if let Some(d) = lc.peer_info.as_mut()
+                                    .and_then(|info| info.displays.get_mut(s.display as usize)) {
+                                    d.width = s.width as _;
+                                    d.height = s.height as _;
+                                }
+                            }
+                        }
+                        self.handler.handle_peer_switch_display(&s);
+                        if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {''', 'switch_dimensions')
+    patch(io, '''                    self.handler.set_displays(&pi.displays);''',
+          '''                    #[cfg(target_os = "android")]
+                    if !pi.displays.is_empty() {
+                        let mut lc = self.handler.lc.write().unwrap();
+                        if let Some(cached) = lc.peer_info.as_mut() {
+                            cached.displays.clone_from(&pi.displays);
+                        }
+                    }
+                    self.handler.set_displays(&pi.displays);''', 'peer_dimensions')
+    # Publish monitor geometry and arm first-frame callbacks before any
+    # Android option lookup yields to the independent texture channel.
+    patch(model, """    final connType = parent.target?.connType;
+    if (isPeerAndroid) {""", """    final connType = parent.target?.connType;
+    Future<void>? pendingTouch;
+    if (isPeerAndroid) {""", 'first_peer')
+    patch(model, """        final optSession = await bind.sessionGetOption(
+            sessionId: sessionId, arg: kOptionTouchMode);
+        _touchMode = optSession != '';""", """        Future<void> loadTouch() async {
+          final optSession = await bind.sessionGetOption(
+              sessionId: sessionId, arg: kOptionTouchMode);
+          if (parent.target?.id == peerId || !isAndroid) {
+            _touchMode = optSession != '';
+          }
+        }
+        if (isAndroid && connType == ConnType.defaultConn) {
+          pendingTouch = loadTouch();
+        } else {
+          await loadTouch();
+        }""", 'first_option')
+    patch(model, """    _pi.isSet.value = true;
+    stateGlobal.resetLastResolutionGroupValues(peerId);""", """    _pi.isSet.value = true;
+    if (isAndroid && connType == ConnType.defaultConn) {
+      parent.target?.imageModel.burgerSurfaceReady();
+    }
+    stateGlobal.resetLastResolutionGroupValues(peerId);""", 'first_geometry')
+    patch(model, """      tryUseAllMyDisplaysForTheRemoteSession(peerId);
+    }
+  }""", """      tryUseAllMyDisplaysForTheRemoteSession(peerId);
+    }
+    if (pendingTouch != null) await pendingTouch;
+  }""", 'first_touch_done')
+    patch(model, """          burgerTexture = id;
+          notifyListeners();""", """          burgerTexture = id;
+          burgerSurfaceReady();""", 'first_surface')
+    patch(model, """  void clearBurgerSurface() {""", """  Size? get burgerFrameSize {
+    if (burgerTexture != null) {
+      final pi = parent.target?.ffiModel.pi;
+      if (pi == null) return null;
+      final rect = pi.getDisplayRect(pi.currentDisplay);
+      return rect != null && !rect.isEmpty ? rect.size : null;
+    }
+    final img = _image;
+    return img == null ? null : Size(img.width.toDouble(), img.height.toDouble());
+  }
+
+  void burgerSurfaceReady() {
+    final ffi = parent.target;
+    if (ffi == null || burgerTexture == null || burgerFrameSize == null) return;
+    notifyListeners();
+    if (ffi.ffiModel.waitForFirstImage.value ||
+        ffi.ffiModel.waitForImageDialogShow.value) {
+      unawaited(ffi.onEvent2UIRgba());
+    }
+  }
+
+  void clearBurgerSurface() {""", 'first_native_size')
+    for name in ('maxScale', 'minScale'):
+        prefix = '  double get ' + name + ' {'
+        patch(model, prefix + """
+    if (_image == null) return 1.5;
+    final size = parent.target!.canvasModel.getSize();
+    final xscale = size.width / _image!.width;
+    final yscale = size.height / _image!.height;""", prefix + """
+    final frame = burgerFrameSize;
+    if (frame == null || frame.isEmpty) return 1.5;
+    final size = parent.target!.canvasModel.getSize();
+    final xscale = size.width / frame.width;
+    final yscale = size.height / frame.height;""", 'first_' + name)
+    for tail in ('final s = _scale;', 'final scale = parent.target?.canvasModel.scale ?? 1.0;'):
+        patch(model, 'if (parent.target?.imageModel.image == null) return;\n    ' + tail,
+              'if (parent.target?.imageModel.burgerFrameSize == null) return;\n    ' + tail,
+              'first_input_' + ('scale' if 's =' in tail else 'pan'))
+    patch(page, """    final texture = m.burgerTexture;
+    final image = m.image;""", """    final texture = m.burgerTexture;
+    final image = m.burgerFrameSize;""", 'first_texture_size')
 
 
 def _burger_kcp_sources() -> None:
@@ -16454,6 +17748,117 @@ def generate_mobile_gpui() -> None:
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_text("{{BURGER_GPUI_ANDROID}}", encoding="utf-8")
         replace_exact(path, "{{BURGER_GPUI_ANDROID}}", text, "android_gpui_" + name)
+    generate('assets/arrow-left.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-left">
+  <path d="m12 19-7-7 7-7"/>
+  <path d="M19 12H5"/>
+</svg>''')
+    generate('assets/arrow-right.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-right">
+  <path d="M5 12h14"/>
+  <path d="m12 5 7 7-7 7"/>
+</svg>''')
+    generate('assets/book-open.svg', r'''<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    class="lucide lucide-book-open"
+><path d="M12 7v14" /><path
+        d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"
+    /></svg>''')
+    generate('assets/check.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-check">
+  <path d="M20 6 9 17l-5-5"/>
+</svg>''')
+    generate('assets/chevron-right.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-chevron-right">
+  <path d="m9 18 6-6-6-6"/>
+</svg>''')
+    generate('assets/circle-user.svg', r'''<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    class="lucide lucide-circle-user"
+><circle cx="12" cy="12" r="10" /><circle cx="12" cy="10" r="3" /><path
+        d="M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662"
+    /></svg>''')
+    generate('assets/close.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-x"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>''')
+    generate('assets/copy.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-copy"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>''')
+    generate('assets/download.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>''')
+    generate('assets/ellipsis.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-ellipsis"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>''')
+    generate('assets/folder.svg', r'''<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    class="lucide lucide-folder-icon lucide-folder"
+><path
+        d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+    /></svg>''')
+    generate('assets/keyboard.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></svg>''')
+    generate('assets/laptop.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>''')
+    generate('assets/log-out.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>''')
+    generate('assets/monitor.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>''')
+    generate('assets/moon.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-moon"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>''')
+    generate('assets/network.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>''')
+    generate('assets/plus.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-plus"><path d="M5 12h14"/><path d="M12 5v14"/></svg>''')
+    generate('assets/refresh.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>''')
+    generate('assets/search.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-search">
+  <circle cx="11" cy="11" r="8"/>
+  <path d="m21 21-4.3-4.3"/>
+</svg>''')
+    generate('assets/server.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>''')
+    generate('assets/settings.svg', r'''<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    class="lucide lucide-settings"
+><path
+        d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+    /><circle cx="12" cy="12" r="3" /></svg>''')
+    generate('assets/shield.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>''')
+    generate('assets/sliders.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>''')
+    generate('assets/smartphone.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>''')
+    generate('assets/star-filled.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>''')
+    generate('assets/star.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-star"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>''')
+    generate('assets/sun.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>''')
+    generate('assets/user.svg', r'''<svg
+    xmlns="http://www.w3.org/2000/svg"
+    width="24"
+    height="24"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    class="lucide lucide-user-icon lucide-user"
+><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" /><circle
+        cx="12"
+        cy="7"
+        r="4"
+    /></svg>''')
+    generate('assets/video.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>''')
+    generate('assets/wifi.svg', r'''<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/></svg>''')
     generate('Cargo.lock', zlib.decompress(base64.b64decode(
         'eNq8vdtuY0mSLfheXxHI89ipbL9fDjDAAPM07/N20BDMzc0VrKREFSlFZuTXz7JN6kZyUxFZm5XdFSFSDGmbX8zWcjdb9r++/H9fV7svY7WWL/ibnp82'
         '9/S0Ylqvv3/5v+/kQbb0JP1L+/7l/6Ht3ea3f/yvL//vk370YYO/Hp7koePbY7P9ck8Pz7T+In31tHq4++0f32S7W20evvxfX8I//vF//s8j8e90J//z'
@@ -16849,7 +18254,7 @@ pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiCreate<'a>
     mut env:EnvUnowned<'a>, activity:JObject<'a>) -> bool {
     env.with_env(|env| -> jni::errors::Result<bool> {
         if platform::set_host_activity(env,&activity).is_err(){return Ok(false);}
-        host::start(start);
+        host::start_with_assets(assets::Assets, start);
         Ok(true)
     }).resolve::<ThrowRuntimeExAndDefault>()
 }
@@ -16877,15 +18282,64 @@ pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiPointer(
     }
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiSync(
-    _:EnvUnowned<'_>, _:JObject<'_>, body:JString<'_>) {
-    let text=body.to_string();
-    if let Ok(state)=serde_json::from_str::<Value>(&text) {let _=MODELS.0.try_send(state);}
+pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiSync<'a>(
+    mut env:EnvUnowned<'a>, _:JObject<'a>, body:JString<'a>) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        if let Ok(state)=serde_json::from_str::<Value>(&body.to_string()) {
+            let _=MODELS.0.force_send(state);
+        }
+        Ok(())
+    }).resolve::<ThrowRuntimeExAndDefault>()
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_carriez_flutter_1hbb_MainActivity_gpuiFrames(
     _:EnvUnowned<'_>, _:JObject<'_>) -> i64 {
     gpui_mobile::BURGER_PRESENTS.load(std::sync::atomic::Ordering::Acquire) as i64
+}
+''')
+    generate('src/assets.rs', r'''use gpui::{AssetSource,SharedString};
+use std::borrow::Cow;
+pub struct Assets;
+impl AssetSource for Assets {
+    fn load(&self,path:&str)->anyhow::Result<Option<Cow<'static,[u8]>>>{
+        let data:&'static [u8]=match path{
+            "arrow-left.svg" => include_bytes!("../assets/arrow-left.svg"),
+            "arrow-right.svg" => include_bytes!("../assets/arrow-right.svg"),
+            "book-open.svg" => include_bytes!("../assets/book-open.svg"),
+            "check.svg" => include_bytes!("../assets/check.svg"),
+            "chevron-right.svg" => include_bytes!("../assets/chevron-right.svg"),
+            "circle-user.svg" => include_bytes!("../assets/circle-user.svg"),
+            "close.svg" => include_bytes!("../assets/close.svg"),
+            "copy.svg" => include_bytes!("../assets/copy.svg"),
+            "download.svg" => include_bytes!("../assets/download.svg"),
+            "ellipsis.svg" => include_bytes!("../assets/ellipsis.svg"),
+            "folder.svg" => include_bytes!("../assets/folder.svg"),
+            "keyboard.svg" => include_bytes!("../assets/keyboard.svg"),
+            "laptop.svg" => include_bytes!("../assets/laptop.svg"),
+            "log-out.svg" => include_bytes!("../assets/log-out.svg"),
+            "monitor.svg" => include_bytes!("../assets/monitor.svg"),
+            "moon.svg" => include_bytes!("../assets/moon.svg"),
+            "network.svg" => include_bytes!("../assets/network.svg"),
+            "plus.svg" => include_bytes!("../assets/plus.svg"),
+            "refresh.svg" => include_bytes!("../assets/refresh.svg"),
+            "search.svg" => include_bytes!("../assets/search.svg"),
+            "server.svg" => include_bytes!("../assets/server.svg"),
+            "settings.svg" => include_bytes!("../assets/settings.svg"),
+            "shield.svg" => include_bytes!("../assets/shield.svg"),
+            "sliders.svg" => include_bytes!("../assets/sliders.svg"),
+            "smartphone.svg" => include_bytes!("../assets/smartphone.svg"),
+            "star-filled.svg" => include_bytes!("../assets/star-filled.svg"),
+            "star.svg" => include_bytes!("../assets/star.svg"),
+            "sun.svg" => include_bytes!("../assets/sun.svg"),
+            "user.svg" => include_bytes!("../assets/user.svg"),
+            "video.svg" => include_bytes!("../assets/video.svg"),
+            "wifi.svg" => include_bytes!("../assets/wifi.svg"),
+            "burger.png" => include_bytes!("../../res/64x64.png"),
+            _=>return Ok(None),
+        };
+        Ok(Some(Cow::Borrowed(data)))
+    }
+    fn list(&self,_:&str)->anyhow::Result<Vec<SharedString>>{Ok(vec![])}
 }
 ''')
     generate('src/lib.rs', r'''//! Burger Remote phone shell. No account secrets are sent to this renderer.
@@ -16895,17 +18349,11 @@ use serde_json::{Value, json};
 #[cfg(target_os = "android")]
 mod android;
 static MODELS: LazyLock<(async_channel::Sender<Value>, async_channel::Receiver<Value>)> =
-    LazyLock::new(async_channel::unbounded);
-fn action(s: &Value, name: &str) {
-    let msg=json!({"op":name,"generation":s["generation"]}).to_string();
-    #[cfg(target_os="android")]
-    android::send(&msg);
-    #[cfg(not(target_os="android"))]
-    drop(msg);
-}
-
+    LazyLock::new(|| async_channel::bounded(1));
+mod assets;
+mod ui;
 struct Shell { state: Value }
-fn start(cx: &mut App) {
+pub fn start(cx: &mut App) {
     cx.open_window(WindowOptions::default(), |_,cx| {
         cx.new(|cx| {
             cx.spawn(async move |this,cx| {
@@ -16922,13 +18370,312 @@ fn start(cx: &mut App) {
     }).detach_and_log_err(cx);
     cx.activate(true);
 }
-impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().flex().flex_col().bg(rgb(0xffffff)).p(px(20.))
-            .child(div().id("open").on_click(cx.listener(|this,_,_,_| action(&this.state,"connect")))
-            .text_size(px(24.)).child("Burger Remote"))
+''')
+    generate('src/ui.rs', r'''use super::*;
+use gpui::{img, svg, AnyElement as E, Div, FontWeight, Role, SharedString, Stateful};
+
+#[derive(Clone,Copy)]
+struct Paint { base:u32, ink:u32, muted:u32, fill:u32, rule:u32, primary:u32, inverse:u32, danger:u32, ok:u32 }
+impl Paint {
+    fn new(dark:bool)->Self {
+        if dark { Self{base:0x181819,ink:0xf5f5f6,muted:0xaaaab1,fill:0x29292c,rule:0x38383a,primary:0xf3f3f4,inverse:0x19191b,danger:0xff8880,ok:0x57c995} }
+        else { Self{base:0xffffff,ink:0x1c1c1e,muted:0x68686d,fill:0xf3f3f4,rule:0xe6e6e8,primary:0x1c1c1e,inverse:0xffffff,danger:0xb52b29,ok:0x187751} }
     }
-}''')
+}
+fn label(t:impl Into<SharedString>,size:f32,c:u32)->Div {
+    div().min_w_0().text_size(px(size)).line_height(px(size+6.)).text_color(rgb(c)).truncate().child(t.into())
+}
+fn row()->Div{div().flex().flex_row().items_center().min_w_0().flex_none()}
+fn col()->Div{div().flex().flex_col().min_w_0()}
+fn icon(path:&str,n:f32,c:u32)->impl IntoElement {
+    svg().path(format!("{path}.svg")).size(px(n)).flex_none().text_color(rgb(c))
+}
+fn val<'a>(s:&'a Value, key:&str)->&'a str{s[key].as_str().unwrap_or_default()}
+fn yes(s:&Value,key:&str)->bool{s[key].as_bool()==Some(true)}
+fn fmt_id(t:&str)->String {
+    if !t.bytes().all(|b|b.is_ascii_digit()) || t.len()<7 {return t.to_string()}
+    t.chars().enumerate().flat_map(|(n,ch)| (n!=0 && (t.len()-n)%3==0).then_some(' ').into_iter().chain([ch])).collect()
+}
+struct View<'a>{s:&'a Value,p:Paint,small:bool}
+impl View<'_>{
+    fn t(&self,k:&str)->&str{val(self.s,k)}
+    fn b(&self,k:&str)->bool{yes(self.s,k)}
+    fn hit(&self,id:String,op:String,caption:String)->Stateful<Div>{
+        let generation=self.s["generation"].as_i64().unwrap_or_default();
+        let owner=self.s["host"].as_i64().unwrap_or_default();
+        let fill=self.p.fill;
+        div().id(id).flex().items_center().min_w_0().cursor_pointer().role(Role::Button)
+            .aria_label(SharedString::from(caption)).active(move |el|el.bg(rgb(fill)))
+            .on_click(move |_,_,cx|{
+                cx.stop_propagation();
+                let msg=json!({"op":op,"generation":generation,"host":owner}).to_string();
+                #[cfg(target_os="android")] super::android::send(&msg);
+                #[cfg(not(target_os="android"))] println!("{msg}");
+            })
+    }
+    fn glyph(&self,key:&str,op:&str,description:&str)->E{
+        self.hit(format!("button-{op}"),op.into(),description.into()).size(px(44.)).rounded(px(12.)).justify_center()
+            .child(icon(key,20.,self.p.ink)).into_any_element()
+    }
+    fn button(&self,txt:&str,op:&str,kind:u8)->E{
+        let p=self.p;
+        let danger=kind==2;
+        let filled=kind==1 || kind==3;
+        let bg=if kind==3{0xb82521}else if filled{p.primary}else{p.fill};
+        let c=if kind==3{0xffffff}else if filled{p.inverse}else if danger{p.danger}else{p.ink};
+        self.hit(format!("cta-{op}"),op.into(),txt.into()).rounded(px(12.)).flex_none().h(px(46.)).px(px(16.))
+            .justify_center().bg(rgb(bg)).active(move|el|el.opacity(0.76))
+            .child(label(txt.to_owned(),15.,c).font_weight(FontWeight::MEDIUM)).into_any_element()
+    }
+    fn input(&self,key:&str,hint:&str)->E {
+        let text=self.t(key);
+        let display=if text.is_empty(){hint.to_owned()}else if key=="remote"{fmt_id(text)}else{text.to_owned()};
+        self.hit(format!("field-{key}"),format!("edit|{key}"),hint.into()).flex_1().h(px(48.)).px(px(14.)).rounded(px(12.))
+            .bg(rgb(self.p.fill)).border_1().border_color(rgb(self.p.rule))
+            .child(label(display,if key=="remote"{18.}else{15.},if text.is_empty(){self.p.muted}else{self.p.ink})).into_any_element()
+    }
+    fn item(&self,key:&str,title:&str,op:&str,tail:&str,danger:bool)->E{
+        let p=self.p;let c=if danger{p.danger}else{p.ink};
+        self.hit(format!("row-{op}"),op.into(),title.into()).h(px(55.)).flex_none().w_full().gap(px(12.))
+            .child(icon(key,20.,c)).child(label(title.to_string(),16.,c).flex_1())
+            .when(!tail.is_empty(),|v|v.child(label(tail.to_owned(),13.,p.muted).max_w(px(118.))))
+            .child(icon("chevron-right",16.,p.muted)).into_any_element()
+    }
+    fn divider(&self)->E{div().flex_none().w_full().h(px(1.)).my(px(8.)).bg(rgb(self.p.rule)).into_any_element()}
+    fn tabs(&self,items:&[(&str,&str)],active:&str,base:&str)->E{
+        let p=self.p;
+        let mut r=row().w_full().h(px(44.)).rounded(px(12.)).bg(rgb(p.fill)).p(px(3.)).gap(px(2.));
+        for &(key,txt) in items{
+            let selected=active==key;
+            r=r.child(self.hit(format!("tab-{key}"),format!("{base}|{key}"),txt.into()).h_full().flex_1()
+                .rounded(px(9.)).justify_center()
+                .when(selected, |e|e.bg(rgb(p.base)).shadow_sm())
+                .child(label(txt.to_string(),14.,if selected{p.ink}else{p.muted}).font_weight(FontWeight::MEDIUM)));
+        }
+        r.into_any_element()
+    }
+    fn title(&self,txt:&str)->E{label(txt.to_owned(),14.,self.p.muted).flex_none().mt(px(13.)).mb(px(5.)).into_any_element()}
+    fn confirm(&self,op:&str,txt:&str,confirm:&str)->E{
+        if self.t("confirm")==op {
+            row().gap(px(10.)).child(self.button(confirm,&format!("confirm|{op}"),3)).child(self.button("取消","cancel",0)).into_any_element()
+        } else {
+            self.button(txt,&format!("ask|{op}"),2)
+        }
+    }
+    fn devices(&self)->Vec<E>{
+        let p=self.p;
+        let mut content=vec![];
+        let kind=self.t("list");
+        let rows=self.s["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if rows.is_empty(){
+            if self.b("loading") || self.s.is_null(){
+                for i in 0..3 {
+                    content.push(row().h(px(72.)).w_full().gap(px(12.)).child(div().size(px(40.)).rounded(px(10.)).bg(rgb(p.fill)))
+                        .child(col().gap(px(8.)).child(div().w(px(104.+i as f32*16.)).h(px(13.)).rounded_sm().bg(rgb(p.fill)))
+                        .child(div().w(px(148.)).h(px(10.)).rounded_sm().bg(rgb(p.fill)))).into_any_element());
+                }
+            }else{
+                let desc=if !self.t("error").is_empty() {"暂时无法加载"} else if !self.t("query").is_empty(){"没有匹配的设备"}else{match kind {
+                    "devices"=>"暂无设备","contacts"=>"通讯录为空","sessions"=>"暂无其他登录","favorites"=>"暂无收藏","lan"=>"未发现附近设备",_=>"暂无最近连接"
+                }};
+                content.push(col().items_center().justify_center().h(px(168.)).gap(px(12.))
+                    .child(icon(if kind=="contacts"{"book-open"}else if kind=="lan"{"wifi"}else{"monitor"},30.,p.muted))
+                    .child(label(desc,15.,p.muted)).into_any_element());
+            }
+        }
+        for (i,item) in rows.iter().enumerate(){
+            let id=val(item,"id"); let title=val(item,"title");
+            let platform=val(item,"os");
+            let local=yes(item,"current");let online=yes(item,"online");
+            let session=kind=="sessions";
+            let more=self.t("expanded")==id;
+            let op=if session||local{format!("more|{id}")}else{format!("connect|{id}")};
+            let name=if title.is_empty()||title==id{fmt_id(id)}else{title.to_owned()};
+            let device_icon=if platform.to_lowercase().contains("android")||platform=="iOS"{"smartphone"}else if session{"shield"}else{"monitor"};
+            let detail=if session{val(item,"detail").to_owned()}else{
+                let mut pieces=Vec::new();
+                if !title.is_empty()&&title!=id{pieces.push(fmt_id(id));}
+                if !platform.is_empty(){pieces.push(platform.to_owned());}
+                pieces.push(if local{"本机"}else if online{"在线"}else{"离线"}.to_owned());pieces.join("  ")
+            };
+            let mut r=self.hit(format!("peer-{i}-{id}"),op,name.clone()).flex_none().w_full().h(px(72.)).gap(px(12.)).rounded(px(10.))
+                .child(div().flex_none().flex().items_center().justify_center().rounded(px(11.)).size(px(40.)).bg(rgb(p.fill))
+                    .child(icon(device_icon,21.,if online&&!local{p.ok}else{p.ink})))
+                .child(col().flex_1().gap(px(3.)).child(label(name,16.,p.ink).font_weight(FontWeight::MEDIUM))
+                    .child(label(detail,13.,p.muted)));
+            if session && local {r=r.child(label("当前会话",12.,p.muted));}
+            else{r=r.child(self.glyph(if more{"close"}else{"ellipsis"},&format!("more|{id}"),if more{"收起"}else{"更多操作"}));}
+            content.push(r.into_any_element());
+            if more && !(session&&local) {
+                let mut panel=col().flex_none().w_full().pb(px(12.)).gap(px(8.));
+                if !session{
+                    if !local {
+                        panel=panel.child(self.item("folder","文件传输",&format!("files|{id}"),"",false))
+                            .child(self.item("video","查看摄像头",&format!("camera|{id}"),"",false))
+                            .child(self.item("keyboard","终端",&format!("terminal|{id}"),"",false))
+                            .child(self.item("shield","请求批准",&format!("approval|{id}"),"",false));
+                    }
+                    panel=panel.child(self.item("copy","复制设备 ID",&format!("copy|{id}"),"",false))
+                        .child(self.item("star",if yes(item,"fav"){"取消收藏"}else{"加入收藏"},&format!("favorite|{id}"),"",false));
+                    if self.b("book") && self.b("signed") && kind!="contacts"{
+                        panel=panel.child(self.item("book-open","添加到通讯录",&format!("save|{id}"),"",false));
+                    }
+                }
+                let action=match kind { "devices"=>Some(("forget","从我的设备移除","确认移除")),"contacts"=>Some(("remove","从通讯录移除","确认移除")),"sessions"=>Some(("revoke","退出此会话","确认退出")),"recent"=>Some(("clear","删除此记录","确认删除")),_=>None };
+                if let Some((key,txt,ok))=action{
+                    panel=panel.child(row().child(self.confirm(&format!("{key}|{id}"),txt,ok)));
+                    if kind=="devices"&&!self.t("confirm").is_empty(){panel=panel.child(label("保留登录，下次登录会重新加入",13.,p.muted));}
+                }
+                content.push(panel.into_any_element());
+            }
+        }
+        content
+    }
+}
+impl View<'_> {
+    fn body(&self)->Vec<E> {
+        let mut out=vec![];
+        let p=self.p;
+        let view=self.t("page");
+        match view {
+            "connect"|""=>{
+                out.push(row().w_full().gap(px(10.)).mb(px(19.)).child(self.input("remote","输入远程设备 ID"))
+                    .child(self.button("连接","dial",1)).into_any_element());
+                out.push(self.tabs(if self.b("lan"){&[("recent","最近"),("favorites","收藏"),("lan","局域网")]}else{&[("recent","最近"),("favorites","收藏")]},self.t("list"),"list"));
+            }
+            "devices"=>{
+                if !self.b("signed"){
+                    out.push(col().pt(px(44.)).gap(px(12.)).items_center()
+                        .child(icon("monitor",34.,p.muted)).child(label("登录后查看电脑和手机",16.,p.ink))
+                        .child(self.button("登录 / 注册","go|login",1)).into_any_element());
+                    return out;
+                }
+                if self.b("book") && self.b("group") {
+                    out.push(self.tabs(&[("devices","我的设备"),("contacts","通讯录")],self.t("list"),"list"));
+                }
+                if self.t("list")=="contacts"{
+                    out.push(self.item("plus","添加设备","go|add","",false));
+                }
+            }
+            "settings"=>{
+                if self.b("account"){
+                    let name=if self.b("signed"){self.t("name")}else{"登录 / 注册"};
+                    out.push(self.hit("profile".into(),if self.b("signed"){"go|account"}else{"go|login"}.into(),name.to_owned())
+                        .flex_none().w_full().h(px(72.)).gap(px(12.)).child(icon("circle-user",33.,p.ink))
+                        .child(col().flex_1().child(label(name.to_owned(),18.,p.ink).font_weight(FontWeight::MEDIUM))
+                            .when(self.b("signed")&&name!=self.t("owner"),|v|v.child(label(self.t("owner").to_owned(),13.,p.muted))))
+                        .child(icon("chevron-right",18.,p.muted)).into_any_element());
+                    out.push(self.divider());
+                }
+                if self.b("allowed"){
+                    out.push(self.item("sliders","显示与串流","display","",false));
+                    out.push(self.item("keyboard","键盘快捷键","keyboard","",false));
+                    out.push(self.title("外观"));
+                    out.push(self.tabs(&[("system","跟随系统"),("light","浅色"),("dark","深色")],self.t("theme"),"theme"));
+                    out.push(self.divider());
+                    out.push(self.item("settings","更多设置","advanced","网络与安全",false));
+                }
+                if self.b("hosting"){out.push(self.item("monitor","屏幕共享","sharing","",false));}
+                out.push(self.item("download","检查更新","update",self.t("version"),false));
+                out.push(self.item("circle-user","关于 Burger Remote","about","",false));
+                return out;
+            }
+            "account"=>{
+                out.push(label(self.t("owner").to_owned(),15.,p.muted).mb(px(12.)).into_any_element());
+                out.push(self.item("user","昵称","edit|nickname",self.t("name"),false));
+                out.push(self.item("shield","登录设备","go|sessions","",false));
+                if self.b("book"){out.push(self.item("book-open","个人通讯录","book","",false));}
+                out.push(self.divider());
+                out.push(row().mt(px(8.)).child(self.confirm("logout","退出登录","确认退出")).into_any_element());
+                out.push(self.item("log-out","注销账户","go|delete","",true));
+                return out;
+            }
+            "sessions"=>{}
+            "login"|"delete"=>{
+                let login=view=="login";
+                if login {out.push(row().mb(px(12.)).child(self.input("email","邮箱地址")).into_any_element());}
+                else {
+                    out.push(label(self.t("owner").to_owned(),15.,p.ink).mb(px(12.)).into_any_element());
+                    out.push(div().text_size(px(14.)).text_color(rgb(p.danger)).mb(px(16.)).child("注销后，账户、设备和通讯录将永久删除。").into_any_element());
+                }
+                let retry=self.s["retry"].as_i64().unwrap_or(0);
+                let txt=if retry>0{format!("{retry} 秒后重发")}else{"获取验证码".into()};
+                out.push(row().w_full().gap(px(8.)).child(self.input("code","验证码"))
+                    .child(div().flex_none().flex().w(px(128.)).justify_end().child(self.button(&txt,"sendCode",0))).into_any_element());
+                if login{
+                    out.push(label("首次验证后自动注册",13.,p.muted).mt(px(12.)).into_any_element());
+                    out.push(row().justify_end().mt(px(20.)).child(self.button("登录","login",1)).into_any_element());
+                }else{
+                    out.push(row().mt(px(24.)).child(self.confirm("delete","注销账户","确认永久注销")).into_any_element());
+                }
+                return out;
+            }
+            "add"=>{
+                out.push(row().mb(px(12.)).child(self.input("peer","设备 ID")).into_any_element());
+                out.push(row().mb(px(18.)).child(self.input("alias","备注（选填）")).into_any_element());
+                out.push(row().justify_end().child(self.button("添加","add",1)).into_any_element());
+                return out;
+            }
+            _=>return out
+        }
+        if self.b("searching") {
+            out.push(row().mt(px(9.)).child(self.input("query","搜索设备名称或 ID")).child(self.glyph("close","endSearch","清空搜索")).into_any_element());
+        }
+        out.push(div().h(px(6.)).flex_none().into_any_element());
+        out.extend(self.devices());
+        out
+    }
+    fn nav(&self)->E{
+        let p=self.p;let current=self.t("page");
+        let mut r=row().w_full().h(px(68.)).border_t_1().border_color(rgb(p.rule)).px(px(8.));
+        for (key,ico,text) in [("connect","monitor","连接"),("devices","laptop","设备"),("settings","settings","设置")]{
+            if key=="devices"&&(!self.b("account")||(!self.b("group")&&!self.b("book"))){continue;}
+            let active=match current {"connect"|""=>key=="connect","devices"|"add"=>key=="devices",_=>key=="settings"};
+            let c=if active{p.ink}else{p.muted};
+            r=r.child(self.hit(format!("nav-{key}"),format!("go|{key}"),text.into())
+                .flex_col().justify_center().flex_1().h_full().gap(px(2.))
+                .child(div().w(px(58.)).h(px(30.)).flex().items_center().justify_center().rounded(px(15.))
+                    .when(active,|el|el.bg(rgb(p.fill))).child(icon(ico,20.,c)))
+                .child(label(text,12.,c).font_weight(if active{FontWeight::SEMIBOLD}else{FontWeight::NORMAL})));
+        }
+        r.into_any_element()
+    }
+}
+impl Render for Shell {
+    fn render(&mut self, window:&mut Window, _: &mut Context<Self>)->impl IntoElement {
+        let s=&self.state;
+        let p=Paint::new(yes(s,"dark"));
+        let w=window.viewport_size().width;
+        let compact=window.viewport_size().height<px(430.);
+        let ui=View{s,p,small:w<px(360.)};
+        let side=if ui.small {14.}else{20.};
+        let page=ui.t("page");
+        let title=match page {"devices"=>"设备","settings"=>"设置","login"=>"登录 / 注册","sessions"=>"登录设备","account"=>"账户","add"=>"添加设备","delete"=>"注销账户",_=>"Burger Remote"};
+        let home=matches!(page,"connect"|"");
+        let mut header=row().w_full().h(px(if compact{52.}else{68.})).gap(px(9.));
+        if home {header=header.child(img("burger.png").size(px(29.)).flex_none());}
+        else if !matches!(page,"devices"|"settings"){header=header.child(ui.glyph("arrow-left","back","返回"));}
+        header=header.child(label(title,if home{20.}else{22.},p.ink).font_weight(FontWeight::SEMIBOLD).flex_1());
+        if home || (page=="devices"&&ui.b("signed")) || page=="sessions"{
+            if page!="sessions"{header=header.child(ui.glyph("search","search","搜索"));}
+            header=header.child(ui.glyph("refresh","refresh","刷新"));
+        }
+        let mut body=col().w_full().max_w(px(760.)).size_full().px(px(side)).child(header);
+        let mut scroll=col().id(format!("body-{}-{}",page,ui.t("list"))).w_full().flex_1().min_h_0().overflow_y_scroll().pb(px(14.));
+        if ui.b("upgrade")&&home {scroll=scroll.child(ui.item("download","有新版本","update","立即更新",false));}
+        scroll=scroll.children(ui.body());
+        body=body.child(scroll);
+        let alert=if !ui.t("error").is_empty(){ui.t("error")}else if ui.b("busy"){"正在处理…"}else{ui.t("notice")};
+        if !alert.is_empty(){
+            body=body.child(row().h(px(46.)).w_full().px(px(10.)).rounded(px(10.)).bg(rgb(p.fill))
+                .child(label(alert.to_owned(),14.,if ui.t("error").is_empty(){p.ink}else{p.danger}).flex_1())
+                .when(!ui.b("busy"),|v|v.child(ui.glyph("close","dismiss","关闭提示"))));
+        }
+        body=body.child(ui.nav());
+        col().size_full().bg(rgb(p.base)).text_color(rgb(p.ink)).items_center().child(body)
+    }
+}
+''')
 
 
 def patch_mobile_gpui_backend() -> None:
@@ -16944,6 +18691,702 @@ def patch_mobile_gpui_backend() -> None:
                   "pub mod android;\n#[cfg(target_os = \"android\")]\n"
                   "pub static BURGER_PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);",
                   'gpui_android_monitor')
+
+
+def apply_android_gpui(activity: pathlib.Path) -> None:
+    """Keep session textures and keyboard delivery in the existing Android engine."""
+    generate_mobile_gpui()
+    home = pathlib.Path("flutter/lib/mobile/pages/home_page.dart")
+    conn = home.with_name("connection_page.dart")
+    settings = home.with_name("settings_page.dart")
+    page = home.with_name("burger_gpui_home.dart")
+    page.write_text("{{BURGER_MOBILE_HOME}}", encoding="utf-8")
+    replace_exact(page, "{{BURGER_MOBILE_HOME}}", r'''import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart' show Factory;
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../../common.dart';
+import '../../common/hbbs/hbbs.dart' show RequestException;
+import '../../consts.dart';
+import '../../models/model.dart';
+import '../../models/peer_model.dart' show Peer;
+import '../../models/platform_model.dart';
+import '../../models/state_model.dart';
+import 'mobile_keyboard_shortcuts_page.dart';
+import 'settings_page.dart';
+import 'server_page.dart';
+
+/// The platform surface owns layout and hit testing. Account credentials,
+/// session permissions and connection setup stay with the existing models.
+class BurgerMobileHome extends StatefulWidget {
+  final VoidCallback fallback;
+  final Future<void> Function(String) update;
+  const BurgerMobileHome({Key? key, required this.fallback, required this.update}) : super(key:key);
+  @override
+  State<BurgerMobileHome> createState() => _BurgerMobileState();
+}
+
+class _BurgerMobileState extends State<BurgerMobileHome> with WidgetsBindingObserver {
+  MethodChannel? _channel;
+  Timer? _tick, _startup;
+  bool _dark=false, _visible=true, _failed=false, _busy=false, _loading=false, _search=false;
+  int _host=-1, _epoch=-1, _generation=1, _request=0, _polls=0;
+  int _retryUntil=0, _clearAt=0;
+  String _page='connect', _kind='recent', _owner='', _last='', _me='', _version='';
+  String _expanded='', _confirm='', _notice='', _error='', _revision='';
+  String _from='settings', _returnKind='recent', _returnPage='connect';
+  final _fields=<String,String>{'remote':'','query':'','email':'','code':'','peer':'','alias':''};
+  Set<String> _favorites={};
+  List<Map<String,dynamic>> _contacts=[], _sessions=[];
+  final _user=gFFI.userModel;
+  int get _now => DateTime.now().millisecondsSinceEpoch;
+  bool get _signed => !bind.isDisableAccount() && _user.isLogin && _owner.isNotEmpty;
+  bool get _lan => gFFI.peerTabModel.isVisibleEnabled[2];
+  bool get _active => mounted && !_failed;
+  bool get _onTop => _active && _visible && (ModalRoute.of(context)?.isCurrent ?? true);
+  bool get _isList => _page=='connect'||_page=='devices'||_page=='sessions';
+
+  @override
+  void initState(){
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _scope();
+    _startup=Timer(const Duration(seconds:11),_fallback);
+    _tick=Timer.periodic(const Duration(seconds:1),(_){
+      if(!_onTop) return;
+      _scope();
+      if(_now>=_clearAt) _notice='';
+      if(++_polls%30==0 && _isList && !_busy && !_loading){
+        if(_kind=='devices' && _signed) {
+          unawaited(_load(silent:true));
+        } else {
+          _online();
+        }
+      }
+      _sync();
+    });
+    unawaited(_init());
+  }
+  Future<void> _init() async {
+    try {
+      _me=await bind.mainGetMyId();
+      _version=await bind.mainGetVersion();
+      final last=await bind.mainGetLastRemoteId();
+      if(_fields['remote']!.isEmpty) _fields['remote']=last;
+      if(!_active)return;
+      bind.mainLoadFavPeers();
+      await _load();
+    } catch(_){ if(_active){_error='加载设备失败，请刷新';_sync();} }
+  }
+  @override
+  void didChangeDependencies(){
+    super.didChangeDependencies();
+    _dark=Theme.of(context).brightness==Brightness.dark;
+    WidgetsBinding.instance.addPostFrameCallback((_){if(_active) _sync();});
+  }
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state){
+    _visible=state==AppLifecycleState.resumed;
+    _channel?.invokeMethod<void>('visible',_visible);
+    if(_visible && _active){
+      _scope();
+      if(!_busy && _isList) unawaited(_load(silent:true));
+      _sync();
+    }
+  }
+  @override
+  void dispose(){
+    _tick?.cancel();_startup?.cancel();_request++;
+    WidgetsBinding.instance.removeObserver(this);
+    _channel?.setMethodCallHandler(null);
+    _fields.clear();_sessions.clear();_contacts.clear();
+    super.dispose();
+  }
+  void _fallback(){
+    if(!_active)return;
+    _failed=true;
+    _startup?.cancel();_tick?.cancel();
+    widget.fallback();
+  }
+  void _clearSelection(){
+    _confirm='';_expanded='';_search=false;_fields['query']='';
+    _notice='';_error='';
+  }
+  void _scope(){
+    final owner=_user.userName.value, epoch=_user.burgerEpoch;
+    if(owner==_owner && epoch==_epoch)return;
+    _epoch=epoch;_owner=owner;_generation++;_request++;_loading=false;
+    _contacts=[];_sessions=[];_revision='';_retryUntil=0;
+    _clearSelection();
+    for(final key in ['code','email','peer','alias']) {_fields[key]='';}
+    if(_page=='login' && _signed){_page=_from;_kind=_page=='devices'?(bind.isDisableGroupPanel()?'contacts':'devices'):'recent';}
+    if(['account','delete','sessions','add'].contains(_page)) {_page='settings';_kind='recent';}
+    if(_page=='devices' && _signed) scheduleMicrotask((){if(_active && _page=='devices') unawaited(_load());});
+  }
+  List<Map<String,dynamic>> _rows(){
+    if(!_isList || (_page!='connect' && !_signed))return [];
+    if(_kind=='sessions')return _sessions;
+    if(_kind=='contacts')return [for(final item in _contacts) {
+      ...item,'current':item['id']==_me,'fav':_favorites.contains(item['id']),
+      'online':gFFI.abModel.currentAbPeers.any((p)=>p.id==item['id'] && p.online),
+    }];
+    final List<Peer> list;
+    switch(_kind){
+      case 'recent': list=gFFI.recentPeersModel.peers;break;
+      case 'favorites': list=gFFI.favoritePeersModel.peers;break;
+      case 'lan': list=_lan?gFFI.lanPeersModel.peers:<Peer>[];break;
+      case 'devices': list=gFFI.groupModel.peers;break;
+      default:return [];
+    }
+    return [for(final p in list) if(p.id.isNotEmpty && p.id!='...') {
+      'id':p.id,'title':[p.alias,p.hostname,p.username,p.id].firstWhere((s)=>s.trim().isNotEmpty),
+      'os':p.platform,'online':p.online,'current':p.id==_me,'fav':_favorites.contains(p.id),
+    }];
+  }
+  void _online(){
+    if(!_active||_kind=='sessions')return;
+    final ids=_rows().map((p)=>p['id'] as String).where((id)=>id!=_me).take(100).toList();
+    if(ids.isNotEmpty)bind.queryOnlines(ids:ids);
+  }
+  Future<Map<String,dynamic>> _account(String action,[Map<String,dynamic> data=const {}]) =>
+    _user.burgerAccountAction(action,_owner,_epoch,data);
+  Future<void> _load({bool silent=false}) async{
+    if(!_active || !_isList || (_page!='connect'&&!_signed))return;
+    final serial=++_request, gen=_generation, kind=_kind;
+    bool valid()=>_active && _request==serial && gen==_generation &&
+      _epoch==_user.burgerEpoch && _owner==_user.userName.value;
+    _loading=!silent;
+    if(!silent)_error='';
+    _sync();
+    try{
+      final favs=(await bind.mainGetFav()).toSet();
+      if(!valid())return;
+      _favorites=favs;
+      if(kind=='recent') {await bind.mainLoadRecentPeers();}
+      if(kind=='favorites') {await bind.mainLoadFavPeers();}
+      if(kind=='lan' && _lan){await bind.mainLoadLanPeers();await bind.mainDiscover();}
+      if(kind=='devices' && !bind.isDisableGroupPanel()){
+        await gFFI.groupModel.pull(force:true,quiet:true);
+        if(valid()) _error=gFFI.groupModel.groupLoadError.value;
+      }
+      if(kind=='sessions'||kind=='contacts'){
+        final data=await _account(kind);
+        if(!valid())return;
+        final rows=(data['rows'] as List).cast<Map<String,dynamic>>().toList();
+        if(kind=='sessions'){_sessions=rows;}else{
+          _contacts=rows;_revision=data['revision'] as String;
+        }
+      }
+      if(valid())_online();
+    }catch(e){if(valid())_error=e is RequestException?e.cause:'暂时无法加载，请刷新';}
+    finally{ if(_active && _request==serial){_loading=false;_sync();} }
+  }
+  void _message(String msg){_notice=msg;_clearAt=_now+3200;}
+  Future<void> _sync() async {
+    final channel=_channel;
+    if(!_active || channel==null)return;
+    _scope();
+    final q=_fields['query']!.trim().toLowerCase();
+    final body=jsonEncode({
+      'host':_host,'generation':_generation,'page':_page,'list':_kind,
+      'version':_version,'upgrade':stateGlobal.updateUrl.value.isNotEmpty,
+      'rows':_rows().where((p)=>q.isEmpty||[p['id'],p['title'],p['os']].join(' ').toLowerCase().contains(q)).toList(),
+      'expanded':_expanded,'confirm':_confirm,'searching':_search,'busy':_busy,
+      'loading':_loading,'notice':_notice,'error':_error,'dark':_dark,'theme':MyTheme.getThemeModePreference().name,
+      'retry':((_retryUntil-_now)/1000).ceil().clamp(0,60),
+      'account':!bind.isDisableAccount(),'group':!bind.isDisableGroupPanel(),'book':!bind.isDisableAb(),
+      'hosting':!bind.isOutgoingOnly(),'allowed':!bind.isDisableSettings(),'lan':_lan,
+      'signed':_signed,'owner':_signed?_owner:'','name':_signed?_user.displayNameOrUserName:'',
+      for(final key in ['remote','peer','query','alias','email'])key:_fields[key],
+      'code':'•'*_fields['code']!.length,
+    });
+    if(body==_last)return;
+    _last=body;
+    try{if(await channel.invokeMethod<bool>('sync',body)!=true && channel==_channel)_fallback();}
+    catch(_){if(channel==_channel)_fallback();}
+  }
+  void _attach(int id){
+    if(!_active)return;
+    _channel?.setMethodCallHandler(null);
+    _host=id;_last='';
+    _channel=MethodChannel('burger/gpui/$id')..setMethodCallHandler(_receive);
+    _sync();
+  }
+  Future<dynamic> _receive(MethodCall call) async{
+    if(!_active)return;
+    if(call.method=='ready'){_startup?.cancel();return;}
+    if(call.method=='unavailable'){_fallback();return;}
+    if(!_onTop||_busy)return;
+    _scope();
+    final input=call.method=='input';
+    if(!input && call.method!='action')return;
+    final Map event=input?call.arguments:jsonDecode(call.arguments as String);
+    if(event['generation']!=_generation||(!input && event['host']!=_host))return;
+    _busy=true;_notice='';_error='';
+    final wait=Timer(const Duration(milliseconds:160),(){if(_active)_sync();});
+    try{
+      if(input){
+        final key=event['field'] as String,value=(event['text'] as String).trim();
+        if(key=='nickname' && _page=='account' && _signed){
+          await _user.setBurgerNickname(value);_message('昵称已保存');
+        }else if(_fields.containsKey(key)){
+          if(key=='email' && value!=_fields[key])_fields['code']='';
+          _fields[key]=value;_confirm='';
+        }
+      }else{await _act(event['op'] as String);}
+    }on RequestException catch(e){_error=e.cause;}
+    catch(_){_error='操作失败，请重试';}
+    finally{wait.cancel();_busy=false;if(_active)_sync();}
+  }
+  void _go(String page,[String? kind]){
+    if(!_active)return;
+    _generation++;_request++;_loading=false;_clearSelection();
+    _fields['code']='';
+    if(page=='login') _from=_page;
+    if(page=='add'){_returnPage=_page;_returnKind=_kind;}
+    if(page=='delete'||_page=='delete')_retryUntil=0;
+    _page=page;
+    _kind=kind??(page=='devices'?(bind.isDisableGroupPanel()?'contacts':'devices'):page=='sessions'?'sessions':'recent');
+    if(_isList)unawaited(_load());
+  }
+  Future<bool> _back()async{
+    if(await _channel?.invokeMethod<bool>('back')==true)return false;
+    if(_busy || !_active)return false;
+    if(_confirm.isNotEmpty){_confirm='';}
+    else if(_expanded.isNotEmpty){_expanded='';}
+    else if(_search){_search=false;_fields['query']='';}
+    else if(_page=='connect'){return true;}
+    else if(_page=='login'){_go(_from);}
+    else if(_page=='add'){_go(_returnPage,_returnKind);}
+    else if(_page=='sessions'||_page=='delete'){_go('account');}
+    else if(_page=='account'){_go('settings');}
+    else{_go('connect');}
+    _sync();
+    return false;
+  }
+  Future<void> _edit(String field)async{
+    const hints={'remote':'输入远程设备 ID','query':'搜索设备名称或 ID','nickname':'昵称',
+      'email':'邮箱地址','code':'6 位验证码','peer':'设备 ID','alias':'备注（选填）'};
+    if(!hints.containsKey(field))return;
+    await _channel?.invokeMethod<void>('edit',{
+      'field':field,'hint':hints[field],'dark':_dark,
+      'text':field=='nickname'?_user.displayNameOrUserName:_fields[field],
+    });
+  }
+  Future<void> _route(Widget child,[String? title])async{
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder:(_)=>title==null?
+      child:Scaffold(appBar:AppBar(title:Text(title)),body:SafeArea(child:child))));
+    if(_active){_last='';_scope();}
+  }
+  Future<void> _act(String action) async{
+    final split=action.indexOf('|');
+    final op=split<0?action:action.substring(0,split), arg=split<0?'':action.substring(split+1);
+    bool known(String id)=>id.isNotEmpty && _rows().any((v)=>v['id']==id);
+    switch(op){
+      case 'go':
+        if(['delete','sessions','account','add'].contains(arg)&&!_signed)return;
+        if(arg=='add'){_fields['alias']='';_fields['peer']='';}
+        _go(arg);return;
+      case 'list':
+        if(arg=='lan'&&!_lan)return;
+        _go(_page,arg);return;
+      case 'back':
+        _busy=false;await _back();return;
+      case 'edit':await _edit(arg);return;
+      case 'search':_search=true;_expanded='';_confirm='';await _edit('query');return;
+      case 'endSearch':_search=false;_fields['query']='';return;
+      case 'refresh':await _load();return;
+      case 'dismiss':return;
+      case 'more':
+        if(known(arg)){_expanded=_expanded==arg?'':arg;_confirm='';}return;
+      case 'ask':_confirm=arg;return;
+      case 'cancel':_confirm='';return;
+      case 'confirm':
+        if(_confirm!=arg||arg.isEmpty)return;
+        _confirm='';
+        if(arg=='logout' && _page=='account' && _signed){
+          await _user.logOut();_scope();_go('settings');_message('已退出登录');return;
+        }
+        if(arg=='delete' && _page=='delete' && _signed){
+          await _account('deleteAccount',{'code':_fields['code'],'confirmed':true});
+          _scope();_go('settings');_message('账户已注销');return;
+        }
+        final id=_expanded;
+        if(!known(id))return;
+        if(arg=='forget|$id'&&_kind=='devices'){
+          await _account('forgetDevice',{'id':id,'confirmed':true});_message('已从我的设备移除');
+        }else if(arg=='revoke|$id'&&_kind=='sessions'){
+          await _account('revoke',{'id':id});_message('该设备已退出登录');
+        }else if(arg=='remove|$id'&&_kind=='contacts'){
+          await _account('removeContact',{'id':id,'revision':_revision});_message('已从通讯录移除');
+        }else if(arg=='clear|$id'&&_kind=='recent'){
+          await bind.mainRemovePeer(id:id);await bind.mainLoadFavPeers();_message('记录已删除');
+        }else{return;}
+        _expanded='';await _load();return;
+      case 'dial':
+      case 'connect':
+      case 'approval':
+      case 'camera':
+      case 'terminal':
+      case 'files':
+        if(bind.isIncomingOnly() || (op!='dial' && !known(arg)))return;
+        final id=(op=='dial'?_fields['remote']!:arg).replaceAll(RegExp(r'\s'),'');
+        if(id.isEmpty){await _edit('remote');return;}
+        if(id==_me||id==await bind.mainGetMyId()){_error='不能连接本机';return;}
+        if(!_onTop)return;
+        _fields['remote']=id;_expanded='';
+        await connect(context,id,isFileTransfer:op=='files',isTerminal:op=='terminal',
+          isViewCamera:op=='camera',loginMethod:op=='approval'?'request-approval':'');
+        if(_active)await bind.mainLoadRecentPeers();
+        return;
+      case 'favorite':
+        if(!known(arg))return;
+        final favs=(await bind.mainGetFav()).toList();
+        final removed=favs.remove(arg);
+        if(!removed)favs.add(arg);
+        await bind.mainStoreFav(favs:favs);
+        _favorites=favs.toSet();await bind.mainLoadFavPeers();_expanded='';
+        _message(removed?'已取消收藏':'已加入收藏');return;
+      case 'copy':
+        if(!known(arg))return;
+        await Clipboard.setData(ClipboardData(text:arg));_message('设备 ID 已复制');return;
+      case 'book':if(_signed && !bind.isDisableAb())_go('devices','contacts');return;
+      case 'save':
+        if(!_signed || !known(arg))return;
+        final book=await _account('contacts');
+        if(!_active || _epoch!=_user.burgerEpoch || _owner!=_user.userName.value)return;
+        _revision=book['revision'] as String;
+        _fields['peer']=arg;_fields['alias']='';_go('add');return;
+      case 'add':
+        if(!_signed || _page!='add')return;
+        await _account('addContact',{'revision':_revision,'id':_fields['peer'],'alias':_fields['alias']});
+        _go('devices','contacts');_message('设备已添加');return;
+      case 'sendCode':
+        if(_now<_retryUntil)return;
+        if(_page=='login'){await _user.sendBurgerCode(_fields['email']!);}
+        else if(_page=='delete' && _signed){await _account('deleteCode');}
+        else{return;}
+        _retryUntil=_now+60000;_message('验证码已发送，请查收邮件');return;
+      case 'login':
+        if(_page!='login'||_signed)return;
+        await _user.loginBurgerEmail(_fields['email']!,_fields['code']!);
+        if(!_active)return;
+        _fields['code']='';_scope();
+        if(_page=='login')_go(_from);
+        _message('登录成功');return;
+      case 'theme':
+        if(bind.isDisableSettings()||isOptionFixed(kCommConfKeyTheme))return;
+        MyTheme.changeDarkMode(ThemeMode.values.byName(arg));return;
+      case 'display':if(!bind.isDisableSettings())await _route(burgerDisplayPage());return;
+      case 'advanced':if(!bind.isDisableSettings())await _route(SettingsPage(),'更多设置');return;
+      case 'keyboard':if(!bind.isDisableSettings())await _route(const MobileKeyboardShortcutsPage());return;
+      case 'sharing':if(!bind.isOutgoingOnly())await _route(ServerPage(),'屏幕共享');return;
+      case 'about':showAbout(gFFI.dialogManager);return;
+      case 'update':
+        final url=stateGlobal.updateUrl.value.isEmpty?await triggerManualUpdateCheck():stateGlobal.updateUrl.value;
+        if(_active && url!=null && url.isNotEmpty)await widget.update(url);
+        return;
+    }
+  }
+  @override
+  Widget build(BuildContext context)=>WillPopScope(onWillPop:_back,child:PlatformViewLink(
+    viewType:'burger/gpui',
+    surfaceFactory:(context,controller)=>AndroidViewSurface(
+      controller:controller as AndroidViewController,
+      gestureRecognizers:{Factory<OneSequenceGestureRecognizer>(()=>EagerGestureRecognizer())},
+      hitTestBehavior:PlatformViewHitTestBehavior.opaque,
+    ),
+    onCreatePlatformView:(params){
+      final c=PlatformViewsService.initExpensiveAndroidView(
+        id:params.id,viewType:params.viewType,layoutDirection:TextDirection.ltr,
+        creationParams:const <String,dynamic>{},creationParamsCodec:const StandardMessageCodec(),
+        onFocus:()=>params.onFocusChanged(true));
+      c.addOnPlatformViewCreatedListener(params.onPlatformViewCreated);
+      c.addOnPlatformViewCreatedListener(_attach);
+      c.create().catchError((Object _){_fallback();});
+      return c;
+    },
+  ));
+}
+''', "mobile_gpui_controller")
+    marker = "class HomePageState extends State<HomePage> {"
+    replace_exact(home, marker, marker + "\n  bool _burgerFallback = false;", "mobile_gpui_fallback")
+    marker = "  Widget build(BuildContext context) {\n    return WillPopScope("
+    replace_exact(home, marker, """  Widget build(BuildContext context) {
+    if (isAndroid && !bind.isIncomingOnly() && !_burgerFallback) {
+      return Scaffold(body: SafeArea(child: ConnectionPage(
+        appBarActions: [],
+        burgerFallback: () { if (mounted) setState(() => _burgerFallback = true); },
+      )));
+    }
+    return WillPopScope(""", "mobile_gpui_root")
+    replace_exact(conn, "import 'home_page.dart';", "import 'home_page.dart';\nimport 'burger_gpui_home.dart';", "mobile_gpui_import")
+    replace_exact(conn, "  ConnectionPage({Key? key, required this.appBarActions}) : super(key: key);",
+                  "  final VoidCallback? burgerFallback;\n  ConnectionPage({Key? key, required this.appBarActions, this.burgerFallback}) : super(key: key);", "mobile_gpui_args")
+    marker = "    Provider.of<FfiModel>(context);\n    return CustomScrollView("
+    replace_exact(conn, marker, """    Provider.of<FfiModel>(context);
+    if (widget.burgerFallback != null) {
+      return BurgerMobileHome(fallback: widget.burgerFallback!, update: _handleAndroidAutoUpdate);
+    }
+    return CustomScrollView(""", "mobile_gpui_view")
+    replace_exact(conn, "        if (lastRemoteId != _idController.id) {", "        if (mounted && lastRemoteId != _idController.id) {", "mobile_gpui_last_id")
+    marker = "class _DisplayPage extends StatefulWidget {"
+    replace_exact(settings, marker, "Widget burgerDisplayPage() => const _DisplayPage();\n\n" + marker, "mobile_gpui_display")
+    marker = "class MainActivity : FlutterActivity() {"
+    replace_exact(activity, marker, "@androidx.annotation.Keep\n" + marker + "\n" + r'''    // This surface owns the Android shell only. Remote sessions keep their
+    // Flutter texture and existing input pipeline. No RustDesk ABI changes.
+    private var burgerView: BurgerGpuiView? = null
+    private external fun gpuiCreate(): Boolean
+    private external fun gpuiSurface(surface: android.view.Surface?, density: Float): Boolean
+    private external fun gpuiLifecycle(active: Boolean)
+    private external fun gpuiPointer(action: Int, id: Int, x: Float, y: Float)
+    private external fun gpuiSync(body: String)
+    private external fun gpuiFrames(): Long
+
+    @androidx.annotation.Keep
+    fun burgerGpuiAction(payload: String) {
+        runOnUiThread {
+            val current = burgerView ?: return@runOnUiThread
+            val event = runCatching { JSONObject(payload) }.getOrNull() ?: return@runOnUiThread
+            if (event.optInt("host", -1) == current.hostId && current.ready && !current.editing) {
+                current.channel.invokeMethod("action", payload)
+            }
+        }
+    }
+
+    private fun setupBurgerGpui(engine: FlutterEngine) {
+        engine.platformViewsController.registry.registerViewFactory("burger/gpui",
+            object : io.flutter.plugin.platform.PlatformViewFactory(io.flutter.plugin.common.StandardMessageCodec.INSTANCE) {
+                override fun create(context: Context, viewId: Int, args: Any?): io.flutter.plugin.platform.PlatformView {
+                    burgerView?.release()
+                    return BurgerGpuiView(context, viewId, engine).also { burgerView = it }
+                }
+            })
+    }
+
+    private inner class BurgerGpuiView(ctx: Context, val hostId: Int, engine: FlutterEngine) :
+        io.flutter.plugin.platform.PlatformView, android.view.SurfaceHolder.Callback {
+        val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "burger/gpui/$hostId")
+        private val root = android.widget.FrameLayout(ctx)
+        private val surface = android.view.SurfaceView(ctx)
+        private val density get() = root.resources.displayMetrics.density
+        private var initialized = false
+        private var attached = false
+        private var disposed = false
+        private var error = false
+        private var epoch = 0L
+        private var epochSent = 0L
+        private var firstFrame = -1L
+        private var startTime = 0L
+        private var pointer = -1
+        private var editor: android.widget.LinearLayout? = null
+        val editing get() = editor != null
+        var ready = false
+            private set
+        private val monitor = object : Runnable {
+            override fun run() {
+                if (disposed || !attached || error) return
+                if (gpuiFrames() > firstFrame) {
+                    ready = true
+                    channel.invokeMethod("ready", null)
+                } else if (android.os.SystemClock.elapsedRealtime() - startTime < 9000L) {
+                    root.postDelayed(this, 100L)
+                } else {
+                    fail()
+                }
+            }
+        }
+        init {
+            root.addView(surface, android.widget.FrameLayout.LayoutParams(-1,-1))
+            surface.holder.addCallback(this)
+            surface.setOnTouchListener { _, event ->
+                if (!ready || !attached || editing) return@setOnTouchListener true
+                when (event.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        pointer = event.getPointerId(0)
+                        gpuiPointer(0, pointer, event.x, event.y)
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        val i = event.findPointerIndex(pointer)
+                        if (i >= 0) gpuiPointer(2, pointer, event.getX(i), event.getY(i))
+                    }
+                    android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_POINTER_UP -> {
+                        val i = event.actionIndex
+                        if (pointer == event.getPointerId(i)) {
+                            gpuiPointer(1, pointer, event.getX(i), event.getY(i))
+                            pointer = -1
+                        }
+                    }
+                    android.view.MotionEvent.ACTION_CANCEL -> cancelTouch()
+                }
+                true
+            }
+            channel.setMethodCallHandler { call, result ->
+                if (disposed) { result.success(false); return@setMethodCallHandler }
+                when (call.method) {
+                    "sync" -> {
+                        val json = call.arguments as? String
+                        if (!initialized || error || json == null) { result.success(false); return@setMethodCallHandler }
+                        val next = JSONObject(json).getLong("generation")
+                        if (epoch != next) closeEditor()
+                        epoch = next
+                        val first = epochSent == 0L
+                        epochSent = next
+                        gpuiSync(json)
+                        if (first && ready) channel.invokeMethod("ready", null)
+                        result.success(true)
+                    }
+                    "edit" -> {
+                        openEditor(call.arguments as Map<*, *>)
+                        result.success(null)
+                    }
+                    "back" -> { val wasEditing = editing; closeEditor(); result.success(wasEditing) }
+                    "visible" -> {
+                        if (initialized && attached) gpuiLifecycle(call.arguments == true)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 26) {
+                initialized = try {
+                    System.loadLibrary("burger_gpui_android")
+                    gpuiCreate()
+                } catch (_: LinkageError) { false } catch (_: RuntimeException) { false }
+            }
+        }
+
+        private fun cancelTouch() {
+            if (pointer >= 0 && initialized) gpuiPointer(3, pointer, 0f, 0f)
+            pointer = -1
+        }
+        private fun fail() {
+            if (disposed || error) return
+            error = true
+            ready = false
+            root.post { if (!disposed) channel.invokeMethod("unavailable", null) }
+        }
+        private fun attach(holder: android.view.SurfaceHolder) {
+            if (!initialized || disposed || error || !holder.surface.isValid || holder.surfaceFrame.width() <= 0 || holder.surfaceFrame.height() <= 0) return
+            val frame = gpuiFrames()
+            if (!gpuiSurface(holder.surface, density)) { fail(); return }
+            if (!attached) {
+                attached = true
+                gpuiLifecycle(true)
+                firstFrame = frame
+                startTime = android.os.SystemClock.elapsedRealtime()
+                root.postDelayed(monitor, 100L)
+            }
+        }
+        override fun surfaceCreated(holder: android.view.SurfaceHolder) = attach(holder)
+        override fun surfaceChanged(holder: android.view.SurfaceHolder, format: Int, width: Int, height: Int) = attach(holder)
+        override fun surfaceDestroyed(holder: android.view.SurfaceHolder) = detachSurface()
+        private fun detachSurface() {
+            root.removeCallbacks(monitor)
+            cancelTouch()
+            if (attached) {
+                attached = false
+                ready = false
+                gpuiLifecycle(false)
+                gpuiSurface(null, density)
+            }
+        }
+
+        private fun closeEditor() {
+            val bar = editor ?: return
+            editor = null
+            val input = bar.getChildAt(0) as android.widget.EditText
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            imm.hideSoftInputFromWindow(input.windowToken, 0)
+            input.setText("")
+            root.removeView(bar)
+        }
+        private fun openEditor(args: Map<*, *>) {
+            closeEditor()
+            val key = args["field"] as? String ?: return
+            val at = epoch
+            val dark = args["dark"] == true
+            val ink = if (dark) 0xfff8f8fa.toInt() else 0xff1b1b1c.toInt()
+            val paper = if (dark) 0xff242426.toInt() else 0xffffffff.toInt()
+            val bar = android.widget.LinearLayout(root.context)
+            editor = bar
+            val margin = (8 * density).toInt()
+            bar.orientation = android.widget.LinearLayout.HORIZONTAL
+            bar.gravity = android.view.Gravity.CENTER_VERTICAL
+            bar.setPadding(margin, margin, margin, margin)
+            bar.setBackgroundColor(paper)
+            bar.elevation = 6f * density
+            val field = android.widget.EditText(root.context)
+            field.setTextColor(ink)
+            field.setHintTextColor(if (dark) 0xffbcbcc0.toInt() else 0xff727276.toInt())
+            field.hint = args["hint"] as? String
+            field.textSize = 16f
+            field.setSingleLine(true)
+            field.inputType = when (key) {
+                "email" -> 0x21
+                "code" -> 0x12
+                "remote", "peer" -> 0x80001
+                else -> 1
+            }
+            field.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE or 0x1000000 or 0x10000000
+            field.filters = arrayOf(android.text.InputFilter.LengthFilter(when(key) {
+                "code" -> 6
+                "nickname" -> 48
+                "alias" -> 128
+                else -> 254
+            }))
+            field.setText(args["text"] as? String ?: "")
+            field.setSelectAllOnFocus(true)
+            fun finish() {
+                if (editor !== bar) return
+                val text = field.text.toString()
+                closeEditor()
+                if (epoch == at && !disposed) channel.invokeMethod("input", mapOf("field" to key, "text" to text, "generation" to at))
+            }
+            field.setOnEditorActionListener { _, action, e ->
+                if (action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE || e?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                    finish(); true
+                } else false
+            }
+            bar.addView(field, android.widget.LinearLayout.LayoutParams(0, (48*density).toInt(), 1f))
+            for (caption in arrayOf("取消","完成")) {
+                val button = android.widget.Button(root.context, null, android.R.attr.borderlessButtonStyle)
+                button.text = caption
+                button.setTextColor(ink)
+                button.textSize = 15f
+                button.setPadding(0,0,0,0)
+                button.setOnClickListener { if (caption == "完成") finish() else closeEditor() }
+                bar.addView(button, android.widget.LinearLayout.LayoutParams((54*density).toInt(), (48*density).toInt()))
+            }
+            root.addView(bar, android.widget.FrameLayout.LayoutParams(-1,-2,android.view.Gravity.BOTTOM))
+            field.requestFocus()
+            field.post {
+                if (editor === bar) (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                    .showSoftInput(field, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+        override fun getView(): android.view.View = root
+        fun release() {
+            if (disposed) return
+            disposed = true
+            closeEditor()
+            surface.holder.removeCallback(this)
+            detachSurface()
+            channel.setMethodCallHandler(null)
+        }
+        override fun dispose() {
+            release()
+            if (burgerView === this) burgerView = null
+        }
+    }
+''', "mobile_gpui_android")
+    marker = "        super.configureFlutterEngine(flutterEngine)"
+    replace_exact(activity, marker, marker + "\n        setupBurgerGpui(flutterEngine)", "mobile_gpui_register")
+    marker = "        super.onDestroy()"
+    replace_exact(activity, marker, "        burgerView?.release()\n        burgerView = null\n" + marker, "mobile_gpui_dispose")
 
 
 def apply_burger_portable_update(update_base_url: str) -> None:
